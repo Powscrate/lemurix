@@ -21,7 +21,7 @@ $ lemurix "add tests for the auth middleware and run them"
 - **Favorites and free-only filtering.** Pin models with `Ctrl+T` in the picker (saved in `config.favorites`), toggle `Ctrl+F` free-only and `Ctrl+B` favorites-only, or run `lemurix models --free`.
 - **Browser sign-in for OpenRouter.** `lemurix login openrouter` uses OAuth PKCE with a temporary localhost callback (or prints a code for headless machines with `--oauth --headless`); no API key copy-paste needed. The TUI offers the same flow with `Ctrl+O` on the OpenRouter login screen.
 - **A real coding agent.** Seven tools cover reading, writing, exact edits, directory listing, globbing, grep and shell commands. It reads before editing, runs tests, iterates on failures and summarises what changed. `/retry` re-runs the last prompt after an error or cancellation.
-- **A TUI you will actually enjoy.** Truecolor night-forest theme with amber lemur-eye accents, a custom **LEMURIX** wordmark, live Markdown with syntax-highlighted code blocks and tables, streaming reasoning, compact tool cards, searchable model picker, diff previews before edits, approval modal, provider setup inside the app, slash commands and saved sessions.
+- **A TUI you will actually enjoy.** Truecolor night-forest theme with amber lemur-eye accents, a custom **LEMURIX** wordmark, git branch in the header, live Markdown with syntax-highlighted code blocks and tables, streaming reasoning, compact tool cards, a transcript scrollbar, reverse prompt search (`Ctrl+R`), prompt queueing while the agent works (with elapsed time in the footer), searchable model picker and saved sessions, scrollable approval diffs, provider setup inside the app and slash commands.
 - **Explicit permissions, safe defaults.** Three modes — **Plan**, **Ask**, **Auto**. Risky commands (`sudo`, `rm -r`, `git push --force`, `curl | sh`, publishes, …) always ask; catastrophic commands (`rm -rf /`, `mkfs`, disk overwrites, fork bombs, shutdown) are blocked outright. Files outside the workspace and credential-like files (`.env`, private keys, `auth.json`) need approval even in Auto mode.
 - **Multi-provider, one protocol.** Every provider speaks OpenAI-compatible Chat Completions, so one small client covers all of them. Live `/models` catalogs are refreshed and cached for 12 hours; OpenRouter's free, tool-capable list is fetched live.
 - **Zero runtime dependencies.** Plain Node.js ESM (20+). No build step, no SDK bloat, fast startup. Proprietary source, free to use through official builds.
@@ -99,19 +99,23 @@ Cycle with **Shift+Tab** or use `/mode`:
 | **Ask** (default) | automatic (inside workspace) | ask | ask | ask + warning | ask |
 | **Auto** | automatic | automatic | automatic | ask + warning | ask |
 
-Click-free approval modal: **←/→** choose, **Enter** confirm, **1/2/3** quick pick, **y** allow once, **a** allow this session, **Esc** deny, **Ctrl+C** deny and cancel the run. "Allow this session" covers the same file, exact command, or that folder (for outside-workspace access). `--allow-outside` / `permissions.allowOutsideWorkspace: true` skips outside-workspace prompts; credential files still ask.
+Click-free approval modal: **←/→** choose, **Enter** confirm, **1/2/3** quick pick, **y** allow once, **a** allow this session, **Esc** deny, **Ctrl+C** deny and cancel the run, **PgUp/PgDn** or **Shift+↑/↓** scroll long diffs. "Allow this session" covers the same file, exact command, or that folder (for outside-workspace access). `--allow-outside` / `permissions.allowOutsideWorkspace: true` skips outside-workspace prompts; credential files still ask.
 
 ### Keyboard
 
 | Key | Action |
 | --- | --- |
-| `Enter` | Send message / confirm overlay / select model |
+| `Enter` | Send message (while the agent is running, queues your next prompt — up to 3) / confirm overlay / select model |
 | `Ctrl+J` or `Alt+Enter` | Insert a newline (multi-line prompts, pasted code) |
 | `Shift+Tab` | Cycle mode: Plan → Ask → Auto |
 | `Tab` | Complete the highlighted slash command (otherwise inserts spaces) |
-| `Esc` | Cancel a running agent · close overlay · clear input · jump to the latest transcript line when scrolled up |
+| `F1` | Open the scrollable help screen |
+| `Ctrl+G` or `Alt+M` | Open the model picker (press again to close) |
+| `Alt+S` | Browse and search saved sessions in this folder |
+| `Ctrl+R` | Reverse prompt history search (filter, `↑↓`/`Ctrl+R` cycle, `Enter` use, `Esc` cancel) — or refresh live catalogs inside the model picker |
+| `Esc` | Cancel a running agent (dropping queued prompts) · close overlay · clear input · jump to the latest transcript line when scrolled up |
 | `Ctrl+C` | Cancel a run; clears non-empty input; press twice (or `Ctrl+D` on empty input) to quit |
-| `PgUp` / `PgDn`, mouse wheel | Scroll the transcript (mouse capture is on so the wheel scrolls content instead of triggering prompt history; hold **Shift** while dragging to select/copy text) |
+| `PgUp` / `PgDn`, mouse wheel | Scroll the transcript (mouse capture is on so the wheel scrolls content instead of triggering prompt history; hold **Shift** while dragging to select/copy text); also scrolls long approval diffs with **Shift+↑/↓** |
 | `↑` / `↓` | Scroll the transcript by 3 lines when the prompt is empty and the conversation overflows; while typing (or browsing history) they browse prompt history; in overlays they move the selection |
 | `Ctrl+P` / `Ctrl+N` | Prompt history from anywhere in the prompt (even when the prompt is empty or scrolled) |
 | `Home` / `End` | Jump to the top / latest of the transcript when the prompt is empty; otherwise move within the input line |
@@ -119,10 +123,9 @@ Click-free approval modal: **←/→** choose, **Enter** confirm, **1/2/3** quic
 | `Ctrl+O` | Expand/collapse tool output and diffs — or start browser sign-in on the OpenRouter login screen |
 | `Ctrl+T` | Expand/collapse model reasoning |
 | `Ctrl+L` | Force a full redraw |
-| `Ctrl+R` | Refresh live catalogs inside the model picker |
 | `Ctrl+U`, `Ctrl+W`, `Ctrl+A/E`, `Ctrl+K`, word keys | Standard line editing (also works in overlays) |
 
-Bracketed paste is supported, including multi-line pastes into the composer. When the transcript is scrolled up the footer shows `↑ N lines · PgDn/End to follow`; sending a message jumps back to the latest output.
+Bracketed paste is supported, including multi-line pastes into the composer. A right-edge scrollbar, footer elapsed time (`◆ 42s`) and `N queued` badge keep long runs readable. When the transcript is scrolled up the footer shows `↑ N lines · PgDn/End to follow`; sending a message jumps back to the latest output.
 
 ### Slash commands
 
@@ -151,9 +154,9 @@ Bracketed paste is supported, including multi-line pastes into the composer. Whe
 
 - **Model picker** — `auto` first, then pinned **★ Favorites** (if any), **Free · top pick from each provider** (one best free model per provider; connected ones are ready to use, unconnected ones are marked `needs key`), **More free models** across all providers, **Connected · may need credits / plan** (for example Mistral and NVIDIA) and **Not connected · other models**. Recently failed models carry a yellow `!` gutter marker and `rate-limited recently` / `failed recently` in their description (from the shared health cache). Type to filter by provider, model name, tag, `free`, `ready`, `limited`, or `needs key`; `Ctrl+F` toggles free-only, `Ctrl+B` toggles favorites-only, `Ctrl+T` pins/unpins, `Ctrl+R` refreshes. Selecting an unconnected model takes you straight to its login modal and then activates it. On OpenRouter, concrete `:free` models are ranked above the generic `openrouter/free` fallback router, which sits at the end of the free list with a `fallback router` label.
 - **Login** — pick a provider or go directly to its key screen, paste the hidden key, optional Account ID for Cloudflare, validate, save, refresh that provider's catalog. For OpenRouter, `Ctrl+O` starts browser sign-in (OAuth PKCE with a localhost callback) and shows a waiting spinner until the browser redirects back.
-- **Approval** — title, target and metadata, unified diff or command preview, risk warning, reason, and three actions. Diffs show hunk headers, context, additions and deletions; new files show `+` lines.
-- **Sessions** — scrollable list of this folder's saved sessions with relative time, message count and model.
-- **Help** — scrollable reference.
+- **Approval** — title, target and metadata, unified diff or command preview, risk warning, reason, and three actions. Diffs show hunk headers, context, additions and deletions; new files show `+` lines. Long diffs scroll with `PgUp`/`PgDn` or `Shift+↑/↓`, with line-count indicators.
+- **Sessions** — scrollable, searchable list of this folder's saved sessions with relative time, message count and model; type to filter by title, model or id, `Esc` clears the search then closes.
+- **Help** — scrollable reference (`F1` or `/help`).
 
 ### Tools
 

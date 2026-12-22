@@ -16,7 +16,7 @@ import { createPainter, detectColorLevel, sanitizeTerminal } from '../util/ansi.
 import { formatTokens, truncate, estimateTokens, parseModelSpec } from '../util/misc.js';
 import { displayPath, expandHome } from '../paths.js';
 import { THEME, getGlyphs } from './theme.js';
-import { renderFrame, pickerFilteredEntries } from './render.js';
+import { renderFrame, pickerFilteredEntries, filteredSessions } from './render.js';
 import { KeyStream } from './keyboard.js';
 import * as Ed from './editor.js';
 import { findCommand, parseSlash, slashMenuMatches } from './commands.js';
@@ -126,6 +126,49 @@ function hydrateItems(session) {
     }
   }
   return items;
+}
+
+/** Cheap git branch detection without spawning a subprocess. */
+export function detectGitBranch(cwd) {
+  try {
+    let dir = path.resolve(cwd || '.');
+    for (let i = 0; i < 8; i++) {
+      const gitPath = path.join(dir, '.git');
+      let gitDir = gitPath;
+      try {
+        if (fs.statSync(gitPath).isFile()) {
+          const match = /^gitdir:\s*(.+)$/m.exec(fs.readFileSync(gitPath, 'utf8'));
+          if (!match) break;
+          gitDir = path.resolve(dir, match[1].trim());
+        }
+      } catch {
+        /* not a git dir at this level */
+      }
+      try {
+        const head = fs.readFileSync(path.join(gitDir, 'HEAD'), 'utf8').trim();
+        if (head.startsWith('ref: refs/heads/')) return head.slice('ref: refs/heads/'.length);
+        if (head) return head.slice(0, 7);
+      } catch {
+        /* keep walking up */
+      }
+      const parent = path.dirname(dir);
+      if (parent === dir) break;
+      dir = parent;
+    }
+  } catch {
+    /* best effort */
+  }
+  return null;
+}
+
+function historyFromSession(session) {
+  const out = [];
+  for (const m of session?.messages || []) {
+    if (m.role !== 'user') continue;
+    const text = String(m.displayText || m.content || '').trim();
+    if (text && out[out.length - 1] !== text) out.push(text);
+  }
+  return out.slice(-100);
 }
 
 function lastStreamItem(state) {
@@ -243,12 +286,16 @@ export class TuiApp {
       catalog: null,
       catalogLoading: true,
       context: { tokens, limit: 96000 },
-      input: { value: '', cursor: 0, history: [], historyIndex: -1, draft: '' },
+      input: { value: '', cursor: 0, history: historyFromSession(session), historyIndex: -1, draft: '' },
       overlay: null,
+      historySearch: null,
       slashIndex: 0,
       scroll: 0,
       toast: null,
       running: false,
+      runStartedAt: null,
+      queued: [],
+      gitBranch: detectGitBranch(cwd),
       compacting: null,
       runAbort: null,
       compactAbort: null,
@@ -502,7 +549,7 @@ export class TuiApp {
     this.state.sessions = list;
     if (this.state.overlay?.type === 'sessions') {
       this.state.overlay.list = this.store.list({ cwd: this.cwd, limit: 40 });
-      const len = this.state.overlay.list.length;
+      const len = filteredSessions(this.state.overlay).length;
       this.state.overlay.index = Math.max(0, Math.min(Math.max(0, len - 1), this.state.overlay.index || 0));
     }
     this.requestRender();
@@ -541,6 +588,20 @@ export class TuiApp {
       return;
     }
     const ov = this.state.overlay;
+    if (ov?.type === 'model' && (key.name === 'ctrl-g' || key.name === 'alt-m')) {
+      this.state.overlay = null;
+      this.requestRender();
+      return;
+    }
+    if (!ov) {
+      if (key.name === 'f1') return this.openHelpOverlay();
+      if ((key.name === 'ctrl-g' || key.name === 'alt-m') && !this.state.compacting && !this.state.historySearch) {
+        return this._runAsync(this.openModelPicker());
+      }
+      if (key.name === 'alt-s' && !this.state.running && !this.state.compacting && !this.state.historySearch) {
+        return this.openSessionsOverlay();
+      }
+    }
     if (ov) {
       if (ov.type === 'approval') return this.handleApprovalKey(key);
       if (ov.type === 'model') return this.handleModelKey(key);
@@ -567,6 +628,7 @@ export class TuiApp {
   // -------------------------------------------------------------------------
 
   handleComposerKey(key) {
+    if (this.state.historySearch) return this.handleHistorySearchKey(key);
     const k = key.name;
     const st = this.state;
     const matches = this._matches();
@@ -667,6 +729,10 @@ export class TuiApp {
       else this.abortRun();
       return;
     }
+    if (k === 'ctrl-r') {
+      this.openHistorySearch();
+      return;
+    }
     if (k === 'ctrl-o') {
       st.verboseTools = !st.verboseTools;
       this.toast(st.verboseTools ? 'Tool output: expanded' : 'Tool output: collapsed', 'info', 1400);
@@ -679,6 +745,81 @@ export class TuiApp {
     }
     if (k === 'pageup' || k === 'wheel-up') return this.scrollBy(k === 'pageup' ? 10 : 3);
     if (k === 'pagedown' || k === 'wheel-down') return this.scrollBy(k === 'pagedown' ? -10 : -3);
+  }
+
+  // -------------------------------------------------------------------------
+  // Reverse prompt history search (Ctrl+R)
+  // -------------------------------------------------------------------------
+
+  openHistorySearch() {
+    const st = this.state;
+    const history = st.input.history || [];
+    if (!history.length) {
+      this.toast('No prompt history yet.', 'info', 1800);
+      return;
+    }
+    st.historySearch = { query: '', matches: history.slice().reverse(), index: 0, restore: st.input.value, restoreCursor: st.input.cursor };
+    this.requestRender();
+  }
+
+  _refreshHistorySearch(query) {
+    const hs = this.state.historySearch;
+    if (!hs) return;
+    const q = String(query || '').trim().toLowerCase();
+    const history = (this.state.input.history || []).slice().reverse();
+    hs.query = String(query || '');
+    hs.matches = q ? history.filter((t) => String(t).toLowerCase().includes(q)) : history;
+    hs.index = 0;
+    this.requestRender();
+  }
+
+  handleHistorySearchKey(key) {
+    const hs = this.state.historySearch;
+    if (!hs) return;
+    const k = key.name;
+    const n = hs.matches.length;
+    const sel = Math.max(0, Math.min(Math.max(0, n - 1), hs.index || 0));
+    if (k === 'escape' || k === 'ctrl-c' || k === 'ctrl-g') {
+      this.state.input.value = hs.restore || '';
+      this.state.input.cursor = Math.min(hs.restoreCursor || 0, this.state.input.value.length);
+      this.state.input.historyIndex = -1;
+      this.state.historySearch = null;
+      this.requestRender();
+      return;
+    }
+    if (k === 'ctrl-r' || k === 'up' || k === 'history-prev') {
+      if (n) hs.index = (sel + 1) % n;
+      this.requestRender();
+      return;
+    }
+    if (k === 'down' || k === 'history-next') {
+      if (n) hs.index = (sel - 1 + n) % n;
+      this.requestRender();
+      return;
+    }
+    if (k === 'text' || k === 'paste') {
+      this._refreshHistorySearch(hs.query + sanitizeTerminal(key.text || '').replace(/\s+/g, ' '));
+      return;
+    }
+    if (k === 'backspace') {
+      this._refreshHistorySearch([...(hs.query || '')].slice(0, -1).join(''));
+      return;
+    }
+    if (k === 'ctrl-u') {
+      this._refreshHistorySearch('');
+      return;
+    }
+    if (k === 'enter' && n) {
+      const text = hs.matches[sel];
+      const inp = this.state.input;
+      inp.value = text;
+      inp.cursor = text.length;
+      inp.historyIndex = -1;
+      inp.draft = '';
+      this.state.slashIndex = 0;
+      this.state.historySearch = null;
+      this.requestRender();
+    }
   }
 
   _applyEdit(res) {
@@ -780,7 +921,9 @@ export class TuiApp {
     const st = this.state;
     if (st.runAbort) {
       st.runAbort.abort();
-      this.toast('Cancelling…', 'warn', 1200);
+      const dropped = (st.queued || []).length;
+      st.queued = [];
+      this.toast(dropped ? `Cancelling… (${dropped} queued message${dropped === 1 ? '' : 's'} dropped)` : 'Cancelling…', 'warn', 1400);
     } else if (st.compactAbort) {
       st.compactAbort.abort();
       this.toast('Cancelling compaction…', 'warn', 1200);
@@ -801,7 +944,25 @@ export class TuiApp {
     const text = inp.value.trim();
     if (!text) return;
     if (st.running) {
-      this.toast('Agent is running — press Esc to cancel first.', 'warn', 2000);
+      if (text.startsWith('/')) {
+        this.toast('Slash commands are unavailable while the agent is running.', 'warn', 2000);
+        return;
+      }
+      if (st.queued.length >= 3) {
+        this.toast('Queue is full (3 messages) — press Esc to cancel the run.', 'warn', 2200);
+        return;
+      }
+      if (inp.history[inp.history.length - 1] !== text) {
+        inp.history.push(text);
+        if (inp.history.length > 100) inp.history.shift();
+      }
+      st.queued.push(text);
+      inp.value = '';
+      inp.cursor = 0;
+      inp.historyIndex = -1;
+      inp.draft = '';
+      this.toast(`Queued message ${st.queued.length}/3 · Esc cancels the run`, 'info', 2000);
+      this.requestRender();
       return;
     }
     if (st.compacting) {
@@ -1381,6 +1542,8 @@ export class TuiApp {
       s.cwd = this.cwd;
       this.session = s;
       this.state.items = hydrateItems(s);
+      this.state.input.history = historyFromSession(s);
+      this.state.input.historyIndex = -1;
       this.state.overlay = null;
       this.state.activeSpec = null;
       this.state.currentStreamId = null;
@@ -1571,7 +1734,7 @@ export class TuiApp {
   }
 
   openSessionsOverlay() {
-    this.state.overlay = { type: 'sessions', index: 0, list: this.store.list({ cwd: this.cwd, limit: 40 }) };
+    this.state.overlay = { type: 'sessions', index: 0, query: '', list: this.store.list({ cwd: this.cwd, limit: 40 }) };
     this.requestRender();
   }
 
@@ -1579,9 +1742,36 @@ export class TuiApp {
     const ov = this.state.overlay;
     if (!ov || ov.type !== 'sessions') return;
     const k = key.name;
-    const list = ov.list || [];
+    const list = filteredSessions(ov);
     if (k === 'escape' || k === 'ctrl-c') {
-      this.state.overlay = null;
+      if (ov.query) {
+        ov.query = '';
+        ov.index = 0;
+        this.requestRender();
+      } else {
+        this.state.overlay = null;
+        this.requestRender();
+      }
+      return;
+    }
+    if (k === 'text' || k === 'paste') {
+      const t = sanitizeTerminal(key.text || '').replace(/\s+/g, ' ');
+      if (t) {
+        ov.query = (ov.query || '') + t;
+        ov.index = 0;
+        this.requestRender();
+      }
+      return;
+    }
+    if (k === 'backspace') {
+      ov.query = [...(ov.query || '')].slice(0, -1).join('');
+      ov.index = 0;
+      this.requestRender();
+      return;
+    }
+    if (k === 'ctrl-u') {
+      ov.query = '';
+      ov.index = 0;
       this.requestRender();
       return;
     }
@@ -1875,6 +2065,15 @@ export class TuiApp {
     const n = opts.length;
     const sel = Math.max(0, Math.min(n - 1, ov.selected || 0));
     const k = key.name;
+    if (k === 'pageup' || k === 'pagedown' || k === 'shift-up' || k === 'shift-down') {
+      const max = ov._maxPreviewScroll || 0;
+      if (max > 0) {
+        const delta = k === 'pageup' || k === 'shift-up' ? -6 : 6;
+        ov.previewScroll = Math.max(0, Math.min(max, (ov.previewScroll || 0) + delta));
+        this.requestRender();
+      }
+      return;
+    }
     if (k === 'left' || k === 'up' || k === 'shift-tab' || k === 'wheel-up' || k === 'history-prev') {
       ov.selected = (sel - 1 + n) % n;
       this.requestRender();
@@ -1921,6 +2120,8 @@ export class TuiApp {
     if (appendUserItem) st.items.push({ type: 'user', text: displayText ?? promptText, at: Date.now() });
     st.scroll = 0;
     st.running = true;
+    st.runStartedAt = Date.now();
+    st.gitBranch = detectGitBranch(this.cwd);
     st.activeSpec = null;
     st.currentStreamId = null;
     const ac = new AbortController();
@@ -1950,13 +2151,26 @@ export class TuiApp {
       }
     } finally {
       st.running = false;
+      st.runStartedAt = null;
       st.runAbort = null;
       st.activeSpec = null;
       st.currentStreamId = null;
       if (!this.disposed) {
         this.loadSessions();
+        this.drainQueue();
         this.requestRender();
       }
+    }
+  }
+
+  /** Start the next queued prompt (if any) once the current run finishes. */
+  drainQueue() {
+    const st = this.state;
+    if (this.disposed || st.compacting) return;
+    const next = st.queued?.shift();
+    if (next) {
+      this.toast('Running queued message…', 'info', 1400);
+      this._runAsync(this.startAgentTurn(next));
     }
   }
 

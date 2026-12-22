@@ -37,6 +37,10 @@ const CSI_KEYS = new Map(
     '\x1b\b': 'word-backspace',
     '\x1b\r': 'newline',
     '\x1b\n': 'newline',
+    '\x1bOP': 'f1',
+    '\x1b[11~': 'f1',
+    '\x1bm': 'alt-m',
+    '\x1bs': 'alt-s',
   }),
 );
 
@@ -65,6 +69,7 @@ const CONTROL_KEYS = new Map([
   ['\x12', 'ctrl-r'],
   ['\x14', 'ctrl-t'],
   ['\x0f', 'ctrl-o'],
+  ['\x07', 'ctrl-g'],
   ['\x1a', 'ctrl-z'],
 ]);
 

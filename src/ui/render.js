@@ -54,7 +54,8 @@ export function renderHeader(state, width, P, theme, glyphs) {
   const modelChip = S(` ${glyphs.brandAlt} ${modelText} `, { fg: mColor, bg: theme.panelAlt, bold: true });
   const right = modePill + S(' ') + modelChip + (ctxChip ? S(' ') + ctxChip : '') + S(' ');
   const rightW = stringWidth(right);
-  const cwdLabel = sanitizeTerminal(displayPath(state.cwd));
+  const branch = state.gitBranch ? ` ${glyphs.branchSep} ${sanitizeTerminal(state.gitBranch)}` : '';
+  const cwdLabel = sanitizeTerminal(displayPath(state.cwd)) + branch;
   let cwdPart = '';
   let cwdW = 0;
   const roomForCwd = width - brandW - rightW;
@@ -67,7 +68,7 @@ export function renderHeader(state, width, P, theme, glyphs) {
   return brand + cwdPart + S(' '.repeat(gap)) + right;
 }
 
-export function renderFooter(state, width, P, theme, glyphs) {
+export function renderFooter(state, width, P, theme, glyphs, now = Date.now()) {
   const key = (k) => P.fg(theme.textDim, k);
   const txt = (t) => P.fg(theme.textFaint, t);
   const dot = txt(' · ');
@@ -83,34 +84,74 @@ export function renderFooter(state, width, P, theme, glyphs) {
   const ov = state.overlay;
   if (ov) {
     let left;
-    if (ov.type === 'approval') left = '  ' + key('←→') + txt(' choose') + dot + key('Enter') + txt(' confirm') + dot + key('1/2/3') + txt(' quick pick') + dot + key('Esc') + txt(' deny');
-    else if (ov.type === 'model') left = '  ' + key('↑↓') + txt(' move') + dot + key('Enter') + txt(' select') + dot + key('Ctrl+F') + txt(' free') + dot + key('Ctrl+B') + txt(' ★ filter') + dot + key('Ctrl+T') + txt(' pin') + dot + key('Ctrl+R') + txt(' refresh') + dot + key('Esc') + txt(' close');
+    if (ov.type === 'approval') {
+      left = '  ' + key('←→') + txt(' choose') + dot + key('Enter') + txt(' confirm') + dot + key('1/2/3') + txt(' quick pick');
+      if (ov._previewRows > ov._previewBudget) left += dot + key('PgUp/PgDn') + txt(' diff');
+      left += dot + key('Esc') + txt(' deny');
+    } else if (ov.type === 'model') left = '  ' + key('↑↓') + txt(' move') + dot + key('Enter') + txt(' select') + dot + key('Ctrl+F') + txt(' free') + dot + key('Ctrl+B') + txt(' ★ filter') + dot + key('Ctrl+T') + txt(' pin') + dot + key('Ctrl+R') + txt(' refresh') + dot + key('Esc') + txt(' close');
     else if (ov.type === 'login') left = ov.stage === 'pick' ? '  ' + key('↑↓') + txt(' move') + dot + key('Enter') + txt(' connect') + dot + key('Esc') + txt(' close') : '  ' + key('Enter') + txt(' verify & save') + dot + key('Esc') + txt(' back');
     else if (ov.type === 'help') left = '  ' + key('↑↓ / PgUp / PgDn') + txt(' scroll') + dot + key('Esc') + txt(' close');
-    else if (ov.type === 'sessions') left = '  ' + key('↑↓') + txt(' move') + dot + key('Enter') + txt(' resume') + dot + key('Esc') + txt(' close');
+    else if (ov.type === 'sessions') left = '  ' + key('↑↓') + txt(' move') + dot + key('type') + txt(' search') + dot + key('Enter') + txt(' resume') + dot + key('Esc') + txt(' close');
     else left = '  ' + key('Esc') + txt(' close');
     return fit(left, width);
   }
-  let left;
-  if (state.compacting) left = '  ' + key('Esc') + txt(' cancel compaction');
-  else if (state.running) left = '  ' + key('Esc') + txt(' cancel') + dot + key('Ctrl+O') + txt(' tools') + dot + key('PgUp/PgDn') + txt(' scroll');
-  else if (state.scroll > 0) left = '  ' + key('Esc/End') + txt(' jump to latest') + dot + key('↑↓/PgUp') + txt(' scroll');
-  else if (width < 76) left = '  ' + key('/') + txt(' commands') + dot + key('Shift+Tab') + txt(' mode') + dot + key('↑↓') + txt(' scroll');
-  else left = '  ' + key('Enter') + txt(' send') + dot + key('Ctrl+J') + txt(' newline') + dot + key('/') + txt(' commands') + dot + key('Shift+Tab') + txt(' mode') + dot + key('↑↓/PgUp') + txt(' scroll');
-
+  if (state.historySearch) {
+    return fit('  ' + key('↑↓ / Ctrl+R') + txt(' cycle') + dot + key('Enter') + txt(' use prompt') + dot + key('Esc') + txt(' cancel'), width);
+  }
   let right = '';
   if (width >= 60) {
+    const queued = state.queued?.length || 0;
     if (state.scroll > 0) {
       right = P.fg(theme.accent, `↑ ${state.scroll} lines · PgDn/End to follow `);
+    } else if (state.running) {
+      const elapsed = formatDuration(Math.max(0, now - (state.runStartedAt || now)));
+      right = P.fg(theme.accent, `${glyphs.brand} ${elapsed}`) + (queued ? P.fg(theme.accentHi, ` · ${queued} queued`) : '') + ' ';
     } else if (state.context?.tokens) {
       const pct = Math.min(100, Math.round((state.context.tokens / state.context.limit) * 100));
       const c = pct >= 85 ? theme.red : pct >= 65 ? theme.yellow : theme.textFaint;
       right = P.fg(c, `ctx ${pct}% · ${formatTokens(state.context.tokens)}/${formatTokens(state.context.limit)} `);
     } else if (state.readyCount !== undefined && state.readyCount !== null) {
-      right = txt(`${state.readyCount} provider${state.readyCount === 1 ? '' : 's'} ready `);
+      right = (queued ? P.fg(theme.accentHi, `${queued} queued · `) : '') + txt(`${state.readyCount} provider${state.readyCount === 1 ? '' : 's'} ready `);
+    } else if (queued) {
+      right = P.fg(theme.accentHi, `${queued} queued `);
     }
   }
-  if (stringWidth(left) + stringWidth(right) + 2 > width) right = '';
+  if (stringWidth(right) + 30 > width) right = '';
+
+  // Hints are ordered by importance and appended only while they fit beside
+  // the right-hand status, so context/elapsed info is never pushed off-screen.
+  const joinHints = (hints, budget) => {
+    let out = '  ' + hints[0];
+    for (let i = 1; i < hints.length; i++) {
+      const next = out + dot + hints[i];
+      if (stringWidth(next) > budget) break;
+      out = next;
+    }
+    return out;
+  };
+  const budget = width - stringWidth(right) - 2;
+  let left;
+  if (state.compacting) left = '  ' + key('Esc') + txt(' cancel compaction');
+  else if (state.running) {
+    left = joinHints([
+      key('Esc') + txt(' cancel'),
+      key('Enter') + txt(' queue next'),
+      key('Ctrl+O') + txt(' tools'),
+      key('PgUp/PgDn') + txt(' scroll'),
+    ], budget);
+  } else if (state.scroll > 0) {
+    left = joinHints([key('Esc/End') + txt(' jump to latest'), key('↑↓/PgUp') + txt(' scroll')], budget);
+  } else {
+    left = joinHints([
+      key('Enter') + txt(' send'),
+      key('/') + txt(' commands'),
+      key('Shift+Tab') + txt(' mode'),
+      key('↑↓/PgUp') + txt(' scroll'),
+      key('Ctrl+R') + txt(' history'),
+      key('Ctrl+G') + txt(' models'),
+      key('Ctrl+J') + txt(' newline'),
+    ], budget);
+  }
   const gap = Math.max(1, width - stringWidth(left) - stringWidth(right));
   return fit(left + ' '.repeat(gap) + right, width);
 }
@@ -539,21 +580,17 @@ export function computeComposer(state, contentW, P, theme, glyphs) {
   const borderColor = disabled ? theme.border : modeColor;
   const b = (s) => P.fg(borderColor, s);
   const label = info.label;
-  const top =
-    b(glyphs.tl + glyphs.h) +
-    ' ' +
-    P.fg(borderColor, label, { bold: true }) +
-    ' ' +
-    b(glyphs.h.repeat(Math.max(0, contentW - 6 - label.length))) +
-    b(glyphs.h) +
-    b(glyphs.tr);
+  const queued = state.queued || [];
+  const queueRight = queued.length ? P.fg(theme.accentHi, `${queued.length} queued: "${truncate(sanitizeTerminal(queued[0]), 30)}"`) : '';
+  const top = topBorder(contentW, label, queueRight, P, theme, glyphs, { borderColor, titleColor: borderColor });
   const textW = Math.max(6, contentW - 6);
   const innerW = Math.max(8, contentW - 4);
   const rows = [];
   let placeholder = 'Ask Lemurix to build, fix, or explain…   / commands · Shift+Tab mode';
   if (state.overlay?.type === 'approval') placeholder = 'Waiting for your approval above…';
   else if (state.overlay) placeholder = '';
-  else if (state.running) placeholder = 'Agent is working — Esc cancels. Type your next message…';
+  else if (state.historySearch) placeholder = 'Search prompt history… Esc cancels';
+  else if (state.running) placeholder = queued.length ? 'Next message queued · Esc cancels run' : 'Agent is working — Enter queues your next message, Esc cancels';
   else if (state.compacting) placeholder = 'Compacting…';
   const empty = state.input.value.length === 0;
   const cursor = P.level > 0 ? P.style(' ', { inverse: true }) : P.fg(theme.accent, '▏');
@@ -585,6 +622,42 @@ export function computeComposer(state, contentW, P, theme, glyphs) {
   const boxLines = [top, ...rows, bottom];
   const lines = [...menuLines, ...boxLines].map((l) => (stringWidth(l) > contentW ? truncateAnsi(l, contentW) : l));
   return { lines, height: lines.length, layout, window: win, boxLines, menuLines, matches };
+}
+
+/**
+ * Reverse prompt history search (Ctrl+R in the composer). Rendered directly
+ * above the composer so the user keeps visual context of the conversation.
+ */
+export function renderHistorySearch(state, width, P, theme, glyphs, maxHeight = 12) {
+  const hs = state.historySearch;
+  if (!hs) return [];
+  const modalW = Math.max(48, Math.min(width - 4, 88));
+  const innerW = modalW - 4;
+  const matches = hs.matches || [];
+  const maxList = Math.max(1, Math.min(6, maxHeight - 3));
+  const sel = Math.max(0, Math.min(Math.max(0, matches.length - 1), hs.index || 0));
+  const start = Math.max(0, Math.min(Math.max(0, matches.length - maxList), sel - maxList + 1));
+  const shown = matches.slice(start, start + maxList);
+  const lines = [];
+  if (!shown.length) {
+    lines.push(P.fg(theme.textFaint, truncate(`No prompts match "${sanitizeTerminal(hs.query || '')}"`, innerW)));
+  }
+  shown.forEach((text, i) => {
+    const selected = start + i === sel;
+    const one = truncate(sanitizeTerminal(String(text).replace(/\s+/g, ' ')), Math.max(10, innerW - 2));
+    lines.push((selected ? P.fg(theme.accent, glyphs.pointer) + ' ' : '  ') + P.fg(selected ? theme.text : theme.textDim, one));
+  });
+  const right = P.fg(theme.accent, 'search: ' + sanitizeTerminal(hs.query || '')) + (P.level > 0 ? P.style(' ', { inverse: true }) : P.fg(theme.accent, '▏'));
+  return boxModal({
+    width: modalW,
+    title: 'Prompt history',
+    rightText: right,
+    lines: [...lines, P.fg(theme.textFaint, '↑↓ / Ctrl+R cycle · Enter use · Esc cancel')],
+    P,
+    theme,
+    glyphs,
+    borderColor: theme.accent,
+  });
 }
 
 // ===========================================================================
@@ -847,10 +920,23 @@ function renderApprovalOverlay(state, overlay, { width, height, P, theme, glyphs
   // Reserve space for buttons + hint + borders.
   const fixedRows = headerRows.length + 1 + (tailRows.length ? tailRows.length + 1 : 0) + 1 + 1;
   const previewBudget = Math.max(1, height - 2 - fixedRows);
-  let shownPreview = previewRows;
-  if (previewRows.length > previewBudget) {
-    if (previewBudget <= 1) shownPreview = previewRows.slice(0, 1);
-    else shownPreview = [...previewRows.slice(0, previewBudget - 1), '  ' + P.fg(theme.textFaint, `… ${previewBudget > 0 ? previewRows.length - previewBudget + 1 : 0} more lines hidden`)];
+  const maxPreviewScroll = Math.max(0, previewRows.length - previewBudget);
+  // Expose layout metrics for keyboard scrolling (same pattern as state.maxScroll).
+  overlay._previewRows = previewRows.length;
+  overlay._previewBudget = previewBudget;
+  overlay._maxPreviewScroll = maxPreviewScroll;
+  const previewScroll = Math.max(0, Math.min(maxPreviewScroll, overlay.previewScroll || 0));
+  const shownPreview = previewRows.slice(previewScroll, previewScroll + previewBudget);
+  const remaining = previewRows.length - previewScroll - shownPreview.length;
+  if (shownPreview.length === 1 && (previewScroll > 0 || remaining > 0)) {
+    shownPreview[0] = '  ' + P.fg(theme.textFaint, `↑ ${previewScroll} · ↓ ${remaining} lines · PgUp/PgDn`);
+  } else {
+    if (previewScroll > 0 && shownPreview.length) {
+      shownPreview[0] = '  ' + P.fg(theme.textFaint, `↑ ${previewScroll} line${previewScroll === 1 ? '' : 's'} above · PgUp`);
+    }
+    if (remaining > 0 && shownPreview.length) {
+      shownPreview[shownPreview.length - 1] = '  ' + P.fg(theme.textFaint, `↓ ${remaining} more line${remaining === 1 ? '' : 's'} · PgDn`);
+    }
   }
 
   const options = [{ key: 'once', label: 'Allow once', short: 'Once', color: theme.green }];
@@ -889,13 +975,17 @@ function renderHelpOverlay(state, overlay, { width, height, P, theme, glyphs }) 
   const row = (k, d) => push('  ' + P.fg(theme.text, k.padEnd(20)) + P.fg(theme.textDim, d));
 
   sec('Keyboard');
-  row('Enter', 'Send message');
+  row('Enter', 'Send message · while running, queues your next prompt (up to 3)');
   row('Ctrl+J / Alt+Enter', 'Insert a new line');
   row('Shift+Tab', 'Cycle mode: Plan → Ask → Auto');
+  row('Ctrl+G / Alt+M', 'Open the model picker');
+  row('Alt+S', 'Browse and search saved sessions');
+  row('F1', 'Open this help screen');
+  row('Ctrl+R', 'Search prompt history (reverse-i-search)');
   row('Esc', 'Cancel a run · close overlay · clear input · jump to latest');
   row('Ctrl+C', 'Cancel a run, or press twice to quit');
   row('↑ / ↓ · wheel', 'Scroll the transcript (↑/↓ when the prompt is empty; wheel anywhere)');
-  row('PgUp / PgDn', 'Scroll the transcript a page at a time');
+  row('PgUp / PgDn', 'Scroll the transcript or an approval diff');
   row('Home / End', 'Jump to top / latest (when the prompt is empty)');
   row('Ctrl+P / Ctrl+N', 'Browse prompt history from anywhere in the prompt');
   row('Ctrl+O', 'Expand or collapse tool output');
@@ -929,13 +1019,20 @@ function renderHelpOverlay(state, overlay, { width, height, P, theme, glyphs }) 
   return boxModal({ width: modalW, title: 'Help', rightText: right, lines: [...shown, hint], P, theme, glyphs, borderColor: theme.accent });
 }
 
+export function filteredSessions(overlay) {
+  const list = overlay.list || [];
+  const q = String(overlay.query || '').trim().toLowerCase();
+  if (!q) return list;
+  return list.filter((s) => `${s.title || ''} ${s.model || ''} ${s.id || ''} ${s.messageCount || 0}`.toLowerCase().includes(q));
+}
+
 function renderSessionsOverlay(state, overlay, { width, height, P, theme, glyphs }) {
   const modalW = Math.max(46, Math.min(width - 4, 86));
   const innerW = modalW - 4;
-  const list = overlay.list || [];
+  const list = filteredSessions(overlay);
   const lines = [];
   if (!list.length) {
-    lines.push(P.fg(theme.textFaint, 'No saved sessions in this folder yet.'));
+    lines.push(P.fg(theme.textFaint, overlay.query ? `No sessions match "${sanitizeTerminal(overlay.query)}".` : 'No saved sessions in this folder yet.'));
   } else {
     const g = glyphs;
     const maxList = Math.max(3, height - 4);
@@ -959,8 +1056,11 @@ function renderSessionsOverlay(state, overlay, { width, height, P, theme, glyphs
     });
   }
   lines.push('');
-  lines.push(P.fg(theme.textFaint, '↑↓ move · Enter resume · Esc close'));
-  const right = P.fg(theme.textFaint, list.length ? `${Math.min(list.length, (overlay.index || 0) + 1)}/${list.length}` : '');
+  lines.push(P.fg(theme.textFaint, '↑↓ move · type to search · Enter resume · Esc close'));
+  const searchRight = overlay.query
+    ? P.fg(theme.accent, `search: ${sanitizeTerminal(overlay.query)}`) + (P.level > 0 ? P.style(' ', { inverse: true }) : P.fg(theme.accent, '▏'))
+    : P.fg(theme.textFaint, 'type to search') + (P.level > 0 ? P.style(' ', { inverse: true }) : '');
+  const right = list.length ? `${Math.min(list.length, (overlay.index || 0) + 1)}/${list.length}  ` + searchRight : searchRight;
   return boxModal({ width: modalW, title: 'Resume a session', rightText: right, lines, P, theme, glyphs, borderColor: theme.accent });
 }
 
@@ -994,11 +1094,11 @@ export function renderFrame(state, { width, height, P, theme = THEME, glyphs = g
     return lines.slice(0, height).map((l) => fit(l, width)).join('\r\n');
   }
   const header = renderHeader(state, width, P, theme, glyphs);
-  const footer = renderFooter(state, width, P, theme, glyphs);
   const contentW = Math.max(28, Math.min(width - 4, 112));
   const marginL = Math.max(2, Math.floor((width - contentW) / 2));
   const composer = computeComposer(state, contentW, P, theme, glyphs);
-  const bodyH = Math.max(1, height - 1 - 1 - composer.height);
+  const historyLines = state.historySearch ? renderHistorySearch(state, contentW, P, theme, glyphs, height - composer.height - 3) : [];
+  const bodyH = Math.max(1, height - 1 - 1 - composer.height - historyLines.length);
 
   // Base body.
   let base = [];
@@ -1023,6 +1123,16 @@ export function renderFrame(state, { width, height, P, theme = THEME, glyphs = g
   // Normalize base body to exact body height and full width.
   const body = [];
   for (let i = 0; i < bodyH; i++) body.push(fit(base[i] || '', width));
+  // Right-edge scrollbar when the transcript has scrollback.
+  if (state.maxScroll > 0 && width >= 46) {
+    const thumbH = Math.max(1, Math.min(bodyH, Math.round((bodyH / (bodyH + state.maxScroll)) * bodyH)));
+    const thumbTop = Math.round((state.scroll / state.maxScroll) * (bodyH - thumbH));
+    for (let i = 0; i < bodyH; i++) {
+      const active = i >= thumbTop && i < thumbTop + thumbH;
+      const glyph = P.fg(active ? theme.accent : theme.borderSoft, active ? glyphs.scrollThumb : glyphs.scrollTrack);
+      body[i] = fit(truncateAnsi(body[i], width - 1) + glyph, width);
+    }
+  }
 
   let overlayLines = [];
   if (state.overlay) {
@@ -1038,10 +1148,15 @@ export function renderFrame(state, { width, height, P, theme = THEME, glyphs = g
     }
   }
 
+  // Compute footer after overlays so layout metrics (e.g. approval diff
+  // scrollability) are available on the very first frame.
+  const footer = renderFooter(state, width, P, theme, glyphs, now);
+  const histLines = historyLines.map((l) => fit((l ? ' '.repeat(marginL) + l : ''), width));
   const compLines = composer.lines.map((l) => fit((l ? ' '.repeat(marginL) + l : ''), width));
   const lines = [];
   lines.push(fit(header, width));
   lines.push(...body);
+  lines.push(...histLines);
   lines.push(...compLines);
   lines.push(fit(footer, width));
   // Guarantee exact height.

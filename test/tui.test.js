@@ -1,13 +1,18 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
 import { KeyStream } from '../src/ui/keyboard.js';
 import * as Ed from '../src/ui/editor.js';
-import { renderFrame, pickerFilteredEntries, buildPickerRows, computeComposer, renderFooter, renderHeader } from '../src/ui/render.js';
+import {
+  renderFrame, pickerFilteredEntries, buildPickerRows, computeComposer,
+  renderFooter, renderHeader, renderHistorySearch, filteredSessions,
+} from '../src/ui/render.js';
 import { createPainter, stringWidth, stripAnsi } from '../src/util/ansi.js';
 import { THEME, getGlyphs } from '../src/ui/theme.js';
+import { TuiApp, detectGitBranch } from '../src/ui/tui.js';
 import { parseArgv } from '../src/cli.js';
 
 const delay = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -781,4 +786,308 @@ test('cli: parseArgv handles implicit run, commands, flags, resume and errors', 
 
   assert.throws(() => parseArgv(['--nope']), (err) => err.name === 'CliError' && err.exitCode === 2 && /Unknown option --nope/.test(err.message));
   assert.throws(() => parseArgv(['--model']), (err) => err.name === 'CliError' && /needs a value/.test(err.message));
+});
+
+// ---------------------------------------------------------------------------
+// TUI experience: shortcuts, history search, queue, sessions, scrollbars
+// ---------------------------------------------------------------------------
+
+function isolatedTui({ cwd = null, stateOverrides = {} } = {}) {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'lemurix-tui-'));
+  const envKeys = [
+    'LEMURIX_CONFIG_DIR', 'LEMURIX_DATA_DIR', 'LEMURIX_CACHE_DIR',
+    'FUSE_CONFIG_DIR', 'FUSE_DATA_DIR', 'FUSE_CACHE_DIR',
+  ];
+  const prev = Object.fromEntries(envKeys.map((k) => [k, process.env[k]]));
+  for (const k of envKeys) process.env[k] = path.join(tmp, 'xdg', k);
+  let app;
+  try {
+    app = new TuiApp({
+      parsed: { flags: {}, positionals: [] },
+      ui: {},
+      config: { model: 'auto', mode: 'auto', providers: {}, ui: {} },
+      cwd: cwd || tmp,
+    });
+  } catch (err) {
+    for (const k of envKeys) {
+      if (prev[k] === undefined) delete process.env[k];
+      else process.env[k] = prev[k];
+    }
+    fs.rmSync(tmp, { recursive: true, force: true });
+    throw err;
+  }
+  app.flush = () => {};
+  app.cleanup = () => {
+    app.disposed = true;
+    clearTimeout(app._renderTimer);
+    clearTimeout(app._toastTimer);
+  };
+  Object.assign(app.state, stateOverrides);
+  const restore = () => {
+    app.cleanup();
+    for (const k of envKeys) {
+      if (prev[k] === undefined) delete process.env[k];
+      else process.env[k] = prev[k];
+    }
+    fs.rmSync(tmp, { recursive: true, force: true });
+  };
+  return { app, tmp, restore };
+}
+
+test('keyboard: parses F1, Ctrl+G, Alt+M and Alt+S', async () => {
+  const keys = [];
+  const ks = new KeyStream({ onKey: (k) => keys.push(k), escDelayMs: 12 });
+  ks.feed('\x1bOP\x07\x1bm\x1bs\x1b[11~');
+  await delay(40);
+  assert.deepEqual(keys.map((k) => k.name), ['f1', 'ctrl-g', 'alt-m', 'alt-s', 'f1']);
+});
+
+test('detectGitBranch: reads branch from a .git directory or a linked worktree', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'lemurix-git-'));
+  try {
+    const repo = path.join(tmp, 'repo');
+    fs.mkdirSync(path.join(repo, '.git', 'refs', 'heads'), { recursive: true });
+    fs.writeFileSync(path.join(repo, '.git', 'HEAD'), 'ref: refs/heads/feature/lemurix\n');
+    assert.equal(detectGitBranch(repo), 'feature/lemurix');
+    assert.equal(detectGitBranch(path.join(repo, 'nested')), 'feature/lemurix');
+
+    const wt = path.join(tmp, 'worktree');
+    fs.mkdirSync(wt, { recursive: true });
+    fs.writeFileSync(path.join(wt, '.git'), `gitdir: ${path.join(repo, '.git')}\n`);
+    assert.equal(detectGitBranch(wt), 'feature/lemurix');
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+  assert.equal(detectGitBranch(os.tmpdir()), null);
+});
+
+test('render: header shows git branch, scrollbar, elapsed time and queued badge', () => {
+  const now = 1700000000000;
+  const items = [];
+  for (let i = 0; i < 22; i++) items.push({ type: 'user', text: `long message number ${i} to fill the transcript` });
+  const st = baseState({
+    gitBranch: 'main',
+    running: true,
+    runStartedAt: now - 65_000,
+    queued: ['fix the parser'],
+    items,
+  });
+  const { plain, text } = frameLines(st, { width: 110, height: 26, now });
+  assert.match(plain[0], /main/);
+  assert.match(plain[0], /⌁/);
+  assert.match(text, /1 queued: "fix the parser"/);
+  assert.match(plain.at(-1), /1m 05s/);
+  assert.match(plain.at(-1), /1 queued/);
+  assert.ok(st.maxScroll > 0);
+  // Scrollbar glyphs appear on the right edge of the transcript.
+  assert.ok(plain.slice(1, -3).some((l) => l.includes('┃') || l.includes('┆')));
+  // Advance scroll → thumb moves and footer shows how to follow again.
+  st.scroll = Math.floor(st.maxScroll / 2);
+  const scrolled = frameLines(st, { width: 110, height: 26, now });
+  assert.match(scrolled.plain.at(-1), /↑ \d+ lines · PgDn\/End to follow/);
+});
+
+test('render: history search box and sessions search filtering', () => {
+  const st = baseState({
+    historySearch: { query: 'fix', matches: ['fix the bug', 'fix tests', 'other'], index: 0 },
+  });
+  const P = createPainter(0);
+  const glyphs = getGlyphs(st.config);
+  const box = stripAnsi(renderHistorySearch(st, 80, P, THEME, glyphs).join('\n'));
+  assert.match(box, /Prompt history/);
+  assert.match(box, /search: fix/);
+  assert.match(box, /❯ fix the bug/);
+  assert.match(box, /Enter use/);
+  const { lines, text } = frameLines(st, { width: 100, height: 26 });
+  assert.equal(lines.length, 26);
+  for (const l of lines) assert.equal(stringWidth(l), 100);
+  assert.match(text, /Prompt history/);
+
+  const overlay = {
+    type: 'sessions',
+    list: [
+      { id: 'ses_1', title: 'Fix authentication', model: 'groq/openai/gpt-oss-120b', messageCount: 4, updatedAt: new Date().toISOString() },
+      { id: 'ses_2', title: 'Write docs', model: 'mistral/mistral-large', messageCount: 2, updatedAt: new Date().toISOString() },
+    ],
+    query: 'auth',
+    index: 0,
+  };
+  assert.equal(filteredSessions(overlay).length, 1);
+  assert.equal(filteredSessions(overlay)[0].id, 'ses_1');
+  overlay.query = 'mistral';
+  assert.equal(filteredSessions(overlay)[0].id, 'ses_2');
+  overlay.query = '';
+  assert.equal(filteredSessions(overlay).length, 2);
+  const f = stripAnsi(renderFooter(baseState({ overlay }), 110, P, THEME, glyphs));
+  assert.match(f, /type search/);
+  assert.match(frameLines(baseState({ overlay }), { width: 100, height: 26 }).text, /type to search/);
+});
+
+test('render: approval overlay exposes scroll metrics and advertises diff scrolling', () => {
+  const lines = Array.from({ length: 30 }, (_, i) => ({ type: 'add', text: `+ added line ${i + 1}` }));
+  const ov = {
+    type: 'approval',
+    selected: 0,
+    request: { title: 'Edit file', target: 'src/app.js', allowSession: true, preview: { title: 'Edit file', target: 'src/app.js', lines } },
+  };
+  const { plain } = frameLines(baseState({ overlay: ov }), { width: 100, height: 24 });
+  assert.ok(ov._previewRows > ov._previewBudget);
+  assert.ok(ov._maxPreviewScroll > 0);
+  assert.match(plain.at(-1), /PgUp\/PgDn diff/);
+  assert.match(plain.join('\n'), /↓ \d+ more lines · PgDn/);
+});
+
+test('tui: global shortcuts open help, model picker and sessions', () => {
+  const { app, restore } = isolatedTui();
+  try {
+    const calls = [];
+    app.openModelPicker = async () => { calls.push('models'); app.state.overlay = { type: 'model', entries: [], index: 0 }; };
+    app.onKey({ name: 'f1' });
+    assert.equal(app.state.overlay?.type, 'help');
+    app.onKey({ name: 'escape' });
+
+    app.onKey({ name: 'ctrl-g' });
+    assert.equal(app.state.overlay?.type, 'model');
+    app.onKey({ name: 'alt-m' });
+    assert.equal(app.state.overlay, null, 'Ctrl+G / Alt+M toggles the model picker');
+    app.onKey({ name: 'ctrl-g' });
+    assert.deepEqual(calls, ['models', 'models']);
+    app.onKey({ name: 'escape' });
+
+    app.onKey({ name: 'alt-s' });
+    assert.equal(app.state.overlay?.type, 'sessions');
+    app.onKey({ name: 'escape' });
+    assert.equal(app.state.overlay, null);
+  } finally {
+    restore();
+  }
+});
+
+test('tui: Ctrl+R reverse history search filters, cycles, applies and cancels', () => {
+  const { app, restore } = isolatedTui({
+    stateOverrides: {
+      input: {
+        value: 'draft text', cursor: 10,
+        history: ['fix the parser', 'fix the tests', 'write docs'],
+        historyIndex: -1, draft: '',
+      },
+    },
+  });
+  try {
+    app.onKey({ name: 'ctrl-r' });
+    assert.equal(app.state.historySearch.query, '');
+    assert.equal(app.state.historySearch.matches.length, 3);
+    assert.equal(app.state.historySearch.matches[0], 'write docs');
+
+    for (const ch of 'fix') app.onKey({ name: 'text', text: ch });
+    assert.equal(app.state.historySearch.query, 'fix');
+    assert.deepEqual(app.state.historySearch.matches, ['fix the tests', 'fix the parser']);
+    app.onKey({ name: 'ctrl-r' });
+    assert.equal(app.state.historySearch.index, 1);
+    app.onKey({ name: 'enter' });
+    assert.equal(app.state.historySearch, null);
+    assert.equal(app.state.input.value, 'fix the parser');
+
+    app.state.input.value = 'draft again';
+    app.state.input.cursor = 11;
+    app.onKey({ name: 'ctrl-r' });
+    app.onKey({ name: 'escape' });
+    assert.equal(app.state.historySearch, null);
+    assert.equal(app.state.input.value, 'draft again');
+    assert.equal(app.state.input.cursor, 11);
+  } finally {
+    restore();
+  }
+});
+
+test('tui: prompts queue while running (max 3), drain in order, and abort drops them', async () => {
+  const { app, restore } = isolatedTui({ stateOverrides: { running: true, runAbort: { abort() {} } } });
+  try {
+    const started = [];
+    app.startAgentTurn = async (text) => { started.push(text); };
+    for (const text of ['one', 'two', 'three', 'four']) {
+      app.state.input.value = text;
+      app.state.input.cursor = text.length;
+      app.onKey({ name: 'enter' });
+    }
+    assert.deepEqual(app.state.queued, ['one', 'two', 'three']);
+    assert.match(app.state.toast.text, /Queue is full/);
+    assert.equal(app.state.input.value, 'four', 'a rejected prompt stays in the composer');
+    assert.deepEqual(app.state.input.history.slice(-3), ['one', 'two', 'three']);
+
+    app.abortRun();
+    assert.deepEqual(app.state.queued, []);
+    assert.match(app.state.toast.text, /3 queued messages dropped/);
+
+    app.state.queued = ['a', 'b'];
+    app.drainQueue();
+    await delay(0);
+    app.drainQueue();
+    await delay(0);
+    app.drainQueue();
+    assert.deepEqual(started, ['a', 'b']);
+  } finally {
+    restore();
+  }
+});
+
+test('tui: sessions overlay searches by text and clears query with Esc', () => {
+  const { app, restore } = isolatedTui();
+  try {
+    app.store.list = () => [
+      { id: 'ses_1', title: 'Refactor TUI', model: 'groq/openai/gpt-oss-120b', messageCount: 8 },
+      { id: 'ses_2', title: 'Fix tests', model: 'groq/openai/gpt-oss-120b', messageCount: 2 },
+    ];
+    const loaded = [];
+    app.loadSession = (id) => loaded.push(id);
+    app.onKey({ name: 'alt-s' });
+    for (const ch of 'refactor') app.onKey({ name: 'text', text: ch });
+    assert.equal(app.state.overlay.query, 'refactor');
+    assert.equal(filteredSessions(app.state.overlay).length, 1);
+    app.onKey({ name: 'enter' });
+    assert.deepEqual(loaded, ['ses_1']);
+
+    app.state.overlay = { type: 'sessions', index: 0, query: 'fix', list: app.store.list() };
+    app.onKey({ name: 'escape' });
+    assert.equal(app.state.overlay.query, '');
+    assert.equal(app.state.overlay.type, 'sessions');
+    app.onKey({ name: 'escape' });
+    assert.equal(app.state.overlay, null);
+  } finally {
+    restore();
+  }
+});
+
+test('tui: approval diff scrolls with PageUp/PageDown and Shift+arrows', () => {
+  const lines = Array.from({ length: 30 }, (_, i) => ({ type: 'add', text: `+ line ${i + 1}` }));
+  const { app, restore } = isolatedTui({
+    stateOverrides: {
+      overlay: {
+        type: 'approval',
+        selected: 0,
+        request: { title: 'Edit', target: 'a.js', preview: { title: 'Edit', target: 'a.js', lines } },
+      },
+    },
+  });
+  try {
+    const { P, theme, glyphs } = app;
+    renderFrame(app.state, { width: 100, height: 24, P, theme, glyphs });
+    const ov = app.state.overlay;
+    assert.ok(ov._maxPreviewScroll > 0);
+    app.onKey({ name: 'pagedown' });
+    assert.equal(ov.previewScroll, 6);
+    app.onKey({ name: 'shift-down' });
+    assert.equal(ov.previewScroll, 12);
+    app.onKey({ name: 'pageup' });
+    assert.equal(ov.previewScroll, 6);
+    app.onKey({ name: 'shift-up' });
+    assert.equal(ov.previewScroll, 0);
+    app.onKey({ name: 'pageup' });
+    assert.equal(ov.previewScroll, 0);
+    // Left/right still select approval buttons.
+    app.onKey({ name: 'right' });
+    assert.equal(ov.selected, 1);
+  } finally {
+    restore();
+  }
 });
