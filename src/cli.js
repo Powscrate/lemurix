@@ -250,6 +250,16 @@ async function dispatch(parsed, ui) {
 }
 
 export async function main(argv) {
+  // Piping into `head`, `less`, etc. closes stdout early; exit quietly instead
+  // of crashing with an unhandled EPIPE error.
+  const onPipeError = (err) => {
+    if (err?.code === 'EPIPE') process.exit(0);
+    throw err;
+  };
+  process.stdout.on('error', onPipeError);
+  process.stderr.on('error', (err) => {
+    if (err?.code === 'EPIPE') process.exit(0);
+  });
   let parsed;
   try {
     parsed = parseArgv(argv);
