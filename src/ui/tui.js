@@ -293,6 +293,20 @@ export class TuiApp {
     };
     process.once('SIGTERM', this._onTerm);
     process.once('SIGHUP', this._onTerm);
+    // Safety net: if anything throws outside a key handler (e.g. a render timer),
+    // restore the terminal (raw mode, alt screen, mouse reporting) before exiting
+    // so a crash never leaves the user's shell stuck.
+    this._onFatal = (err) => {
+      this.cleanup();
+      try {
+        process.stderr.write('\nFuse TUI error: ' + (err?.stack || err) + '\n');
+      } catch {
+        /* ignore */
+      }
+      process.exit(1);
+    };
+    process.once('uncaughtException', this._onFatal);
+    process.once('unhandledRejection', this._onFatal);
     this._onExit = () => {
       try {
         if (inp.isTTY) inp.setRawMode(false);
@@ -328,6 +342,8 @@ export class TuiApp {
       process.removeListener('SIGWINCH', this._onResize);
       process.removeListener('SIGTERM', this._onTerm);
       process.removeListener('SIGHUP', this._onTerm);
+      process.removeListener('uncaughtException', this._onFatal);
+      process.removeListener('unhandledRejection', this._onFatal);
       process.removeListener('exit', this._onExit);
     } catch {
       /* ignore */

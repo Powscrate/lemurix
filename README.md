@@ -278,7 +278,7 @@ Model spec format is always `provider/model-id` at the **first** slash; model ID
 ## Development
 
 ```bash
-node --test test/*.test.js     # 72 unit/integration tests (no network, no keys)
+node --test test/*.test.js     # 75 unit/integration tests (no network, no keys)
 npm run check                  # syntax-check every JS file
 node bin/fuse.js --help
 ```

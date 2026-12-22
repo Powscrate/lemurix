@@ -181,12 +181,23 @@ function splitTableRow(line) {
 /**
  * Render Markdown to an array of ANSI-styled lines (no trailing reset issues).
  */
+// Safety caps: a TUI transcript never needs more than this from one message,
+// and a bug or pathological output must never be able to exhaust memory.
+const MAX_MARKDOWN_LINES = 2500;
+const MAX_MARKDOWN_CHARS = 200_000;
+
 export function renderMarkdown(text, { width = 80, P, theme = THEME, glyphs = GLYPHS } = {}) {
   const W = Math.max(24, width || 80);
   const out = [];
-  const src = sanitizeTerminal(text);
+  let src = sanitizeTerminal(text);
+  let inputTruncated = false;
+  if (src.length > MAX_MARKDOWN_CHARS) {
+    src = src.slice(0, MAX_MARKDOWN_CHARS);
+    inputTruncated = true;
+  }
   const lines = src.split('\n');
   let i = 0;
+  let outputTruncated = false;
 
   const pushBlank = () => {
     if (out.length && out[out.length - 1] !== '') out.push('');
@@ -199,13 +210,22 @@ export function renderMarkdown(text, { width = 80, P, theme = THEME, glyphs = GL
     const rw = stringWidth(restPrefix);
     const avail = Math.max(12, W - Math.max(fw, rw));
     const wrapped = wrapAnsi(styled, avail);
-    wrapped.forEach((row, idx) => {
+    for (let idx = 0; idx < wrapped.length; idx++) {
+      if (out.length >= MAX_MARKDOWN_LINES) {
+        outputTruncated = true;
+        break;
+      }
+      const row = wrapped[idx];
       const prefix = idx === 0 ? firstPrefix : restPrefix;
       out.push((row ? prefix + row : prefix.replace(/\s+$/, '')).replace(/\s+$/, (m) => (row ? m : '')));
-    });
+    }
   };
 
   const renderCodeBlock = (lang, codeLines) => {
+    if (out.length >= MAX_MARKDOWN_LINES) {
+      outputTruncated = true;
+      return;
+    }
     const label = (lang || 'code').trim().slice(0, 24);
     const labelText = P.fg(theme.codeLang, label);
     const labelW = stringWidth(labelText);
@@ -214,9 +234,19 @@ export function renderMarkdown(text, { width = 80, P, theme = THEME, glyphs = GL
     out.push(top);
     const innerW = Math.max(10, W - 4);
     for (const raw of codeLines) {
+      if (out.length >= MAX_MARKDOWN_LINES) {
+        outputTruncated = true;
+        return;
+      }
       const highlighted = highlightCodeLine(raw, lang, P, theme);
       const wrapped = highlighted ? wrapAnsi(highlighted, innerW) : [''];
-      for (const row of wrapped) out.push(`  ${P.fg(theme.codeBorder, glyphs.v)}${row ? ' ' + row : ''}`);
+      for (const row of wrapped) {
+        if (out.length >= MAX_MARKDOWN_LINES) {
+          outputTruncated = true;
+          return;
+        }
+        out.push(`  ${P.fg(theme.codeBorder, glyphs.v)}${row ? ' ' + row : ''}`);
+      }
     }
     out.push(`  ${P.fg(theme.codeBorder, glyphs.bl + glyphs.h)}`);
   };
@@ -255,15 +285,27 @@ export function renderMarkdown(text, { width = 80, P, theme = THEME, glyphs = GL
       const styled = renderInline(text || '', { P, theme, base: { fg: headerStyle ? theme.accentHi : theme.text, bold: headerStyle } });
       return padAnsi(truncateAnsi(styled, widths[c], '…'), widths[c], aligns[c]);
     };
+    if (out.length + 2 >= MAX_MARKDOWN_LINES) {
+      outputTruncated = true;
+      return j;
+    }
     out.push('  ' + header.map((h, c) => cell(h, c, true)).join(P.fg(theme.border, ' │ ')));
     out.push('  ' + widths.map((w) => P.fg(theme.border, glyphs.h.repeat(w))).join(P.fg(theme.border, '─┼─')));
     for (const r of rows) {
+      if (out.length >= MAX_MARKDOWN_LINES) {
+        outputTruncated = true;
+        break;
+      }
       out.push('  ' + widths.map((_, c) => cell(r[c] || '', c)).join(P.fg(theme.border, ' │ ')));
     }
     return j;
   };
 
   while (i < lines.length) {
+    if (out.length >= MAX_MARKDOWN_LINES) {
+      outputTruncated = true;
+      break;
+    }
     const line = lines[i];
 
     // Fenced code block
@@ -383,6 +425,15 @@ export function renderMarkdown(text, { width = 80, P, theme = THEME, glyphs = GL
       para.push(l);
       i++;
     }
+    if (para.length === 0) {
+      // Safety: the current line tripped a paragraph boundary check but was not
+      // consumed by an earlier block branch. This happens naturally while a
+      // heading such as "## " is still streaming (not a valid heading yet), or
+      // for an unusual fence line. Render it literally and ALWAYS advance so
+      // the outer loop can never spin forever emitting blank lines.
+      para.push(lines[i]);
+      i++;
+    }
     let joined = '';
     for (let k = 0; k < para.length; k++) {
       const l = para[k];
@@ -395,6 +446,13 @@ export function renderMarkdown(text, { width = 80, P, theme = THEME, glyphs = GL
     if (i < lines.length && lines[i] && lines[i].trim()) pushBlank();
   }
 
+  if (outputTruncated || inputTruncated) {
+    trimTrailingBlank();
+    if (out.length >= MAX_MARKDOWN_LINES) out.length = MAX_MARKDOWN_LINES - 1;
+    out.push(P.fg(theme.textFaint, '… response truncated in view'));
+  }
   trimTrailingBlank();
   return out;
 }
+
+export { MAX_MARKDOWN_LINES, MAX_MARKDOWN_CHARS };

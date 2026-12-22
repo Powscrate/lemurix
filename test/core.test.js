@@ -8,7 +8,7 @@ import path from 'node:path';
 import { wrapAnsi, stripAnsi, stringWidth, createPainter, truncateAnsi, padAnsi, detectColorLevel } from '../src/util/ansi.js';
 import { SSEParser, readSSE } from '../src/util/sse.js';
 import { diffLines, unifiedDiff } from '../src/util/diff.js';
-import { parseInline, renderMarkdown } from '../src/ui/markdown.js';
+import { parseInline, renderMarkdown, MAX_MARKDOWN_LINES } from '../src/ui/markdown.js';
 import { THEME, GLYPHS } from '../src/ui/theme.js';
 import { classifyCommand, runCommand } from '../src/tools/shell.js';
 import { readFile, writeFile, editFile, listDir, globFiles, grepFiles } from '../src/tools/files.js';
@@ -154,6 +154,47 @@ test('markdown: inline styles and block rendering', () => {
   const colored = renderMarkdown(md, { width: 50, P: P3, theme: THEME, glyphs: GLYPHS });
   assert.ok(colored.some((l) => l.includes('\x1b[')));
   assert.ok(colored.every((l) => stringWidth(l) <= 52));
+});
+
+test('markdown: streaming partial headings and malformed fences never hang or explode', () => {
+  const P = createPainter(0);
+  const partials = ['# ', '## ', '### ', '#### ', '```js extra info\ncode\n```', '```js\nunclosed', '> ', '- ', '1. ', '--- partial'];
+  const started = Date.now();
+  for (const partial of partials) {
+    const lines = renderMarkdown(partial, { width: 40, P, theme: THEME, glyphs: GLYPHS });
+    assert.ok(Array.isArray(lines) && lines.length > 0 && lines.length < 100, `bounded output for ${JSON.stringify(partial)}`);
+  }
+  // Every prefix of a realistic streaming answer must render quickly.
+  const full = '## Title\n\nHello **bold** and `code`.\n\n```js\nconst x = 1;\n```\n\n- one\n- two\n';
+  let worst = 0;
+  for (let k = 1; k <= full.length; k++) {
+    const lines = renderMarkdown(full.slice(0, k), { width: 60, P, theme: THEME, glyphs: GLYPHS });
+    worst = Math.max(worst, lines.length);
+    assert.ok(lines.length < 100, `prefix ${k} stayed bounded`);
+  }
+  assert.ok(worst >= 2);
+  assert.ok(Date.now() - started < 2000, 'all streaming prefixes rendered quickly');
+  // A lone partial heading is shown literally until its title arrives.
+  assert.match(stripAnsi(renderMarkdown('## ', { width: 40, P, theme: THEME, glyphs: GLYPHS }).join('\n')), /##/);
+  // Once the title is there it becomes a heading (no literal hashes).
+  const heading = stripAnsi(renderMarkdown('## Title', { width: 40, P, theme: THEME, glyphs: GLYPHS }).join('\n'));
+  assert.match(heading, /Title/);
+  assert.doesNotMatch(heading, /##/);
+});
+
+test('markdown: input and output caps keep pathological responses bounded', () => {
+  const P = createPainter(0);
+  const huge = 'word '.repeat(60_000); // 300k chars > MAX_MARKDOWN_CHARS
+  const lines = renderMarkdown(huge, { width: 80, P, theme: THEME, glyphs: GLYPHS });
+  assert.ok(lines.length <= MAX_MARKDOWN_LINES);
+  assert.match(stripAnsi(lines.at(-1)), /response truncated in view/);
+  const many = Array.from({ length: 6000 }, (_, i) => `paragraph ${i}`).join('\n\n');
+  const lines2 = renderMarkdown(many, { width: 80, P, theme: THEME, glyphs: GLYPHS });
+  assert.ok(lines2.length <= MAX_MARKDOWN_LINES);
+  assert.match(stripAnsi(lines2.at(-1)), /response truncated in view/);
+  // Normal-sized responses are not marked as truncated.
+  const normal = stripAnsi(renderMarkdown('Hello **world**', { width: 80, P, theme: THEME, glyphs: GLYPHS }).join('\n'));
+  assert.doesNotMatch(normal, /truncated in view/);
 });
 
 test('path guard: resolves paths, symlinks and sensitive files', () => {

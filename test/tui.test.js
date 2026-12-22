@@ -305,6 +305,20 @@ test('render: streaming assistant shows cursor and reasoning states', () => {
   assert.match(t, /Step two/);
 });
 
+test('render: streaming partial headings and malformed fences do not hang the frame renderer', () => {
+  const partials = ['# ', '## ', '### ', '```js extra\ncode', '**bold', '| a | b |\n| -', '[link](https://exa'];
+  for (const text of partials) {
+    const st = baseState({
+      running: true,
+      items: [{ type: 'assistant', id: 'stream', text, reasoning: '', streaming: true, model: 'openrouter/nvidia/nemotron-3-ultra-550b-a55b:free', startedAt: 1700000000000 - 250, hasToolCalls: false }],
+    });
+    const t0 = Date.now();
+    const f = frameLines(st, { height: 26 });
+    assert.ok(Date.now() - t0 < 500, `frame for ${JSON.stringify(text)} rendered quickly`);
+    assert.ok(f.lines.length === 26);
+  }
+});
+
 test('render: slash command menu appears only for a bare slash query and selects items', () => {
   const st = baseState({ input: { value: '/', cursor: 1, history: [], historyIndex: -1, draft: '' } });
   let f = frameLines(st, { height: 36 });
