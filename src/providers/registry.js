@@ -30,8 +30,9 @@ export const BUILTIN_PROVIDERS = [
     requiresKey: true,
     freeNote:
       'One key, dozens of free tool-capable models. Free :free models rotate often and have daily caps that depend on your account; Lemurix refreshes the live list and fails over when a model is busy.',
+    // No HTTP-Referer domain: Lemurix does not require a website to work.
+    // X-Title + User-Agent identify the client on OpenRouter instead.
     headers: {
-      'HTTP-Referer': 'https://github.com/lemurix/lemurix',
       'X-Title': 'Lemurix',
     },
     dynamic: 'openrouter-free',

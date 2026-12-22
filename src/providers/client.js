@@ -196,7 +196,7 @@ export async function validateCredential(provider, credential, { signal, timeout
  * and the TUI /limits command to show free daily request caps.
  */
 export async function fetchOpenRouterKeyInfo(credential, { baseUrl = 'https://openrouter.ai/api/v1', signal, timeoutMs = 12_000 } = {}) {
-  const provider = { id: 'openrouter', name: 'OpenRouter', headers: { 'HTTP-Referer': 'https://github.com/lemurix/lemurix', 'X-Title': 'Lemurix' } };
+  const provider = { id: 'openrouter', name: 'OpenRouter', headers: { 'X-Title': 'Lemurix' } };
   if (!credential?.key) {
     throw new ProviderError('OpenRouter is not connected. Run `lemurix login openrouter` first.', { provider: 'openrouter', code: 'auth_error', fallback: false });
   }
