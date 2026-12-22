@@ -1,0 +1,366 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+import { startMock, sendJson, sendSSE, textChunk, finishChunk, sampleUsage, textAnswer, toolCallAnswer } from './helpers/mock-server.js';
+import { getProviders, getProvider, BUILTIN_PROVIDERS } from '../src/providers/registry.js';
+import { fetchOpenRouterFreeModels as fetchOR } from '../src/providers/catalog.js';
+import { streamChat, listModels, validateCredential } from '../src/providers/client.js';
+import { ProviderError } from '../src/providers/errors.js';
+import { modelsForProvider, getCatalog } from '../src/providers/catalog.js';
+import { resolveCandidates } from '../src/providers/router.js';
+
+function provider(overrides = {}) {
+  return { id: 'mock', name: 'Mock Provider', baseUrl: 'https://example.invalid/v1', headers: {}, tier: 'local', local: true, requiresKey: false, envKeys: [], staticModels: [], ...overrides };
+}
+
+test('registry: built-in providers include Mistral and free options, custom providers load from config', () => {
+  const ids = BUILTIN_PROVIDERS.map((p) => p.id);
+  for (const id of ['openrouter', 'gemini', 'groq', 'cerebras', 'sambanova', 'mistral', 'cohere', 'nvidia', 'cloudflare', 'ollama', 'lmstudio']) {
+    assert.ok(ids.includes(id), `missing provider ${id}`);
+  }
+  assert.ok(!ids.includes('github'), 'retired GitHub Models must not be listed');
+  const mistral = getProvider('mistral', {});
+  assert.match(mistral.baseUrl, /api\.mistral\.ai\/v1/);
+  assert.ok(mistral.staticModels.some((m) => m.id === 'mistral-5-flash'));
+  const providers = getProviders({
+    providers: {
+      mygw: { baseUrl: 'https://gw.example/v1', requiresKey: true, envKeys: ['MYGW_KEY'], models: ['fast-model', { id: 'big-model', context: 64000, free: true }] },
+      ollama: { enabled: false },
+      openrouter: { headers: { 'X-Custom': '1' }, models: ['extra/model:free'] },
+    },
+  });
+  assert.ok(!providers.some((p) => p.id === 'ollama'));
+  const gw = providers.find((p) => p.id === 'mygw');
+  assert.equal(gw.baseUrl, 'https://gw.example/v1');
+  assert.equal(gw.requiresKey, true);
+  assert.deepEqual(gw.staticModels.map((m) => m.id), ['fast-model', 'big-model']);
+  const or = providers.find((p) => p.id === 'openrouter');
+  assert.equal(or.headers['X-Custom'], '1');
+  assert.equal(or.headers['X-Title'], 'FuseCode');
+  assert.equal(or.staticModels[0].id, 'extra/model:free');
+});
+
+test('client: streamChat streams text, assembles tool calls and sends expected payload', async () => {
+  const mock = await startMock(async (req, res, body) => {
+    if (req.url === '/v1/chat/completions') {
+      await sendSSE(res, textAnswer(['Hello', ', ', 'world!'], { usage: sampleUsage }));
+    } else sendJson(res, 404, { error: { message: 'nope' } });
+  });
+  try {
+    const events = [];
+    const prov = provider({ id: 'acme', name: 'Acme', baseUrl: mock.url, headers: { 'X-Test': 'yes' } });
+    const messages = [{ role: 'system', content: 'sys' }, { role: 'user', content: 'hi' }];
+    const tools = [{ type: 'function', function: { name: 'read_file', description: 'read', parameters: { type: 'object', properties: {} } } }];
+    const result = await streamChat({
+      provider: prov,
+      credential: { key: 'secret-key' },
+      model: 'acme-1',
+      messages,
+      tools,
+      temperature: 0.2,
+      onEvent: (e) => events.push(e),
+    });
+    assert.equal(result.content, 'Hello, world!');
+    assert.equal(result.finishReason, 'stop');
+    assert.deepEqual(result.usage, { promptTokens: 100, completionTokens: 20, totalTokens: 120, cachedTokens: 0 });
+    assert.deepEqual(events.filter((e) => e.type === 'text').map((e) => e.text), ['Hello', ', ', 'world!']);
+    const sent = mock.state.requests[0];
+    assert.equal(sent.headers.authorization, 'Bearer secret-key');
+    assert.equal(sent.headers['x-test'], 'yes');
+    assert.equal(sent.headers['content-type'], 'application/json');
+    assert.equal(sent.body.model, 'acme-1');
+    assert.equal(sent.body.stream, true);
+    assert.deepEqual(sent.body.stream_options, { include_usage: true });
+    assert.equal(sent.body.temperature, 0.2);
+    assert.equal(sent.body.tools[0].function.name, 'read_file');
+    assert.equal(sent.body.tool_choice, 'auto');
+  } finally {
+    await mock.close();
+  }
+});
+
+test('client: streamChat assembles fragmented tool calls, reasoning and reasoning_details', async () => {
+  const mock = await startMock(async (req, res) => {
+    await sendSSE(res, [
+      { choices: [{ index: 0, delta: { reasoning: 'Let me think', reasoning_details: [{ type: 'reasoning.text', text: 'Let me think', index: 0 }] }, finish_reason: null }] },
+      { choices: [{ index: 0, delta: { content: 'Checking… ' }, finish_reason: null }] },
+      { choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: 'call_a', type: 'function', function: { name: 'read_file', arguments: '{"pa' } }] }, finish_reason: null }] },
+      { choices: [{ index: 0, delta: { tool_calls: [{ index: 0, function: { arguments: 'th":"a.js"}' } }, { index: 1, id: 'call_b', type: 'function', function: { name: 'run_command', arguments: '{"command":"ls"}' } }] }, finish_reason: null }] },
+      finishChunk('tool_calls'),
+      '[DONE]',
+    ]);
+  });
+  try {
+    const events = [];
+    const result = await streamChat({ provider: provider({ baseUrl: mock.url }), credential: {}, model: 'm', messages: [{ role: 'user', content: 'x' }], onEvent: (e) => events.push(e) });
+    assert.equal(result.content, 'Checking… ');
+    assert.equal(result.reasoning, 'Let me think');
+    assert.equal(result.reasoningDetails.length, 1);
+    assert.equal(result.finishReason, 'tool_calls');
+    assert.equal(result.toolCalls.length, 2);
+    assert.deepEqual(result.toolCalls[0], { id: 'call_a', type: 'function', function: { name: 'read_file', arguments: '{"path":"a.js"}' } });
+    assert.deepEqual(result.toolCalls[1], { id: 'call_b', type: 'function', function: { name: 'run_command', arguments: '{"command":"ls"}' } });
+    assert.ok(events.some((e) => e.type === 'reasoning' && e.text === 'Let me think'));
+    assert.ok(events.some((e) => e.type === 'text' && e.text === 'Checking… '));
+  } finally {
+    await mock.close();
+  }
+});
+
+test('client: streamChat retries without unsupported stream_options and temperature', async () => {
+  const mock = await startMock(async (req, res, body) => {
+    if (body.stream_options) return sendJson(res, 400, { error: { message: 'Unknown field: stream_options' } });
+    if (body.temperature !== undefined) return sendJson(res, 400, { error: { message: 'temperature is not supported for this model' } });
+    await sendSSE(res, textAnswer(['ok']));
+  });
+  try {
+    const result = await streamChat({
+      provider: provider({ baseUrl: mock.url }),
+      credential: {},
+      model: 'm',
+      messages: [{ role: 'user', content: 'hi' }],
+      temperature: 0.4,
+    });
+    assert.equal(result.content, 'ok');
+    assert.equal(mock.state.calls, 3);
+    assert.equal('stream_options' in mock.state.requests[2].body, false);
+    assert.equal('temperature' in mock.state.requests[2].body, false);
+  } finally {
+    await mock.close();
+  }
+});
+
+test('client: streamChat also accepts non-streaming JSON and tool_calls in a message', async () => {
+  const mock = await startMock(async (req, res) => {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ choices: [{ finish_reason: 'tool_calls', message: { content: null, tool_calls: [{ id: 'c1', type: 'function', function: { name: 'glob', arguments: '{"pattern":"*.js"}' } }] } }], usage: sampleUsage }));
+  });
+  try {
+    const result = await streamChat({ provider: provider({ baseUrl: mock.url }), credential: {}, model: 'm', messages: [{ role: 'user', content: 'hi' }] });
+    assert.equal(result.toolCalls.length, 1);
+    assert.equal(result.toolCalls[0].function.name, 'glob');
+    assert.equal(result.finishReason, 'tool_calls');
+    assert.equal(result.usage.totalTokens, 120);
+  } finally {
+    await mock.close();
+  }
+});
+
+test('client: errors are classified (429, 401, network, aborted)', async () => {
+  const mock = await startMock(async (req, res, body) => {
+    if (body?.model === 'rate') return sendJson(res, 429, { error: { message: 'Too many requests' } }, { 'retry-after': '2' });
+    if (body?.model === 'auth') return sendJson(res, 401, { error: { message: 'Invalid API key sk-abcdefghijklmnop' } });
+    if (body?.model === 'nomodel') return sendJson(res, 404, { error: { message: 'The model does not exist' } });
+    if (body?.model === 'slow') {
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.write(`data: ${JSON.stringify(textChunk('partial'))}\n\n`);
+      return;
+    }
+    sendJson(res, 200, {});
+  });
+  try {
+    const prov = provider({ baseUrl: mock.url });
+    await assert.rejects(
+      () => streamChat({ provider: prov, credential: {}, model: 'rate', messages: [{ role: 'user', content: 'x' }] }),
+      (err) => err instanceof ProviderError && err.code === 'rate_limited' && err.status === 429 && err.retryable === true && err.retryAfter === 2 && /rate-limited/.test(err.message),
+    );
+    await assert.rejects(
+      () => streamChat({ provider: prov, credential: {}, model: 'auth', messages: [{ role: 'user', content: 'x' }] }),
+      (err) => err.code === 'auth_error' && err.status === 401 && !err.message.includes('sk-abcdefghijklmnop') && /fuse login mock/.test(err.message),
+    );
+    await assert.rejects(
+      () => streamChat({ provider: prov, credential: {}, model: 'nomodel', messages: [{ role: 'user', content: 'x' }] }),
+      (err) => err.code === 'model_not_found',
+    );
+    // Abort mid-stream.
+    const ac = new AbortController();
+    const p = streamChat({
+      provider: prov,
+      credential: {},
+      model: 'slow',
+      messages: [{ role: 'user', content: 'x' }],
+      signal: ac.signal,
+      onEvent: (e) => {
+        if (e.type === 'text') ac.abort();
+      },
+    });
+    await assert.rejects(p, (err) => err.name === 'AbortError' || err.code === 'aborted');
+  } finally {
+    await mock.close();
+  }
+  // Connection refused after the mock is closed.
+  await assert.rejects(
+    () => streamChat({ provider: provider({ baseUrl: mock.url }), credential: {}, model: 'm', messages: [{ role: 'user', content: 'x' }] }),
+    (err) => err instanceof ProviderError && err.code === 'network_error' && /Is the server running|Connection/.test(err.message),
+  );
+});
+
+test('client: listModels normalizes context fields; validateCredential checks OpenRouter /key', async () => {
+  const mock = await startMock(async (req, res) => {
+    if (req.url === '/v1/models') {
+      return sendJson(res, ['Bearer good', 'Bearer or-good'].includes(req.headers.authorization) || req.headers.authorization === undefined ? 200 : 401, {
+        data: [
+          { id: 'model-a', name: 'Model A', context_length: 128000 },
+          { id: 'model-b', context_window: 32000 },
+          { id: 'model-c' },
+        ],
+      });
+    }
+    if (req.url === '/v1/key') {
+      if (req.headers.authorization === 'Bearer or-good') return sendJson(res, 200, { data: { label: 'test' } });
+      return sendJson(res, 401, { error: { message: 'No auth credentials found', code: 401 } });
+    }
+    sendJson(res, 404, { error: { message: 'not found' } });
+  });
+  try {
+    const prov = provider({ id: 'acme', baseUrl: mock.url, requiresKey: true });
+    const models = await listModels(prov, { key: 'good' });
+    assert.deepEqual(models.map((m) => [m.id, m.context]), [['model-a', 128000], ['model-b', 32000], ['model-c', null]]);
+    assert.equal(mock.state.requests[0].headers.authorization, 'Bearer good');
+    await assert.rejects(() => listModels(prov, { key: 'bad' }), (err) => err.code === 'auth_error');
+
+    const or = provider({ id: 'openrouter', name: 'OpenRouter', baseUrl: mock.url, requiresKey: true });
+    const ok = await validateCredential(or, { key: 'or-good' });
+    assert.equal(ok.ok, true);
+    assert.equal(ok.modelCount, 3);
+    const bad = await validateCredential(or, { key: 'or-bad' });
+    assert.equal(bad.ok, false);
+    assert.equal(bad.code, 'auth_error');
+  } finally {
+    await mock.close();
+  }
+});
+
+test('catalog: live list merges static metadata, filters non-chat models, and caches', async () => {
+  const mock = await startMock(async (req, res) => {
+    if (req.url === '/v1/models') {
+      return sendJson(res, 200, {
+        data: [
+          { id: 'whisper-large-v3', name: 'Whisper' },
+          { id: 'text-embedding-3', name: 'Embedding' },
+          { id: 'zeta-pro', name: 'Zeta Pro', context_length: 200000 },
+          { id: 'alpha-coder', name: 'Alpha Coder', context_length: 64000 },
+          { id: 'static-rec', name: 'Static Rec', context_length: 99000 },
+        ],
+      });
+    }
+    sendJson(res, 404, {});
+  });
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fuse-cat-'));
+  process.env.FUSE_CONFIG_DIR = path.join(dir, 'config');
+  process.env.FUSE_DATA_DIR = path.join(dir, 'data');
+  process.env.FUSE_CACHE_DIR = path.join(dir, 'cache');
+  try {
+    const prov = provider({
+      id: 'acme',
+      name: 'Acme',
+      baseUrl: mock.url,
+      requiresKey: false,
+      tier: 'custom',
+      local: false,
+      staticModels: [
+        { id: 'static-rec', name: 'Static Rec', recommended: true, context: 8000, free: true, tags: ['coding'] },
+        { id: 'old-retired-model', name: 'Old', free: true },
+      ],
+    });
+    const res = await modelsForProvider(prov, {}, { refresh: true });
+    assert.equal(res.source, 'live');
+    const ids = res.models.map((m) => m.id);
+    assert.ok(!ids.includes('whisper-large-v3'));
+    assert.ok(!ids.includes('text-embedding-3'));
+    assert.equal(ids[0], 'static-rec', 'static recommended model comes first when live');
+    assert.equal(res.models[0].context, 99000, 'live context updates static metadata');
+    assert.equal(res.models[0].free, true);
+    assert.equal(res.models[0].tags[0], 'coding');
+    assert.ok(!ids.includes('old-retired-model'), 'retired static models are dropped when live list succeeds');
+    assert.ok(ids.indexOf('alpha-coder') < ids.indexOf('zeta-pro'), 'coder models are preferred among extras');
+    assert.equal(res.models.find((m) => m.id === 'zeta-pro').free, null);
+    // Second call within TTL uses the cache.
+    const before = mock.state.calls;
+    const res2 = await modelsForProvider(prov, {}, {});
+    assert.equal(res2.source, 'cache');
+    assert.equal(mock.state.calls, before);
+  } finally {
+    await mock.close();
+  }
+});
+
+test('router: auto chain follows autoOrder, skips unconfigured, handles explicit fallback notes', async () => {
+  const mk = () =>
+    startMock(async (req, res) => {
+      if (req.url === '/v1/models') return sendJson(res, 200, { data: [{ id: 'mock-model', context_length: 64000 }] });
+      sendJson(res, 404, {});
+    });
+  const a = await mk();
+  const b = await mk();
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fuse-router-'));
+  process.env.FUSE_CONFIG_DIR = path.join(dir, 'config');
+  process.env.FUSE_DATA_DIR = path.join(dir, 'data');
+  process.env.FUSE_CACHE_DIR = path.join(dir, 'cache');
+  process.env.TEST_KEY_A = 'key-a';
+  delete process.env.TEST_KEY_B;
+  try {
+    const config = {
+      autoOrder: ['a', 'b', 'c', 'openrouter'],
+      fallback: true,
+      model: 'auto',
+      providers: {
+        a: { name: 'A', baseUrl: a.url, requiresKey: false, tier: 'local', models: [{ id: 'mock-model', recommended: true, free: true }] },
+        b: { name: 'B', baseUrl: b.url, envKeys: ['TEST_KEY_B'], requiresKey: true, models: [{ id: 'b-model', recommended: true, free: true }] },
+        c: { name: 'C', baseUrl: 'http://127.0.0.1:1/v1', requiresKey: false, tier: 'local', models: [{ id: 'c-model', recommended: true }] },
+      },
+    };
+    const cat = await getCatalog(config, { refresh: true });
+    const auto = await resolveCandidates(config, { spec: 'auto', catalog: cat });
+    assert.deepEqual(auto.candidates.map((c) => c.spec), ['a/mock-model', 'c/c-model']);
+    // Unconfigured explicit provider falls back to the auto chain with a note.
+    const explicit = await resolveCandidates(config, { spec: 'b/b-model', catalog: cat });
+    assert.equal(explicit.candidates[0].spec, 'a/mock-model');
+    assert.equal(explicit.notes[0].type, 'unconfigured');
+    assert.equal(explicit.notes[0].providerId, 'b');
+    // Explicit configured provider goes first.
+    const explicitA = await resolveCandidates(config, { spec: 'a/custom-model', catalog: cat });
+    assert.equal(explicitA.candidates[0].spec, 'a/custom-model');
+    assert.equal(explicitA.candidates[1].spec, 'c/c-model');
+    // Unknown provider.
+    const unknown = await resolveCandidates(config, { spec: 'nope/model', catalog: cat });
+    assert.equal(unknown.notes[0].type, 'unknown_provider');
+    assert.equal(unknown.candidates[0].spec, 'a/mock-model');
+    // No fallback means only the explicit candidate.
+    const noFb = await resolveCandidates({ ...config, fallback: false }, { spec: 'a/custom-model', catalog: cat });
+    assert.deepEqual(noFb.candidates.map((c) => c.spec), ['a/custom-model']);
+  } finally {
+    await a.close();
+    await b.close();
+  }
+});
+
+test('catalog: OpenRouter free list parsing filters to free tool-capable chat models', async () => {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async () =>
+    new Response(
+      JSON.stringify({
+        data: [
+          { id: 'openrouter/free', name: 'Free Models Router', context_length: 200000, supported_parameters: ['tools'], pricing: { prompt: '0', completion: '0' }, architecture: { output_modalities: ['text'] } },
+          { id: 'z-ai/glm-5.3:free', name: 'GLM 5.3 (free)', context_length: 1000000, supported_parameters: ['tools', 'reasoning'], description: 'A strong coding model. More text.', pricing: { prompt: '0', completion: '0' }, architecture: { output_modalities: ['text'] } },
+          { id: 'paid/model', name: 'Paid', context_length: 100000, supported_parameters: ['tools'], pricing: { prompt: '0.000001', completion: '0.000002' } },
+          { id: 'free/no-tools:free', name: 'No Tools', context_length: 100000, supported_parameters: ['temperature'], pricing: { prompt: '0', completion: '0' } },
+          { id: 'google/lyria-4', name: 'Lyria', context_length: 100000, supported_parameters: ['tools'], pricing: { prompt: '0', completion: '0' }, architecture: { output_modalities: ['audio'] } },
+          { id: 'tiny/lfm-3-1.7b:free', name: 'Tiny', context_length: 8000, supported_parameters: ['tools'], pricing: { prompt: '0', completion: '0' } },
+        ],
+      }),
+      { status: 200, headers: { 'content-type': 'application/json' } },
+    );
+  try {
+    const models = await fetchOR();
+    assert.ok(models.length >= 2);
+    assert.equal(models[0].id, 'openrouter/free');
+    assert.ok(models.some((m) => m.id === 'z-ai/glm-5.3:free' && m.free === true && m.note === 'A strong coding model.'));
+    assert.ok(!models.some((m) => m.id === 'paid/model' || m.id === 'free/no-tools:free' || m.id === 'google/lyria-4'));
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});

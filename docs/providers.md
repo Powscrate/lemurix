@@ -1,0 +1,152 @@
+# Provider guide
+
+FuseCode talks to every provider through the OpenAI-compatible **Chat Completions** protocol (streaming SSE, tool calls, optional usage). Anything that exposes `/models` and `/chat/completions` can be plugged in.
+
+> Free tiers and model catalogs change frequently. The details below reflect December 2026. FuseCode fetches live model lists when a provider is connected and labels models using curated metadata, but providers remain the source of truth. Run `fuse providers`, `fuse models --all` and `fuse doctor` to see the current state.
+
+## Connecting a provider
+
+Three ways, in priority order:
+
+1. **Stored key** — `fuse login <provider>` (CLI) or `/login` (TUI). Keys are written to `~/.config/fusecode/auth.json` (`0600`).
+2. **Environment variable** — e.g. `export GROQ_API_KEY=...`. Checked only when no stored key exists for that provider.
+3. **No key** — Ollama, LM Studio and keyless custom endpoints.
+
+Environment variables can be convenient in containers and CI. Because a stored key takes precedence, run `fuse logout <provider>` if an old stored key shadows a new environment variable.
+
+Check everything with:
+
+```bash
+fuse doctor            # human-readable checklist, exit code 1 on failures
+fuse doctor --json     # machine-readable
+fuse providers         # states, credential source, free notes, signup links
+```
+
+## Built-in providers
+
+### OpenRouter — free models
+
+- Keys: <https://openrouter.ai/settings/keys> · env `OPENROUTER_API_KEY`
+- Base URL: `https://openrouter.ai/api/v1`
+- Models: fetched live from the public `/models` endpoint, filtered to IDs ending in `:free` (or zero-priced) that support the `tools` parameter and output text. `openrouter/free` (the Free Models Router) is always kept first.
+- Why it is first in `autoOrder`: one key unlocks many free tool-capable models (GLM 5.3, Nemotron 3, Gemma 4, INTELLECT-4, … at time of writing).
+- Rate limits depend on your account; free models rotate. If `openrouter/free` routes to something busy, FuseCode falls through to your next provider.
+- Key validation uses `GET /key` (because `/models` is public).
+
+### Google Gemini — free tier
+
+- Keys: <https://aistudio.google.com/apikey> · env `GEMINI_API_KEY`, `GOOGLE_API_KEY` or `GOOGLE_GENERATIVE_AI_API_KEY`
+- Base URL: `https://generativelanguage.googleapis.com/v1beta/openai`
+- Free-tier models include Gemini 3.8 Flash, 3.6 Flash, 3.5 Flash-Lite and 3.1 Flash-Lite (curated). Daily quotas are tight on Flash models (roughly 20 requests/day at time of writing) and depend on region/project; Flash-Lite models have larger quotas.
+- FuseCode trims `stream_options`/`temperature` automatically if a Gemini-compatible endpoint rejects them.
+- Full model list (including paid-only models) appears after connecting.
+
+### Groq — free tier
+
+- Keys: <https://console.groq.com/keys> · env `GROQ_API_KEY`
+- Base URL: `https://api.groq.com/openai/v1`
+- Free plan (late 2026): `openai/gpt-oss-120b`, `openai/gpt-oss-20b`, `qwen/qwen3.8-27b` with about 30 RPM, 1,000 requests/day and 200K tokens/day. Llama 3.3/3.1 moved to enterprise-only and are not in the curated list.
+- Very low latency; a good default for interactive edits.
+
+### Cerebras — free tier / trial
+
+- Keys: <https://cloud.cerebras.ai/> · env `CEREBRAS_API_KEY`
+- Base URL: `https://api.cerebras.ai/v1`
+- Free/trial shared inference: `gpt-oss-120b`, `qwen-3.8-27b`, `inkling-2-small` (preview), with 64K free-tier context. Very fast; per-minute caps are tight while daily token limits are generous. Account terms can vary (some accounts receive trial credits).
+
+### SambaNova — free tier
+
+- Keys: <https://cloud.sambanova.ai/apis> · env `SAMBANOVA_API_KEY` (or `SAMBA_API_KEY`)
+- Base URL: `https://api.sambanova.ai/v1`
+- Small developer free tier (about 20 requests/day per model at time of writing). Keep it later in `autoOrder` as a quick failover.
+
+### Mistral AI — fully supported, API may be paid
+
+- Keys: <https://console.mistral.ai/api-keys> · env `MISTRAL_API_KEY`
+- Base URL: `https://api.mistral.ai/v1`
+- Curated models: `mistral-5-flash`, `mistral-5-nano` (public preview, 1M context), `mistral-large-latest`, `mistral-medium-latest`, `mistral-small-latest`; the live catalog supplies the current IDs/aliases.
+- **Billing reality (Dec 2026):** Mistral's Free mode includes usage of Mistral's own apps (Vibe/Studio) but not API calls. API keys created in Free mode receive HTTP 402 until you add prepaid credits or move to a plan with API usage. FuseCode handles 402 explicitly:
+  - `fuse doctor` reports "key works, but the account needs API credits (HTTP 402)" as a warning.
+  - `fuse login` / the TUI login saves the key anyway and shows a clear warning.
+  - In `auto` mode, FuseCode moves on to free-API providers; if Mistral is your only provider, the error hint suggests adding credits or switching models.
+- Mistral is placed after the free-API providers in the default `autoOrder`. Use `fuse -m mistral/mistral-5-flash "…"` or `/model mistral/...` to select it directly when you have API access.
+
+### Cohere — trial key
+
+- Keys: <https://dashboard.cohere.com/api-keys> · env `COHERE_API_KEY` (or `CO_API_KEY`)
+- Base URL: `https://api.cohere.ai/compatibility/v1`
+- Trial keys are free, rate-limited and capped monthly. Curated Command models: `command-a-03-2025` (tools/agentic), `command-r-plus-08-2024`, `command-r-08-2024`, `command-r7b-12-2024`. Live `/models` is used when connected, so newer Command releases appear automatically.
+
+### NVIDIA NIM — free developer credits
+
+- Keys: <https://build.nvidia.com/> · env `NVIDIA_API_KEY` (or `NGC_API_KEY`)
+- Base URL: `https://integrate.api.nvidia.com/v1`
+- Free developer credits at build.nvidia.com; the catalog is large and dynamic. Curated preview entries include GPT-OSS 120B, Qwen3 Coder 480B, DeepSeek V3.1 and Kimi K2 Instruct; connect to see what your account can call. Not marked `FREE` because access depends on credits.
+
+### Cloudflare Workers AI — free daily allocation
+
+- Token: <https://dash.cloudflare.com/profile/api-tokens> (needs Workers AI permission) · Account ID from the Cloudflare dashboard.
+- Env: `CLOUDFLARE_API_TOKEN` (or `CF_API_TOKEN`) **and** `CLOUDFLARE_ACCOUNT_ID`.
+- Base URL: `https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/v1` — `{account_id}` is substituted from the stored credential or env var.
+- `fuse login cloudflare` asks for the API token, then the Account ID (non-interactive: `--key <token> --account-id <id>`, or pipe two lines).
+- Curated models: `@cf/openai/gpt-oss-120b`, `@cf/qwen/qwen3-30b-a3b-fp8`, `@cf/meta/llama-3.3-70b-instruct-fp8-fast`. Tool-call support varies by hosted model; if tool calling is unavailable on the selected model, FuseCode falls through to the next provider.
+
+### Ollama — local, unlimited, private
+
+- Download: <https://ollama.com>
+- Base URL: `http://localhost:11434/v1` (override with `providers.ollama.baseUrl` in config)
+- Start with `ollama serve`, pull a tool-capable model (for example `ollama pull qwen3-coder`), then run `fuse login ollama` (or just open `fuse`; the catalog probe marks it ready automatically).
+- No key. Models are listed live and the best coding model is picked for `auto`. Context metadata is not exposed by Ollama's `/v1/models`, so FuseCode assumes 32K unless you set `"context": 131072` on a model override or `providers.ollama.defaultContext` in config.
+- Tool calling depends on the model's template; Qwen3 Coder, Devstral, GPT-OSS and Llama 3.3/4 work well.
+
+### LM Studio — local, unlimited, private
+
+- <https://lmstudio.ai>
+- Base URL: `http://localhost:1234/v1`
+- Start the local server in LM Studio and load a tool-capable model, then `fuse login lmstudio` to verify or simply open `fuse`.
+
+## Custom OpenAI-compatible endpoints
+
+Add a provider in `config.json`:
+
+```json
+{
+  "providers": {
+    "my-gateway": {
+      "name": "My Gateway",
+      "baseUrl": "https://gateway.example.com/v1",
+      "requiresKey": true,
+      "envKeys": ["MY_GATEWAY_API_KEY"],
+      "tier": "custom",
+      "tierLabel": "Custom endpoint",
+      "freeNote": "Internal gateway with a free tier for staff.",
+      "models": [
+        { "id": "fast-coder", "name": "Fast Coder", "context": 128000, "recommended": true, "free": true }
+      ],
+      "headers": { "X-Team": "platform" }
+    }
+  }
+}
+```
+
+- `baseUrl` is required. `/models` and `/chat/completions` are appended to it.
+- `requiresKey` defaults to `true` (or to `false` when `baseUrl` is localhost). `envKeys` are fallback env var names; stored keys work for every provider.
+- `tier` affects badges/UI: `free`, `free-tier`, `trial`, `credits`, `freemium`, `local` or `custom`. For a localhost URL, the provider is treated as local (no key required by default, picked earlier for `/models` probing failures handled as "offline").
+- `models` is used as the curated metadata/fallback list. Live `/models` results are merged in when reachable; models absent from the live list are hidden while connected. Set `"dynamic": false` to disable live listing.
+- `models` entries also accept `free: false` to avoid showing a FREE badge, and `note`, `tags` for hints/search.
+- Built-in providers can be overridden the same way (`name`, `baseUrl`, `headers`, `envKeys`, `models` extra models prepended, `enabled: false` to hide).
+
+## Troubleshooting
+
+| Symptom | Likely cause | Fix |
+| --- | --- | --- |
+| `HTTP 401/403` | Wrong/revoked key | `fuse login <provider>`, or `fuse logout <provider>` if a stale stored key shadows an env var |
+| `HTTP 402` | No API credits / plan excludes API | Add credits, or pick a provider with a free API tier; expected on Mistral Free mode |
+| `HTTP 429` / "rate-limited" | Free quota exhausted | Add another provider so failover has somewhere to go; wait, or pick a different model with `/model` |
+| "not reachable" for Ollama/LM Studio | Local server not running | `ollama serve`, or start the LM Studio server |
+| "needs your Account ID" | Cloudflare without account id | `fuse login cloudflare` or set `CLOUDFLARE_ACCOUNT_ID` |
+| "model does not support tool calling" | Chosen model lacks tools | FuseCode falls back if another provider is connected; choose a tool-capable model (`fuse models --provider <id>`) |
+| Live list looks stale | 12h cache | `fuse models --refresh`, or press `Ctrl+R` in the model picker |
+| Context errors | Model window smaller than the conversation | FuseCode trims automatically; use `/compact` to summarise and reset |
+
+Need a provider added? See [architecture.md](architecture.md#adding-a-built-in-provider).

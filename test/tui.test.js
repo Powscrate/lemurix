@@ -1,0 +1,580 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import os from 'node:os';
+import path from 'node:path';
+
+import { KeyStream } from '../src/ui/keyboard.js';
+import * as Ed from '../src/ui/editor.js';
+import { renderFrame, pickerFilteredEntries, buildPickerRows, computeComposer, renderFooter, renderHeader } from '../src/ui/render.js';
+import { createPainter, stringWidth, stripAnsi } from '../src/util/ansi.js';
+import { THEME, getGlyphs } from '../src/ui/theme.js';
+import { parseArgv } from '../src/cli.js';
+
+const delay = (ms) => new Promise((r) => setTimeout(r, ms));
+
+function baseState(overrides = {}) {
+  return {
+    cwd: path.join(os.homedir(), 'dev', 'project'),
+    config: { model: 'auto', mode: 'auto', autoOrder: ['mock'], providers: {}, ui: {} },
+    ascii: false,
+    modelSpec: 'auto',
+    mode: 'auto',
+    showReasoning: false,
+    verboseTools: false,
+    items: [],
+    sessions: [],
+    chips: [
+      { id: 'groq', name: 'Groq', state: 'connected' },
+      { id: 'gemini', name: 'Gemini', state: 'unconfigured' },
+      { id: 'ollama', name: 'Ollama', state: 'offline' },
+    ],
+    readyCount: 1,
+    catalog: null,
+    catalogLoading: false,
+    context: { tokens: 1200, limit: 128000 },
+    input: { value: '', cursor: 0, history: [], historyIndex: -1, draft: '' },
+    overlay: null,
+    slashIndex: 0,
+    scroll: 0,
+    toast: null,
+    running: false,
+    compacting: null,
+    activeSpec: null,
+    currentStreamId: null,
+    streamSeq: 0,
+    lastUsedSpec: null,
+    ...overrides,
+  };
+}
+
+function frameLines(state, { width = 100, height = 32, level = 0, now = 1700000000000 } = {}) {
+  const P = createPainter(level);
+  const frame = renderFrame(state, { width, height, P, now });
+  const lines = frame.split('\r\n');
+  assert.equal(lines.length, height, 'frame has exactly `height` rows');
+  for (const l of lines) assert.ok(stringWidth(l) <= width, `line exceeds width ${width}: ${stringWidth(l)}`);
+  return { lines, plain: lines.map(stripAnsi), text: lines.map(stripAnsi).join('\n'), frame };
+}
+
+function provider(overrides = {}) {
+  return { id: 'groq', name: 'Groq', tier: 'free-tier', tierLabel: 'Free tier', envKeys: ['GROQ_API_KEY'], ...overrides };
+}
+
+function model(id, overrides = {}) {
+  return { id, name: id, context: 131072, free: true, tags: [], ...overrides };
+}
+
+// ---------------------------------------------------------------------------
+// Keyboard
+// ---------------------------------------------------------------------------
+
+test('keyboard: parses arrows, split sequences, controls, UTF-8, wheel and pastes', async () => {
+  const keys = [];
+  const ks = new KeyStream({ onKey: (k) => keys.push(k), escDelayMs: 12 });
+  ks.feed('\x1b[A');
+  ks.feed('\x1b[');
+  ks.feed('B');
+  ks.feed('\x1b[5~');
+  ks.feed('\x1b[6~');
+  ks.feed('\x1b[Z');
+  ks.feed('\x1b[3~');
+  ks.feed('\x1b[H');
+  ks.feed('\x1b[F');
+  ks.feed('\x1b[1;3D');
+  ks.feed('\x1b[1;3C');
+  ks.feed('abc');
+  ks.feed('héllo 世界');
+  ks.feed('\r\n\t\x7f\x03\x04\x15');
+  ks.feed('\x1b[<64;10;10M');
+  ks.feed('\x1b[<65;10;10M');
+  assert.deepEqual(
+    keys.map((k) => k.name),
+    ['up', 'down', 'pageup', 'pagedown', 'shift-tab', 'delete', 'home', 'end', 'word-left', 'word-right', 'text', 'text', 'enter', 'newline', 'tab', 'backspace', 'ctrl-c', 'ctrl-d', 'ctrl-u', 'wheel-up', 'wheel-down'],
+  );
+  assert.equal(keys[10].text, 'abc');
+  assert.equal(keys[11].text, 'héllo 世界');
+
+  // Lone ESC is reported after the delay.
+  keys.length = 0;
+  ks.feed('\x1b');
+  assert.equal(keys.length, 0);
+  await delay(30);
+  assert.deepEqual(keys.map((k) => k.name), ['escape']);
+
+  // Bracketed paste, including split end markers.
+  keys.length = 0;
+  ks.feed('\x1b[200~hello ');
+  ks.feed('world\nsecond line\x1b[201~');
+  assert.equal(keys.length, 1);
+  assert.equal(keys[0].name, 'paste');
+  assert.equal(keys[0].text, 'hello world\nsecond line', 'paste split across chunks keeps earlier buffered text');
+  ks.destroy();
+});
+
+test('keyboard: unknown CSI sequences are ignored without eating following keys', () => {
+  const keys = [];
+  const ks = new KeyStream({ onKey: (k) => keys.push(k), escDelayMs: 10 });
+  ks.feed('\x1b[99~x');
+  assert.deepEqual(keys, [{ name: 'text', text: 'x' }]);
+  ks.destroy();
+});
+
+// ---------------------------------------------------------------------------
+// Editor
+// ---------------------------------------------------------------------------
+
+test('editor: insert, delete, word movement and line kills', () => {
+  let s = { value: 'hello world', cursor: 5 };
+  s = Ed.insertAt(s.value, s.cursor, ' brave');
+  assert.equal(s.value, 'hello brave world');
+  assert.equal(s.cursor, 11);
+  s = Ed.backspace(s.value, s.cursor);
+  assert.equal(s.value, 'hello brav world');
+  s = Ed.deleteForward(s.value, s.cursor);
+  assert.equal(s.value, 'hello bravworld');
+  const emoji = { value: 'a😀b', cursor: 3 };
+  const left = Ed.moveLeft(emoji.value, emoji.cursor);
+  assert.equal(left.cursor, 1, 'moveLeft skips the full surrogate pair');
+  assert.equal(Ed.moveRight('a😀b', 1).cursor, 3);
+  s = Ed.deleteWordBack('one two three', 13);
+  assert.equal(s.value, 'one two ');
+  assert.equal(s.cursor, 8);
+  s = Ed.killToStart('first line\nsecond line', 20);
+  assert.equal(s.value, 'first line\nne');
+  assert.equal(s.cursor, 11);
+  s = Ed.killToEnd('first line\nsecond line', 2);
+  assert.equal(s.value, 'fi\nsecond line');
+  s = Ed.wordRight('foo bar  baz', 0);
+  assert.equal(s.cursor, 4);
+});
+
+test('editor: layoutInput wraps, tracks cursors across newlines and hard wraps', () => {
+  let l = Ed.layoutInput('abc\ndef', 10, 4);
+  assert.deepEqual(l.rows.map((r) => r.text), ['abc', 'def']);
+  assert.equal(l.cursorRow, 1);
+  assert.equal(l.cursorCol, 0);
+  l = Ed.layoutInput('abc\ndef', 10, 3);
+  assert.equal(l.cursorRow, 0);
+  assert.equal(l.cursorCol, 3);
+  l = Ed.layoutInput('abcdefgh', 4, 4);
+  assert.deepEqual(l.rows.map((r) => r.text), ['abcd', 'efgh']);
+  assert.equal(l.cursorRow, 1, 'cursor on a hard-wrap boundary sits at the start of the next row');
+  assert.equal(l.cursorCol, 0);
+  l = Ed.layoutInput('abcdefgh', 4, 8);
+  assert.equal(l.cursorRow, 1);
+  assert.equal(l.cursorCol, 4);
+  l = Ed.layoutInput('', 20, 0);
+  assert.deepEqual(l.rows.map((r) => r.text), ['']);
+  l = Ed.layoutInput('ab\n\ncd', 20, 5);
+  assert.deepEqual(l.rows.map((r) => r.text), ['ab', '', 'cd']);
+  assert.equal(l.cursorRow, 2);
+  assert.equal(l.cursorCol, 1);
+  const win = Ed.windowRows(l.rows, 2, 2);
+  assert.deepEqual(win.rows.map((r) => r.text), ['', 'cd']);
+  assert.equal(win.hasAbove, true);
+  assert.equal(win.hasBelow, false);
+});
+
+// ---------------------------------------------------------------------------
+// Render
+// ---------------------------------------------------------------------------
+
+test('render: home frame has header, logo, providers, quickstart, composer and footer', () => {
+  const { lines, plain, text } = frameLines(baseState());
+  assert.match(plain[0], /FUSE/);
+  assert.match(plain[0], /~\/dev\/project/);
+  assert.match(plain[0], /AUTO/);
+  assert.match(text, /Every free model\. One coding agent\./);
+  assert.match(text, /Groq/);
+  assert.match(text, /Quick start/);
+  assert.match(text, /\/login/);
+  assert.match(text, /Ask Fuse to build/);
+  assert.match(text, /1 provider ready/);
+  assert.match(plain[plain.length - 1], /Enter send/);
+  assert.match(plain[plain.length - 1], /ctx 1%/);
+  // Every row is padded to the full width (so redraws erase stale content).
+  for (const l of lines) assert.equal(stringWidth(l), 100);
+});
+
+test('render: colored frame uses truecolor ANSI and stays aligned', () => {
+  const { lines, frame } = frameLines(baseState(), { level: 3 });
+  assert.ok(frame.includes('\x1b['));
+  for (const l of lines) assert.equal(stringWidth(l), 100);
+  // Header pills use the mode color as background (AUTO = green #7ee787).
+  assert.match(lines[0], /48;2;126;231;135/);
+});
+
+test('render: header shows mode and active model; footer shows toasts and overlay hints', () => {
+  const st = baseState({ mode: 'plan', modelSpec: 'groq/openai/gpt-oss-120b', activeSpec: 'groq/openai/gpt-120b' });
+  const glyphs = getGlyphs(st.config);
+  const P = createPainter(0);
+  const h = stripAnsi(renderHeader(st, 100, P, THEME, glyphs));
+  assert.match(h, /PLAN/);
+  assert.match(h, /◇ groq\/openai\/gpt-120b/);
+  assert.equal(stringWidth(h), 100);
+
+  const toastState = baseState({ toast: { text: 'Saved the key', tone: 'success', until: Date.now() + 1000 } });
+  assert.match(stripAnsi(renderFooter(toastState, 100, P, THEME, glyphs)), /Saved the key/);
+
+  const approval = baseState({ overlay: { type: 'approval', request: { allowSession: true, preview: { title: 'Run', target: '', lines: [] } }, selected: 0 } });
+  const f = stripAnsi(renderFooter(approval, 110, P, THEME, glyphs));
+  assert.match(f, /Enter confirm/);
+  assert.match(f, /Esc deny/);
+
+  const picker = baseState({ overlay: { type: 'model', entries: [], query: '', index: 0 } });
+  assert.match(stripAnsi(renderFooter(picker, 110, P, THEME, glyphs)), /to search/);
+});
+
+test('render: home adapts to narrow and short terminals without overflowing', () => {
+  for (const [w, h] of [[80, 24], [60, 18], [46, 13], [44, 12]]) {
+    const { text, lines } = frameLines(baseState(), { width: w, height: h });
+    assert.match(text, /FUSE/);
+    assert.ok(lines.length === h);
+    for (const l of lines) assert.ok(stringWidth(l) <= w);
+    if (h >= 13) assert.match(text, /No provider|provider/);
+  }
+  const tooSmall = frameLines(baseState(), { width: 30, height: 10 });
+  assert.match(tooSmall.text, /Terminal too narrow/);
+});
+
+test('render: transcript renders messages, markdown, tools, notices and reasoning', () => {
+  const items = [
+    { type: 'user', text: 'hello there' },
+    {
+      type: 'assistant',
+      id: 'a1',
+      text: '# Title\n\nSome **bold** and `code`\n\n```js\nconst x = 1;\n```\n\n- item one\n- item two',
+      reasoning: 'I thought about it.',
+      streaming: false,
+      model: 'groq/openai/gpt-oss-120b',
+      durationMs: 1234,
+      usage: { completionTokens: 42, totalTokens: 100 },
+      hasToolCalls: false,
+    },
+    { type: 'tool', id: 't1', callId: 't1', name: 'write_file', summary: 'a.txt · 2 lines', status: 'ok', meta: { kind: 'write', additions: 2, deletions: 0 }, durationMs: 12, content: 'Created a.txt', liveOutput: '' },
+    { type: 'tool', id: 't2', callId: 't2', name: 'run_command', summary: '$ false', status: 'error', meta: { kind: 'command', exitCode: 1 }, durationMs: 300, content: 'Error: exit code 1\nboom happened', liveOutput: '' },
+    { type: 'notice', level: 'warn', text: 'Something to know' },
+  ];
+  const { text, lines } = frameLines(baseState({ items }), { width: 100, height: 40 });
+  for (const needle of ['You', 'hello there', 'Fuse', 'groq/openai/gpt-oss-120b', 'Title', 'bold', 'code', 'const x = 1;', 'item one', 'Thought process', 'write_file', '+2 −0', 'run_command', 'exit 1', 'boom happened', 'Something to know']) {
+    assert.ok(text.includes(needle), `missing "${needle}" in transcript:\n${text}`);
+  }
+  // Error tool details are visible without Ctrl+O.
+  assert.ok(lines.some((l) => stripAnsi(l).includes('boom happened')));
+});
+
+test('render: streaming assistant shows cursor and reasoning states', () => {
+  const streaming = baseState({
+    running: true,
+    items: [{ type: 'assistant', id: 's1', text: 'partial answer', reasoning: '', streaming: true, model: 'mock/mock-coder', startedAt: 1700000000000 - 500, hasToolCalls: false }],
+  });
+  let f = frameLines(streaming, { level: 0, height: 24 });
+  assert.match(f.text, /partial answer[▍▏]/);
+  assert.match(f.plain.at(-1), /Esc cancel/);
+
+  const thinking = baseState({
+    running: true,
+    items: [{ type: 'assistant', id: 's2', text: '', reasoning: 'thinking hard', streaming: true, model: 'mock/mock-coder', startedAt: 1700000000000 - 500, hasToolCalls: false }],
+  });
+  f = frameLines(thinking, { height: 24 });
+  assert.match(f.text, /Thinking…/);
+  assert.match(f.text, /thinking hard/);
+  const empty = baseState({
+    running: true,
+    items: [{ type: 'assistant', id: 's3', text: '', reasoning: '', streaming: true, model: 'mock/mock-coder', startedAt: 1700000000000 - 500, hasToolCalls: false }],
+  });
+  assert.match(frameLines(empty, { height: 24 }).text, /Thinking with mock\/mock-coder…/);
+
+  // Expanded reasoning (Ctrl+T) shows the full reasoning block.
+  const expanded = baseState({ showReasoning: true, items: [{ type: 'assistant', id: 'a', text: 'Answer', reasoning: 'Step one\nStep two', streaming: false, hasToolCalls: false }] });
+  const t = frameLines(expanded, { height: 24 }).text;
+  assert.match(t, /Reasoning/);
+  assert.match(t, /Step one/);
+  assert.match(t, /Step two/);
+});
+
+test('render: slash command menu appears only for a bare slash query and selects items', () => {
+  const st = baseState({ input: { value: '/', cursor: 1, history: [], historyIndex: -1, draft: '' } });
+  let f = frameLines(st, { height: 36 });
+  assert.match(f.text, /Commands/);
+  assert.match(f.text, /\/help/);
+  assert.match(f.text, /\/model/);
+  // selected row follows slashIndex; selecting a command far down scrolls it into view
+  const stLast = baseState({ input: { value: '/', cursor: 1, history: [], historyIndex: -1, draft: '' }, slashIndex: 16 });
+  assert.match(frameLines(stLast, { height: 44 }).text, /❯ \/quit/);
+  const st2 = baseState({ input: { value: '/m', cursor: 2, history: [], historyIndex: -1, draft: '' }, slashIndex: 1 });
+  const comp = computeComposer(st2, 90, createPainter(0), THEME, getGlyphs(st2.config));
+  assert.ok(comp.matches && comp.matches.length >= 2);
+  assert.match(stripAnsi(comp.menuLines.join('\n')), /❯ \/mode/);
+  // With a space (arguments) the menu disappears.
+  const st3 = baseState({ input: { value: '/mode auto', cursor: 10, history: [], historyIndex: -1, draft: '' } });
+  const comp3 = computeComposer(st3, 90, createPainter(0), THEME, getGlyphs(st3.config));
+  assert.equal(comp3.matches, null);
+  assert.equal(comp3.menuLines.length, 0);
+});
+
+test('render: model picker filters, groups and highlights entries', () => {
+  const groq = provider();
+  const openrouter = provider({ id: 'openrouter', name: 'OpenRouter', tier: 'free', tierLabel: 'Free models' });
+  const entries = [
+    { kind: 'auto', spec: 'auto', configured: true },
+    { kind: 'model', spec: 'groq/openai/gpt-oss-120b', provider: groq, model: model('openai/gpt-oss-120b', { name: 'GPT-OSS 120B', recommended: true }), configured: true },
+    { kind: 'model', spec: 'openrouter/z-ai/glm-5.3:free', provider: openrouter, model: model('z-ai/glm-5.3:free', { name: 'GLM 5.3 (free)', context: 1000000 }), configured: false },
+  ];
+  const overlay = { type: 'model', entries, query: '', index: 0, refreshing: false, error: null };
+  assert.equal(pickerFilteredEntries(overlay).length, 3);
+  overlay.query = 'glm';
+  assert.deepEqual(pickerFilteredEntries(overlay).map((e) => e.spec), ['openrouter/z-ai/glm-5.3:free']);
+  overlay.query = 'needs key';
+  assert.equal(pickerFilteredEntries(overlay).length, 1);
+  overlay.query = '';
+  overlay.index = 1;
+  const built = buildPickerRows(overlay);
+  assert.equal(built.rows.filter((r) => r.kind === 'header').map((r) => r.text).length, 2);
+  assert.equal(built.selectedRow, built.rows.findIndex((r) => r.kind === 'entry' && r.entryIndex === 1));
+
+  let f = frameLines(baseState({ overlay }), { height: 28 });
+  assert.match(f.text, /Models/);
+  assert.match(f.text, /Connected/);
+  assert.match(f.text, /Not connected/);
+  assert.match(f.text, /❯ groq\/openai\/gpt-oss-120b/);
+  assert.match(f.text, /needs key/);
+  assert.match(f.plain.at(-1), /to search/);
+  // Search query appears in the modal title and hides non-matches.
+  overlay.query = 'glm';
+  overlay.index = 0;
+  f = frameLines(baseState({ overlay }), { height: 28 });
+  assert.match(f.text, /search: glm/);
+  assert.ok(f.text.includes('openrouter/z-ai/glm-5.3:free'));
+  assert.ok(!f.text.includes('groq/openai/gpt-oss-120b'));
+  // No results shows a friendly message.
+  overlay.query = 'zzzz';
+  f = frameLines(baseState({ overlay }), { height: 28 });
+  assert.match(f.text, /No models match/);
+});
+
+test('render: login overlay hides keys, shows errors and account step', () => {
+  const groq = { ...provider(), freeNote: 'Free tier for testing.', keysUrl: 'https://console.groq.com/keys', requiresKey: true };
+  const pickState = baseState({
+    overlay: {
+      type: 'login',
+      stage: 'pick',
+      providers: [
+        { id: 'groq', name: 'Groq', tierLabel: 'Free tier', state: 'connected', sourceLabel: 'stored key' },
+        { id: 'gemini', name: 'Google Gemini', tierLabel: 'Free tier', state: 'unconfigured', sourceLabel: 'not connected' },
+      ],
+      index: 1,
+      afterLogin: null,
+    },
+  });
+  let f = frameLines(pickState, { height: 28 });
+  assert.match(f.text, /Connect a provider/);
+  assert.match(f.text, /❯ ○ Google Gemini/);
+  assert.match(f.text, /connected · stored key/);
+
+  const keyState = baseState({ overlay: { type: 'login', stage: 'key', provider: groq, inputs: { key: 'secret-key-123', accountId: '' }, busy: false, error: null, afterLogin: null } });
+  f = frameLines(keyState, { height: 28 });
+  assert.match(f.text, /Connect Groq/);
+  assert.match(f.text, /••••••••••••••/);
+  assert.ok(!f.text.includes('secret-key-123'), 'key must never be rendered');
+  assert.match(f.text, /Input hidden/);
+
+  keyState.overlay.error = 'Groq rejected the API key (HTTP 401).';
+  f = frameLines(keyState, { height: 28 });
+  assert.match(f.text, /rejected the API key/);
+
+  keyState.overlay.busy = true;
+  f = frameLines(keyState, { height: 28 });
+  assert.match(f.text, /Checking with Groq/);
+
+  const cf = { ...provider({ id: 'cloudflare', name: 'Cloudflare Workers AI', needsAccountId: true, accountIdEnv: 'CLOUDFLARE_ACCOUNT_ID' }), requiresKey: true, freeNote: 'Free daily allocation.', keysUrl: 'https://dash.cloudflare.com/profile/api-tokens' };
+  const accountState = baseState({ overlay: { type: 'login', stage: 'account', provider: cf, inputs: { key: 'tok', accountId: 'acc-12345' }, busy: false, error: null, afterLogin: null } });
+  f = frameLines(accountState, { height: 28 });
+  assert.match(f.text, /Account ID/);
+  assert.match(f.text, /acc-12345/);
+  assert.match(f.text, /step 2 of 2/);
+});
+
+test('render: approval overlay shows preview, warning, buttons and border', () => {
+  const req = {
+    kind: 'command',
+    tool: 'run_command',
+    args: { command: 'rm -rf build' },
+    allowSession: true,
+    risk: 'risky',
+    warning: 'Risky command: recursive delete (rm -r)',
+    reason: 'Risky commands need explicit approval, even in Auto mode.',
+    preview: {
+      title: 'Run command',
+      target: 'workspace',
+      lines: [{ type: 'cmd', text: '$ rm -rf build' }],
+      additions: 0,
+      deletions: 0,
+      truncated: false,
+      meta: '',
+    },
+  };
+  let f = frameLines(baseState({ overlay: { type: 'approval', request: req, selected: 0 } }), { height: 30 });
+  for (const needle of ['Permission needed', 'Run command', 'rm -rf build', 'Risky command: recursive delete', 'Auto mode', 'Allow once', 'Allow this session', 'Deny', 'RISKY']) {
+    assert.ok(f.text.includes(needle), `missing "${needle}" in approval modal:\n${f.text}`);
+  }
+  // No session option when allowSession is false.
+  req.allowSession = false;
+  f = frameLines(baseState({ overlay: { type: 'approval', request: req, selected: 1 } }), { height: 30 });
+  assert.ok(!f.text.includes('Allow this session'));
+  assert.match(f.text, /Deny/);
+
+  // Diff preview lines.
+  const editReq = {
+    kind: 'write',
+    tool: 'edit_file',
+    args: {},
+    allowSession: true,
+    risk: 'normal',
+    warning: '',
+    reason: 'Ask mode: file changes need your approval.',
+    preview: {
+      title: 'Edit file',
+      target: 'src/app.js',
+      lines: [{ type: 'info', text: '@@ -1,2 +1,2 @@' }, { type: 'del', text: '- const a = 1;' }, { type: 'add', text: '+ const a = 2;' }],
+      additions: 1,
+      deletions: 1,
+      truncated: false,
+      meta: '+1 −1',
+    },
+  };
+  f = frameLines(baseState({ overlay: { type: 'approval', request: editReq, selected: 0 } }), { height: 28 });
+  assert.match(f.text, /Edit file/);
+  assert.match(f.text, /- const a = 1;/);
+  assert.match(f.text, /\+ const a = 2;/);
+  assert.ok(!f.text.includes('RISKY'));
+});
+
+test('render: help and sessions overlays render and scroll', () => {
+  const help = frameLines(baseState({ overlay: { type: 'help', scroll: 0 } }), { height: 28 });
+  assert.match(help.text, /Help/);
+  assert.match(help.text, /Keyboard/);
+  assert.match(help.text, /Slash commands/);
+  const helpMid = frameLines(baseState({ overlay: { type: 'help', scroll: 24 } }), { height: 30 });
+  assert.match(helpMid.text, /Permission modes/);
+  const helpBottom = frameLines(baseState({ overlay: { type: 'help', scroll: 9999 } }), { height: 28 });
+  assert.match(helpBottom.text, /How Fuse works/);
+  assert.match(helpBottom.text, /Esc close/);
+
+  const sessions = baseState({
+    overlay: {
+      type: 'sessions',
+      index: 1,
+      list: [
+        { id: 'ses_aaaaaaaaaa', title: 'Fix the login bug', updatedAt: Date.now() - 60000, messageCount: 12, model: 'auto' },
+        { id: 'ses_bbbbbbbbbb', title: 'Write a README', updatedAt: Date.now() - 3600000, messageCount: 4, model: 'groq/openai/gpt-oss-120b' },
+      ],
+    },
+  });
+  const f = frameLines(sessions, { height: 26 });
+  assert.match(f.text, /Resume a session/);
+  assert.match(f.text, /❯ Write a README/);
+  assert.match(f.text, /12 msg/);
+  assert.match(f.text, /Enter resume/);
+  const empty = frameLines(baseState({ overlay: { type: 'sessions', index: 0, list: [] } }), { height: 24 });
+  assert.match(empty.text, /No saved sessions/);
+});
+
+test('render: overlays replace the home content behind them', () => {
+  const overlay = { type: 'help', scroll: 0 };
+  const f = frameLines(baseState({ overlay }), { height: 34 });
+  assert.match(f.text, /Help/);
+  assert.ok(!f.text.includes('Quick start'), 'home content should not peek out behind a modal');
+  assert.ok(!f.text.includes('Every free model'));
+});
+
+test('render: compaction spinner and empty response are displayed', () => {
+  const compacting = baseState({ compacting: { startedAt: 1700000000000 - 1000 } });
+  let f = frameLines(compacting, { height: 20 });
+  assert.match(f.text, /Compacting conversation/);
+  assert.match(f.plain.at(-1), /cancel compaction/);
+  const emptyItems = baseState({ items: [{ type: 'assistant', id: 'a', text: '', reasoning: '', streaming: false, hasToolCalls: false, model: 'mock/m' }] });
+  f = frameLines(emptyItems, { height: 20 });
+  assert.match(f.text, /empty response/);
+});
+
+test('render: long tool output is capped and Ctrl+O expands it', () => {
+  const content = Array.from({ length: 40 }, (_, i) => `line ${i + 1}`).join('\n');
+  const tool = { type: 'tool', id: 't', callId: 't', name: 'run_command', summary: '$ seq', status: 'ok', meta: { kind: 'command', exitCode: 0 }, durationMs: 10, content, liveOutput: '' };
+  const collapsed = frameLines(baseState({ items: [tool] }), { height: 40 });
+  assert.match(collapsed.text, /run_command/);
+  assert.ok(!collapsed.text.includes('line 1'));
+  const verbose = frameLines(baseState({ items: [tool], verboseTools: true }), { height: 44 });
+  assert.match(verbose.text, /line 1/);
+  assert.match(verbose.text, /more lines/);
+});
+
+test('render: terminal control sequences from untrusted text are neutralized', () => {
+  const evil = 'safe \x1b[2J\x1b]0;pwned\x07 text';
+  const items = [
+    { type: 'user', text: evil },
+    { type: 'assistant', id: 'a', text: `# ${evil}\n\n${evil}`, streaming: false, hasToolCalls: false, reasoning: evil },
+    { type: 'tool', id: 't', callId: 't', name: 'read_file', summary: evil, status: 'error', meta: { kind: 'read' }, durationMs: 1, content: `Error: ${evil}`, liveOutput: '' },
+    { type: 'notice', level: 'warn', text: evil },
+    { type: 'notice', level: 'error', text: evil },
+  ];
+  const st = baseState({
+    items,
+    showReasoning: true,
+    sessions: [{ id: 's', title: evil, updatedAt: Date.now(), messageCount: 1, model: 'auto' }],
+    overlay: { type: 'approval', request: { allowSession: true, risk: 'risky', warning: evil, reason: evil, preview: { title: evil, target: evil, lines: [{ type: 'cmd', text: evil }], truncated: false } }, selected: 0 },
+  });
+  const { frame } = frameLines(st, { height: 34 });
+  assert.ok(!frame.includes('\x1b'), 'NO_COLOR output must not contain escape sequences from untrusted text');
+  assert.match(stripAnsi(frame), /safe/);
+});
+
+// ---------------------------------------------------------------------------
+// CLI parsing
+// ---------------------------------------------------------------------------
+
+test('cli: parseArgv handles implicit run, commands, flags, resume and errors', () => {
+  let p = parseArgv(['--auto', '-m', 'groq/openai/gpt-oss-120b', 'fix', 'the', 'tests']);
+  assert.equal(p.command, 'run');
+  assert.deepEqual(p.positionals, ['fix', 'the', 'tests']);
+  assert.equal(p.flags.auto, true);
+  assert.equal(p.flags.model, 'groq/openai/gpt-oss-120b');
+
+  p = parseArgv(['models', '--all', '--refresh', '--limit', '10']);
+  assert.equal(p.command, 'models');
+  assert.equal(p.flags.all, true);
+  assert.equal(p.flags.refresh, true);
+  assert.equal(p.flags.limit, '10');
+
+  p = parseArgv([]);
+  assert.equal(p.command, 'tui');
+
+  p = parseArgv(['--resume', 'ses_abc123', 'hello']);
+  assert.equal(p.command, 'run');
+  assert.equal(p.flags.resume, 'ses_abc123');
+  assert.deepEqual(p.positionals, ['hello']);
+
+  p = parseArgv(['--resume', 'hello', 'world']);
+  assert.equal(p.flags.resume, true);
+  assert.deepEqual(p.positionals, ['hello', 'world']);
+
+  p = parseArgv(['login', 'groq', '--key=secret', '-C', '/tmp/work', '--mode', 'plan']);
+  assert.equal(p.command, 'login');
+  assert.equal(p.flags.key, 'secret');
+  assert.equal(p.flags.cwd, '/tmp/work');
+  assert.equal(p.flags.mode, 'plan');
+  assert.deepEqual(p.positionals, ['groq']);
+
+  p = parseArgv(['run', '--json', '--no-color', '--', '--literal-prompt']);
+  assert.equal(p.command, 'run');
+  assert.equal(p.flags.json, true);
+  assert.equal(p.flags.noColor, true);
+  assert.deepEqual(p.positionals, ['--literal-prompt']);
+
+  p = parseArgv(['resume', 'ses_abc']);
+  assert.equal(p.command, 'resume');
+  assert.deepEqual(p.positionals, ['ses_abc']);
+
+  assert.throws(() => parseArgv(['--nope']), (err) => err.name === 'CliError' && err.exitCode === 2 && /Unknown option --nope/.test(err.message));
+  assert.throws(() => parseArgv(['--model']), (err) => err.name === 'CliError' && /needs a value/.test(err.message));
+});

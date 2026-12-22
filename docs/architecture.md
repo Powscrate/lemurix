@@ -1,0 +1,169 @@
+# Architecture & contributing
+
+FuseCode is plain Node.js ESM with **no runtime dependencies** and no build step. That keeps the install tiny, startup fast and the whole codebase readable in an afternoon.
+
+## Request flow
+
+```text
+                 ┌────────────────────────────────────────────────────────────┐
+                 │ CLI: fuse [prompt]  /  TUI: composer + overlays            │
+                 └───────────────┬───────────────────────────────┬────────────┘
+                                 │ one-shot (cmdRun)             │ interactive (TuiApp)
+                                 ▼                               ▼
+                 ┌────────────────────────────────────────────────────────────┐
+                 │ runAgent()  src/agent/loop.js                              │
+                 │  prompt → session.messages → trim context → candidates     │
+                 └───────┬───────────────────────┬──────────────────────┬─────┘
+                         │ resolveCandidates     │ streamChat           │ executeTool
+                         ▼                       ▼                      ▼
+              ┌────────────────────┐  ┌────────────────────┐  ┌─────────────────────┐
+              │ catalog + router   │  │ client.js          │  │ tools/index.js      │
+              │ live/cached models │  │ fetch SSE, usage,  │  │ permissions.authorize│
+              │ autoOrder failover │  │ tool_calls, errors │  │ → execute → result  │
+              └────────────────────┘  └─────────┬──────────┘  └─────────┬───────────┘
+                                                ▼                       ▼
+                                      OpenAI-compatible APIs   files · search · shell
+                                                │                       │
+                                                └──── events (emit) ────┘
+                                                           ▼
+                                              TUI onAgentEvent / print logger / NDJSON
+```
+
+## Agent loop (`src/agent/loop.js`)
+
+`runAgent({ prompt, session, store, config, permissions, workspace, emit, signal, modelSpec, catalog })`
+
+1. Optionally appends the user message, sets a title, saves the session.
+2. Loads the catalog via `getCatalog()` if not supplied and resolves candidate models via `resolveCandidates()`.
+3. For each step (up to `maxSteps`, default 40):
+   - Orders candidates: the model that succeeded last step first (if any), then the original chain.
+   - For each candidate, computes a per-model context budget, trims raw history (`src/agent/context.js`), and converts it to wire format (`toApiMessages`). The system prompt is rebuilt per turn from `src/agent/prompt.js` (workspace, git branch, date, mode, `FUSE.md`/`AGENTS.md`, compacted summary).
+   - Calls `streamChat()`. Text/reasoning deltas are emitted live.
+   - On a fallback-able error (rate limit, auth, 402, 5xx, network, 404/model, context, unsupported tools/request), emits `request_reset` + a `notice` and tries the next candidate. If the failed candidate was the last one, retryable errors (429/5xx) are retried up to twice with abortable backoff (honouring small `Retry-After`) provided nothing streamed yet.
+   - On success, appends the assistant message (content, tool calls, reasoning, usage, spec, duration), updates usage counters and saves.
+   - Executes tool calls **sequentially** through `executeTool()` so approvals and mutations are deterministic and history order matches call order. Each tool result is appended and saved immediately.
+   - On cancellation during tools, synthetic "Cancelled by user" tool results are added for skipped calls so the stored transcript remains a valid chat history. During a cancelled stream, `request_reset` removes the partial bubble.
+4. Emits `done` with the reason (`complete`, `cancelled`, `max_steps`, `error`) and turn usage.
+
+### Events
+
+| Event | Payload | Consumers |
+| --- | --- | --- |
+| `notice` | `level` (`info`/`warn`/`error`), `message` | info line / warning / footer toast |
+| `request_start` | `spec`, `providerId`, `model`, `step`, `isFallback` | creates a streaming assistant item / spinner |
+| `request_reset` | `reason` | discards in-progress text for the failed candidate |
+| `reasoning_delta` | `delta`, `spec` | streaming reasoning |
+| `text_delta` | `delta`, `spec` | streaming Markdown |
+| `request_end` | `spec`, `usage`, `finishReason`, `durationMs`, `estimated` | finalises streaming item metadata |
+| `assistant_done` | `message` (persisted assistant message) | replaces streaming item, updates context meter |
+| `tool_start` | `id`, `name`, `args`, `summary`, `parseError` | adds a running tool card |
+| `tool_output` | `id`, `stream` (`stdout`/`stderr`), `text` | live tail on running command cards |
+| `tool_end` | `id`, `name`, `ok`, `isError`, `denied`, `content`, `meta`, `durationMs` | finalises tool card; errors expand automatically |
+| `error` | `message`, `code`, `provider`, `model` | error box |
+| `done` | `reason`, `spec`, `usage`, `error?` | clears running state, final summary |
+
+`--json` prints these events as NDJSON verbatim.
+
+### Context management
+
+- Token estimates use ~3.6 characters/token plus per-message overhead and tool schema size; provider `usage` wins when present.
+- `trimMessages()` first shortens older tool outputs (keeping the most recent six intact), then drops whole message groups (user turn, or assistant tool-call chain with its tool messages) so a tool message is never left without its call.
+- If trimming happened, the system prompt gains a conversation note telling the model to re-read files if it needs old details.
+- `/compact` calls the current model with a dedicated summarisation prompt, stores `session.summary`, clears `session.messages`, and the loop appends `# Earlier conversation summary` to future system prompts. The TUI shows the summary as a notice; `/export` includes it.
+
+## Permissions (`src/permissions.js`)
+
+`PermissionManager.check()` is pure; `authorize()` asks the approver when needed and remembers session approvals.
+
+| Tool class | Plan | Ask | Auto | Outside workspace / sensitive |
+| --- | --- | --- | --- | --- |
+| Reads (`read_file`, `list_dir`, `glob`, `grep`) | allow inside, except sensitive target | allow inside, except sensitive target | allow inside, except sensitive target | ask (auto-denied without an approver) |
+| Writes (`write_file`, `edit_file`) | deny | ask | allow inside | ask unless `allowOutsideWorkspace` |
+| Shell (`run_command`) | deny | ask (risky shows warning) | allow normal; risky asks | cwd outside asks |
+
+- Session approval keys: `write:<canonical-path>` covers writes and edits to that file, `sensitive:<path>` covers one credential file, `cmd:<exact command>` covers one command. For outside paths, approving for the session adds the containing folder to the session's allowed roots (shared with tools via `permissions.extraRoots`).
+- `command classification` lives in `src/tools/shell.js`: `classifyCommand()` returns `blocked` / `risky` / `normal`. Blocked commands have no override path. Patterns are token/segment based with a quote-aware splitter, plus regex checks for redirects and remote-pipe-to-shell.
+- Sensitive paths are detected by basename/segment/extension (`path-guard.js`). `.env.example`-style templates are exempt.
+- `src/tools/preview.js` builds approval previews: unified diff for edits, `+` lines for new files, `$ command` for shell, pattern info for search. Preview generation is best-effort and never blocks a prompt.
+
+## Providers
+
+- `registry.js` — metadata for built-ins, model normalization, custom provider construction, built-in override merging. Tiers: `free`, `free-tier`, `trial`, `credits`, `freemium`, `local`, `custom`.
+- `client.js` — `streamChat()` (SSE parser in `src/util/sse.js`), `listModels()`, `validateCredential()`. Handles fragmented tool-call deltas, legacy `function_call`, reasoning fields, non-streaming JSON replies, empty usage, `stream_options`/`temperature` 400 retries, and connect timeouts. Cancellation uses `AbortSignal`; timeouts are separate from user aborts.
+- `errors.js` — maps HTTP/network failures to `ProviderError` with `code`, `retryable`, `fallback`, `retryAfter`, redacted detail. Auth/payment/rate-limit/context/tools/model-not-found/network codes drive loop behaviour and hints.
+- `catalog.js` — `modelsForProvider()` returns `{models, source: live|cache|static|offline, configured, error}`. Live lists are merged with curated metadata (recommended models first; retired static models dropped while a live list is available). Non-chat model IDs (whisper, TTS, embeddings, rerank, moderation, image, …) are filtered. OpenRouter uses its public catalog filtered to free, tool-capable text models. Cache lives at `~/.cache/fusecode/models.json` for 12 hours.
+- `router.js` — explicit candidate first, then auto chain; skips unconfigured providers and avoids adding another model from a provider that already has an explicit candidate. Returns `notes` describing why an explicit request was skipped.
+
+### Adding a built-in provider
+
+1. Add an entry to `BUILTIN_PROVIDERS` in `src/providers/registry.js` and to `PROVIDER_ORDER` (and `DEFAULT_CONFIG.autoOrder` if it should participate in `auto`). Required fields: `id`, `name`, `baseUrl`, `envKeys`, `tier`, `tierLabel`, `requiresKey`, `freeNote`, `staticModels`, optional `needsAccountId`/`accountIdEnv`/`local`/`headers`.
+2. Each static model: `{ id, name, context, free, recommended, tags, note }`. `free: true` shows a FREE badge; `free: false` uses the provider's tier badge.
+3. If the provider is not OpenAI-compatible, add a branch in `client.js` instead (all current providers are compatible).
+4. Add it to `PROVIDER_COLORS` for its dot/chip colour in `src/ui/theme.js`.
+5. Extend `test/providers.test.js` (registry entry, validation path if special) and optionally `test/agent.test.js` for failover.
+
+No network code is needed for a standard OpenAI-compatible provider: `/models`, `/chat/completions`, streaming and validation work automatically. Special cases (OpenRouter's public free filter, `/key` validation) are small hooks in `catalog.js` and `client.js`.
+
+### Adding a tool
+
+1. Write `execute(args, ctx)` in `src/tools/files.js` or a new module. Return `{ output, meta }`; throw `ToolError` for model-fixable problems. `ctx` provides `{ cwd, extraRoots, signal, permissions, onToolOutput }`.
+2. Register the tool in `TOOLS` (`src/tools/index.js`) with a precise description and JSON schema. Add a `summarizeToolCall` case and, if it needs special approval rules, a branch in `PermissionManager.check()` and a preview in `src/tools/preview.js`.
+3. Add unit tests in `test/`; add an agent test with `toolCallAnswer` from `test/helpers/mock-server.js`.
+
+## TUI
+
+The TUI is a small hand-written renderer rather than a React/Ink app, keeping startup instant and dependencies at zero.
+
+- **`keyboard.js`** — `KeyStream` converts raw stdin chunks into semantic keys. Handles arrows, Home/End, PgUp/PgDn, Shift+Tab, Alt+Enter, word movement, SGR mouse wheel (64/65), UTF-8, control keys, lone Esc timers, and bracketed paste (including split end markers). Unknown CSI sequences are swallowed gracefully.
+- **`editor.js`** — pure editing helpers (surrogate-pair aware) and `layoutInput()` which wraps text to visual rows with offsets back to the string, tracks the cursor across newlines/hard wraps, and windows rows.
+- **`render.js`** — pure frame rendering:
+  - `renderHeader` (brand, workspace, mode pill, model chip, optional context chip) and `renderFooter` (contextual hints, context meter, scroll state, toasts).
+  - Item renderers for user turns, streaming/final assistant Markdown (via `markdown.js`, which handles headings, emphasis, inline code, fenced code with `highlight.js`, lists/tasks, blockquotes, tables and horizontal rules), tool cards, notices/error boxes and the home screen.
+  - Overlays: model picker, login, approval, help, sessions; plus the slash-command menu and composer.
+  - `renderFrame()` always returns exactly `height` rows of `width` visible cells. Background home content is hidden behind modals; transcript stays visible around them.
+  - Every untrusted string (model output, files, command output, previews, titles, paths) passes through `sanitizeTerminal()`; with `NO_COLOR` the output contains no escape sequences at all. Tests assert this.
+- **`tui.js`** — `TuiApp` owns state, terminal lifecycle (alternate screen, raw mode, bracketed paste, hidden cursor, synchronized output `?2026`, SIGWINCH, SIGTERM/SIGHUP cleanup), a 16 ms throttled full redraw, a 90 ms ticker for spinners/toasts, background catalog/session loading, key routing, overlays, agent events, compaction and slash commands.
+- **State shape** (also mirrored in tests): `items[]` is the display transcript (`user`, `assistant`, `tool`, `notice`), `overlay` is the single active modal, `running`/`compacting` gate submissions, `input` is the composer plus history, and `context` feeds the header/footer meter.
+
+### Rendering invariants
+
+1. A frame has exactly `rows` lines joined with `\r\n` (raw mode output), each padded/truncated to `cols` visible columns so redraws erase stale content.
+2. Wide characters count as two columns (`stringWidth`); `wrapAnsi()` preserves SGR state across line breaks.
+3. Modals fit inside the body height (lists are windowed around the selection). Below 44×12 the UI shows a resize message.
+4. The composer is at most 9 rows (slash menu + 6 input rows + borders); body height is recomputed every frame.
+
+### TUI event → state mapping
+
+`request_start` creates a streaming assistant item; deltas append; `request_reset` removes it; `assistant_done` finalises it and updates the context meter; `tool_start` adds a running card; `tool_output` updates its live tail; `tool_end` finalises summary/meta/content; `done` clears running state and any stray streaming item. Loading a session rehydrates these items from stored messages (matching tool results to tool calls for summaries/args).
+
+## Sessions
+
+- `SessionStore` writes `~/.local/share/fusecode/sessions/<id>.json` atomically with `0600`. IDs look like `ses_<base36 time><random>`. Prefix lookup requires an unambiguous prefix (copy the full id or a longer prefix).
+- Stored messages are OpenAI-shaped plus display metadata (`model`, `provider`, `usage`, `durationMs`, `reasoning`, `reasoning_details`, compact tool `meta`). `at` timestamps and UI-only fields are stripped by `toApiMessages()`.
+- Session fields include `summary` (after `/compact`), `lastUsedSpec`, `mode`, `model`, `usage`. `fuse sessions show <id>` or `/export` renders Markdown.
+
+## Testing
+
+```bash
+node --test test/*.test.js
+npm run check
+```
+
+| File | Coverage |
+| --- | --- |
+| `test/core.test.js` | ANSI wrapping/painters, SSE parser, diff, Markdown, path guard/symlinks/sensitive files, file tools, grep/glob ignores, command classifier, shell execution/timeouts/abort, permissions, executeTool |
+| `test/providers.test.js` | Registry/custom providers, streaming text & fragmented tool calls, field-retry logic, non-stream responses, error classification, listModels, OpenRouter validation, catalog merge/cache, router chains, OpenRouter free filter |
+| `test/agent.test.js` | Streaming turn, multi-tool loop, ask/session approvals, denials, plan mode, failover, unknown provider fallback, no-provider error, retry exhaustion, cancellation, malformed tool args, context trimming, wire conversion, prompt loading, session store/export |
+| `test/tui.test.js` | KeyStream (split sequences, pastes, lone Esc, wheel), editor/layout, rendered frames for home/transcript/streaming/slash menu/model picker/login/approval/help/sessions, narrow sizes, sanitisation, CLI arg parsing |
+
+Mock OpenAI-compatible servers in `test/helpers/mock-server.js` make tests deterministic and offline. No test reads real user config or credentials (`FUSE_CONFIG_DIR`/`FUSE_DATA_DIR`/`FUSE_CACHE_DIR` are redirected to temp folders).
+
+## Design decisions & trade-offs
+
+- **One protocol, many providers** over provider-specific SDKs: tiny code, instant support for any gateway, but provider quirks must be handled generically (optional field retries, non-stream JSON, legacy function calls, reasoning passthrough).
+- **Sequential tool execution** over parallel calls: safer and easier to approve; slightly slower for batches of reads.
+- **Hand-written TUI** over Ink/React: zero dependencies and full control over every cell, at the cost of maintaining layout code (guarded heavily by frame snapshot tests).
+- **Permission layer, not OS sandbox:** portable and transparent; for hostile code use containers/VMs.
+- **Full-frame redraw** at 16 ms throttle with synchronized output: simple and flicker-free on modern terminals; a diff renderer could be added later for very slow links.
+
+See the README's roadmap for what is intentionally not here yet.

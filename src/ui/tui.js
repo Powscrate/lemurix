@@ -1,0 +1,1902 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { saveConfig, effectiveMode } from '../config.js';
+import { getProviders, getProvider } from '../providers/registry.js';
+import { getCatalog, modelsForProvider } from '../providers/catalog.js';
+import { getCredential, providerConfigured, removeStoredCredential, setStoredCredential } from '../auth.js';
+import { validateCredential, streamChat } from '../providers/client.js';
+import { resolveCandidates } from '../providers/router.js';
+import { runAgent } from '../agent/loop.js';
+import { PermissionManager, MODE_INFO, MODES, nextMode, normalizeMode } from '../permissions.js';
+import { SessionStore, newSession, sessionToMarkdown } from '../session.js';
+import { createPainter, detectColorLevel, sanitizeTerminal } from '../util/ansi.js';
+import { formatTokens, truncate, estimateTokens, parseModelSpec } from '../util/misc.js';
+import { displayPath, expandHome } from '../paths.js';
+import { THEME, getGlyphs } from './theme.js';
+import { renderFrame, pickerFilteredEntries } from './render.js';
+import { KeyStream } from './keyboard.js';
+import * as Ed from './editor.js';
+import { findCommand, parseSlash, slashMenuMatches } from './commands.js';
+import { findProvider, CliError } from '../commands/util.js';
+import { providerState } from '../commands/providers.js';
+import { summarizeToolCall } from '../tools/index.js';
+
+const INIT_PROMPT =
+  'Analyze this repository and create a concise FUSE.md file at the workspace root with project conventions for future AI coding sessions. Include: project overview and purpose, tech stack and key dependencies, directory structure highlights, build/test/lint commands, code style and conventions, architecture notes, and any gotchas. Inspect the relevant files first (README, manifests, configs, entry points). Keep it practical and under about 80 lines. If FUSE.md already exists, improve it rather than discarding useful content.';
+
+function buildChips(catalog, config) {
+  if (!catalog) {
+    const providers = getProviders(config).filter((p) => !p.invalid);
+    return providers.map((p) => {
+      let state;
+      if (p.local) state = 'offline';
+      else if (!p.requiresKey && !p.needsAccountId) state = providerConfigured(p) ? 'connected' : 'unconfigured';
+      else state = providerConfigured(p) ? 'connected' : 'unconfigured';
+      return { id: p.id, name: p.shortName || p.name, state };
+    });
+  }
+  return catalog.providers.map((p) => {
+    const res = catalog.byProvider[p.id];
+    let state;
+    if (p.local) state = res && res.source !== 'offline' && res.models?.length ? 'connected' : 'offline';
+    else if (res) state = res.configured && res.source !== 'offline' && res.models?.length ? 'connected' : 'unconfigured';
+    else state = providerConfigured(p) ? 'connected' : 'unconfigured';
+    return { id: p.id, name: p.shortName || p.name, state };
+  });
+}
+
+function contextLimitFor(catalog, requestedSpec, actualSpec, autoOrder = []) {
+  if (!catalog) return 96000;
+  const spec = requestedSpec === 'auto' ? actualSpec || 'auto' : requestedSpec;
+  if (spec === 'auto') {
+    const order = [...(autoOrder || [])];
+    for (const p of catalog.providers) if (p.custom && !order.includes(p.id)) order.push(p.id);
+    for (const id of order) {
+      const p = catalog.providers.find((x) => x.id === id);
+      const res = catalog.byProvider[id];
+      if (!p || !res || !res.configured || res.source === 'offline' || !res.models?.length) continue;
+      const m = res.models.find((x) => x.recommended) || res.models[0];
+      return Number(m?.context) || Number(p.defaultContext) || (p.local ? 32768 : 96000);
+    }
+    return 96000;
+  }
+  const parsed = parseModelSpec(spec);
+  if (!parsed.provider) return 96000;
+  const p = catalog.providers.find((x) => x.id === parsed.provider);
+  if (!p) return 96000;
+  const res = catalog.byProvider[parsed.provider];
+  const m = res?.models?.find((x) => x.id === parsed.model);
+  return Number(m?.context) || Number(p.defaultContext) || (p.local ? 32768 : 96000);
+}
+
+function hydrateItems(session) {
+  const items = [];
+  let calls = new Map();
+  for (const m of session.messages || []) {
+    if (m.role === 'user') {
+      items.push({ type: 'user', text: String(m.content ?? ''), at: m.at || Date.now() });
+    } else if (m.role === 'assistant') {
+      const tcs = Array.isArray(m.tool_calls) ? m.tool_calls : [];
+      calls = new Map(tcs.map((tc) => [tc.id, tc]));
+      items.push({
+        type: 'assistant',
+        id: `h${items.length}`,
+        text: m.content || '',
+        reasoning: m.reasoning || '',
+        streaming: false,
+        model: m.model || '',
+        durationMs: m.durationMs,
+        usage: m.usage,
+        hasToolCalls: tcs.length > 0,
+        at: m.at || Date.now(),
+      });
+    } else if (m.role === 'tool') {
+      const tc = calls.get(m.tool_call_id);
+      let args = {};
+      if (tc) {
+        try {
+          args = JSON.parse(tc.function?.arguments || '{}');
+        } catch {
+          args = {};
+        }
+      }
+      const name = m.name || tc?.function?.name || 'tool';
+      const content = String(m.content ?? '');
+      const isErr = content.startsWith('Error:');
+      const denied = isErr && /Permission denied|blocked by Fuse|Plan mode is read-only|not connected|No interactive approver/.test(content);
+      items.push({
+        type: 'tool',
+        id: m.tool_call_id,
+        callId: m.tool_call_id,
+        name,
+        args,
+        summary: summarizeToolCall(name, args) || '',
+        status: denied ? 'denied' : isErr ? 'error' : 'ok',
+        startedAt: m.at || Date.now(),
+        endedAt: m.at || Date.now(),
+        durationMs: m.meta?.durationMs || 0,
+        content,
+        meta: m.meta || {},
+        liveOutput: '',
+      });
+    }
+  }
+  return items;
+}
+
+function lastStreamItem(state) {
+  for (let i = state.items.length - 1; i >= 0; i--) {
+    const it = state.items[i];
+    if (it.type === 'assistant' && it.id === state.currentStreamId) return it;
+  }
+  return null;
+}
+
+function lastRunningTool(state, id) {
+  for (let i = state.items.length - 1; i >= 0; i--) {
+    const it = state.items[i];
+    if (it.type === 'tool' && it.callId === id && it.status === 'running') return it;
+  }
+  for (let i = state.items.length - 1; i >= 0; i--) {
+    const it = state.items[i];
+    if (it.type === 'tool' && it.callId === id) return it;
+  }
+  return null;
+}
+
+function transcriptForSummary(messages) {
+  const parts = [];
+  for (const m of messages) {
+    if (m.role === 'user') parts.push(`USER:\n${m.content || ''}`);
+    else if (m.role === 'assistant') {
+      let s = `ASSISTANT:\n${m.content || ''}`;
+      if (m.tool_calls?.length) s += `\n[tool calls: ${m.tool_calls.map((tc) => tc.function?.name || 'tool').join(', ')}]`;
+      parts.push(s);
+    } else if (m.role === 'tool') parts.push(`TOOL ${m.name || ''}:\n${truncate(String(m.content || ''), 1500)}`);
+  }
+  let text = parts.join('\n\n');
+  if (text.length > 90_000) text = text.slice(0, 32_000) + '\n… [middle of conversation omitted] …\n' + text.slice(-54_000);
+  return text;
+}
+
+export class TuiApp {
+  constructor({ parsed, ui, config, cwd }) {
+    this.flags = parsed.flags || {};
+    // One-session CLI override; does not persist to config.json.
+    if (this.flags.noFallback) config.fallback = false;
+    this.config = config;
+    this.cwd = cwd;
+    this.ui = ui;
+    this.P = createPainter(detectColorLevel(process.stdout));
+    this.theme = THEME;
+    const useAscii = Boolean(this.flags.ascii || config.ui?.ascii);
+    this.ascii = useAscii;
+    this.glyphs = getGlyphs({ ui: { ascii: useAscii } });
+    this.store = new SessionStore();
+    this.disposed = false;
+    this._cleaned = false;
+    this._renderTimer = null;
+    this._toastTimer = null;
+    this._tickTimer = null;
+    this._catalogPromise = null;
+    this._loginReturn = null;
+    this._resolveDone = null;
+
+    const modelSpec = (typeof this.flags.model === 'string' && this.flags.model) || config.model || 'auto';
+    const mode = normalizeMode(
+      effectiveMode(config, {
+        mode: typeof this.flags.mode === 'string' ? this.flags.mode : undefined,
+        auto: this.flags.auto,
+        ask: this.flags.ask,
+        plan: this.flags.plan,
+      }),
+    );
+
+    let session = null;
+    let pendingToast = null;
+    try {
+      if (typeof this.flags.session === 'string') session = this.store.load(this.flags.session);
+      else if (typeof this.flags.resume === 'string') session = this.store.load(this.flags.resume);
+      else if (this.flags.resume === true || this.flags.continue) {
+        const latest = this.store.latest({ cwd });
+        if (latest) session = this.store.load(latest.id);
+        else pendingToast = { text: 'No previous session found — starting a new one.', tone: 'info' };
+      }
+    } catch (err) {
+      throw new CliError(err.message || String(err));
+    }
+    if (!session) session = newSession({ cwd, model: modelSpec, mode });
+    session.cwd = cwd;
+
+    const extraRoots = [...(config.additionalDirs || [])];
+    this.permissions = new PermissionManager({
+      cwd,
+      mode,
+      extraRoots,
+      allowOutsideWorkspace: Boolean(config.permissions?.allowOutsideWorkspace || this.flags.allowOutside),
+    });
+    this.permissions.approve = (req) => this.requestApproval(req);
+    this.session = session;
+
+    const items = hydrateItems(session);
+    const lastAssistant = [...session.messages].reverse().find((m) => m.role === 'assistant' && m.usage);
+    const tokens = session.messages.length ? Math.max(lastAssistant?.usage?.totalTokens || 0, estimateTokens(session.messages)) : 0;
+    const chips = buildChips(null, config);
+    this.state = {
+      cwd,
+      config,
+      ascii: useAscii,
+      modelSpec,
+      mode,
+      showReasoning: false,
+      verboseTools: false,
+      items,
+      sessions: this.store.list({ cwd, limit: 3 }),
+      chips,
+      readyCount: chips.filter((c) => c.state === 'connected').length,
+      catalog: null,
+      catalogLoading: true,
+      context: { tokens, limit: 96000 },
+      input: { value: '', cursor: 0, history: [], historyIndex: -1, draft: '' },
+      overlay: null,
+      slashIndex: 0,
+      scroll: 0,
+      toast: null,
+      running: false,
+      compacting: null,
+      runAbort: null,
+      compactAbort: null,
+      activeSpec: null,
+      currentStreamId: null,
+      streamSeq: 0,
+      lastUsedSpec: session.lastUsedSpec || null,
+      pendingToast,
+      lastCtrlC: 0,
+      startedAt: Date.now(),
+    };
+  }
+
+  // -------------------------------------------------------------------------
+  // Terminal lifecycle
+  // -------------------------------------------------------------------------
+
+  async run() {
+    this.setupTerminal();
+    await new Promise((resolve) => {
+      this._resolveDone = resolve;
+      this.startBackground();
+      this.flush();
+    });
+    this.cleanup();
+  }
+
+  setupTerminal() {
+    const inp = process.stdin;
+    const out = process.stdout;
+    out.write('\x1b[?1049h\x1b[?25l\x1b[?2004h\x1b[2J\x1b[H');
+    inp.setRawMode(true);
+    inp.resume();
+    inp.setEncoding('utf8');
+    this.keys = new KeyStream({ onKey: (k) => this.onKey(k) });
+    this._onData = (chunk) => this.keys.feed(chunk);
+    inp.on('data', this._onData);
+    this._onResize = () => this.requestRender();
+    out.on('resize', this._onResize);
+    process.on('SIGWINCH', this._onResize);
+    this._onTerm = () => {
+      this.cleanup();
+      process.exit(0);
+    };
+    process.once('SIGTERM', this._onTerm);
+    process.once('SIGHUP', this._onTerm);
+    this._onExit = () => {
+      try {
+        if (inp.isTTY) inp.setRawMode(false);
+      } catch {
+        /* ignore */
+      }
+    };
+    process.once('exit', this._onExit);
+    this._tickTimer = setInterval(() => {
+      if (this.disposed) return;
+      if (this.state.toast && Date.now() >= this.state.toast.until) {
+        this.state.toast = null;
+        this.requestRender();
+      }
+      if (this.needsAnimation()) this.requestRender();
+    }, 90);
+    this._tickTimer.unref?.();
+  }
+
+  cleanup() {
+    if (this._cleaned) return;
+    this._cleaned = true;
+    this.disposed = true;
+    clearInterval(this._tickTimer);
+    clearTimeout(this._renderTimer);
+    clearTimeout(this._toastTimer);
+    this.keys?.destroy();
+    const inp = process.stdin;
+    const out = process.stdout;
+    try {
+      inp.removeListener('data', this._onData);
+      out.removeListener('resize', this._onResize);
+      process.removeListener('SIGWINCH', this._onResize);
+      process.removeListener('SIGTERM', this._onTerm);
+      process.removeListener('SIGHUP', this._onTerm);
+      process.removeListener('exit', this._onExit);
+    } catch {
+      /* ignore */
+    }
+    try {
+      if (inp.isTTY) inp.setRawMode(false);
+    } catch {
+      /* ignore */
+    }
+    try {
+      inp.pause();
+    } catch {
+      /* ignore */
+    }
+    try {
+      out.write('\x1b[?2004l\x1b[0m\x1b[?25h\x1b[?1049l');
+    } catch {
+      /* ignore */
+    }
+  }
+
+  quit() {
+    if (this.disposed) return;
+    this.disposed = true;
+    try {
+      this.state.runAbort?.abort();
+      this.state.compactAbort?.abort();
+    } catch {
+      /* ignore */
+    }
+    const resolve = this._resolveDone;
+    this._resolveDone = null;
+    resolve?.();
+  }
+
+  fatal(err) {
+    this.cleanup();
+    try {
+      process.stderr.write('\nFuse TUI error: ' + (err?.stack || err) + '\n');
+    } catch {
+      /* ignore */
+    }
+    process.exitCode = 1;
+    const resolve = this._resolveDone;
+    this._resolveDone = null;
+    resolve?.();
+  }
+
+  needsAnimation() {
+    const st = this.state;
+    return Boolean(st.running || st.compacting || st.overlay?.busy || (st.overlay?.type === 'model' && st.overlay?.refreshing));
+  }
+
+  requestRender() {
+    if (this.disposed || this._renderTimer) return;
+    this._renderTimer = setTimeout(() => {
+      this._renderTimer = null;
+      if (!this.disposed) this.flush();
+    }, 16);
+  }
+
+  flush() {
+    if (this.disposed) return;
+    const width = Math.max(20, process.stdout.columns || 100);
+    const height = Math.max(8, process.stdout.rows || 30);
+    const frame = renderFrame(this.state, { width, height, P: this.P, theme: this.theme, glyphs: this.glyphs, now: Date.now() });
+    try {
+      process.stdout.write('\x1b[?2026h\x1b[H' + frame + '\x1b[?2026l');
+    } catch {
+      /* terminal went away */
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Background data
+  // -------------------------------------------------------------------------
+
+  startBackground() {
+    this.loadCatalog({ refresh: false, silent: true });
+    this.loadSessions();
+    const p = this.state.pendingToast;
+    if (p) {
+      this.state.pendingToast = null;
+      this.toast(p.text, p.tone, 2600);
+    }
+  }
+
+  async loadCatalog({ refresh = false, silent = true } = {}) {
+    if (this._catalogPromise) return this._catalogPromise;
+    this._catalogPromise = (async () => {
+      try {
+        const cat = await getCatalog(this.config, { refresh });
+        if (!this.disposed) this.applyCatalog(cat);
+        return cat;
+      } catch (err) {
+        if (!this.disposed) {
+          this.state.catalogLoading = false;
+          if (!silent) this.toast('Catalog refresh failed: ' + (err.message || err), 'error', 4000);
+          this.requestRender();
+        }
+        return null;
+      } finally {
+        this._catalogPromise = null;
+      }
+    })();
+    return this._catalogPromise;
+  }
+
+  async ensureCatalog() {
+    if (this.state.catalog) return this.state.catalog;
+    return await this.loadCatalog({ silent: false });
+  }
+
+  applyCatalog(cat) {
+    this.state.catalog = cat;
+    this.state.catalogLoading = false;
+    this.state.chips = buildChips(cat, this.config);
+    this.state.readyCount = this.state.chips.filter((c) => c.state === 'connected').length;
+    this.updateContextLimit();
+    if (this.state.overlay?.type === 'model') this.rebuildModelOverlay();
+    this.requestRender();
+  }
+
+  updateContextLimit() {
+    this.state.context.limit = contextLimitFor(this.state.catalog, this.state.modelSpec, this.state.lastUsedSpec, this.config.autoOrder);
+  }
+
+  async refreshProviderModels(provider, { refresh = true } = {}) {
+    try {
+      const res = await modelsForProvider(provider, this.config, { refresh });
+      if (this.disposed) return res;
+      if (!this.state.catalog) {
+        const cat = await getCatalog(this.config, { refresh: false });
+        if (!this.disposed) this.applyCatalog(cat);
+        return res;
+      }
+      this.state.catalog.byProvider[provider.id] = res;
+      if (!this.state.catalog.providers.some((p) => p.id === provider.id)) this.state.catalog.providers.push(provider);
+      this.state.chips = buildChips(this.state.catalog, this.config);
+      this.state.readyCount = this.state.chips.filter((c) => c.state === 'connected').length;
+      this.updateContextLimit();
+      this.requestRender();
+      return res;
+    } catch {
+      return null;
+    }
+  }
+
+  loadSessions() {
+    const list = this.store.list({ cwd: this.cwd, limit: 3 });
+    this.state.sessions = list;
+    if (this.state.overlay?.type === 'sessions') {
+      this.state.overlay.list = this.store.list({ cwd: this.cwd, limit: 40 });
+      const len = this.state.overlay.list.length;
+      this.state.overlay.index = Math.max(0, Math.min(Math.max(0, len - 1), this.state.overlay.index || 0));
+    }
+    this.requestRender();
+  }
+
+  toast(text, tone = 'info', ms = 2600) {
+    const t = String(text ?? '');
+    this.state.toast = { text: t, tone, until: Date.now() + ms };
+    clearTimeout(this._toastTimer);
+    this._toastTimer = setTimeout(() => {
+      if (!this.disposed && this.state.toast?.text === t) {
+        this.state.toast = null;
+        this.requestRender();
+      }
+    }, ms + 30);
+    this._toastTimer.unref?.();
+    this.requestRender();
+  }
+
+  // -------------------------------------------------------------------------
+  // Key routing
+  // -------------------------------------------------------------------------
+
+  onKey(key) {
+    if (this.disposed) return;
+    try {
+      this._handleKey(key);
+    } catch (err) {
+      this.fatal(err);
+    }
+  }
+
+  _handleKey(key) {
+    if (key.name === 'ctrl-l') {
+      this.flush();
+      return;
+    }
+    const ov = this.state.overlay;
+    if (ov) {
+      if (ov.type === 'approval') return this.handleApprovalKey(key);
+      if (ov.type === 'model') return this.handleModelKey(key);
+      if (ov.type === 'login') return this.handleLoginKey(key);
+      if (ov.type === 'help') return this.handleHelpKey(key);
+      if (ov.type === 'sessions') return this.handleSessionsKey(key);
+      return;
+    }
+    this.handleComposerKey(key);
+  }
+
+  _matches() {
+    const st = this.state;
+    if (st.overlay || st.running || st.compacting) return null;
+    return slashMenuMatches(st.input.value);
+  }
+
+  _clampSlash(matches) {
+    return Math.max(0, Math.min(matches.length - 1, this.state.slashIndex || 0));
+  }
+
+  // -------------------------------------------------------------------------
+  // Composer
+  // -------------------------------------------------------------------------
+
+  handleComposerKey(key) {
+    const k = key.name;
+    const st = this.state;
+    const matches = this._matches();
+
+    if (k === 'text') return this.insertInput(key.text);
+    if (k === 'paste') return this.insertInput(key.text, { paste: true });
+    if (k === 'enter') {
+      if (matches) {
+        const cmd = matches[this._clampSlash(matches)];
+        this.clearInput();
+        this._runAsync(this.runSlash('/' + cmd.name));
+        return;
+      }
+      this._runAsync(this.submitInput());
+      return;
+    }
+    if (k === 'newline') return this.insertInput('\n');
+    if (k === 'tab') {
+      if (matches) {
+        const cmd = matches[this._clampSlash(matches)];
+        const v = `/${cmd.name} `;
+        st.input.value = v;
+        st.input.cursor = v.length;
+        st.input.historyIndex = -1;
+        st.input.draft = '';
+        st.slashIndex = 0;
+        this.requestRender();
+      } else {
+        this._applyEdit(Ed.insertAt(st.input.value, st.input.cursor, '  '));
+      }
+      return;
+    }
+    if (k === 'shift-tab') return this.cycleMode();
+    if (k === 'backspace') return this._applyEdit(Ed.backspace(st.input.value, st.input.cursor));
+    if (k === 'delete') return this._applyEdit(Ed.deleteForward(st.input.value, st.input.cursor));
+    if (k === 'ctrl-w' || k === 'word-backspace') return this._applyEdit(Ed.deleteWordBack(st.input.value, st.input.cursor));
+    if (k === 'ctrl-u') return this._applyEdit(Ed.killToStart(st.input.value, st.input.cursor));
+    if (k === 'ctrl-k') return this._applyEdit(Ed.killToEnd(st.input.value, st.input.cursor));
+    if (k === 'left') return this._applyCursor(Ed.moveLeft(st.input.value, st.input.cursor));
+    if (k === 'right') return this._applyCursor(Ed.moveRight(st.input.value, st.input.cursor));
+    if (k === 'word-left') return this._applyCursor(Ed.wordLeft(st.input.value, st.input.cursor));
+    if (k === 'word-right') return this._applyCursor(Ed.wordRight(st.input.value, st.input.cursor));
+    if (k === 'home') return this._applyCursor({ value: st.input.value, cursor: Ed.lineStart(st.input.value, st.input.cursor) });
+    if (k === 'end') return this._applyCursor({ value: st.input.value, cursor: Ed.lineEnd(st.input.value, st.input.cursor) });
+    if (k === 'up') {
+      if (matches) {
+        st.slashIndex = (this._clampSlash(matches) - 1 + matches.length) % matches.length;
+        this.requestRender();
+      } else this.historyPrev();
+      return;
+    }
+    if (k === 'down') {
+      if (matches) {
+        st.slashIndex = (this._clampSlash(matches) + 1) % matches.length;
+        this.requestRender();
+      } else this.historyNext();
+      return;
+    }
+    if (k === 'escape') {
+      if (st.running) {
+        this.abortRun();
+      } else if (st.compacting) {
+        this.abortRun();
+      } else if (st.input.value) {
+        this.clearInput();
+      } else if (st.scroll > 0) {
+        st.scroll = 0;
+        this.requestRender();
+      }
+      return;
+    }
+    if (k === 'ctrl-c') return this.handleCtrlC();
+    if (k === 'ctrl-d') {
+      if (st.input.value) this._applyEdit(Ed.deleteForward(st.input.value, st.input.cursor));
+      else if (!st.running && !st.compacting) this.quit();
+      else this.abortRun();
+      return;
+    }
+    if (k === 'ctrl-o') {
+      st.verboseTools = !st.verboseTools;
+      this.toast(st.verboseTools ? 'Tool output: expanded' : 'Tool output: collapsed', 'info', 1400);
+      return;
+    }
+    if (k === 'ctrl-t') {
+      st.showReasoning = !st.showReasoning;
+      this.toast(st.showReasoning ? 'Reasoning: expanded' : 'Reasoning: collapsed', 'info', 1400);
+      return;
+    }
+    if (k === 'pageup' || k === 'wheel-up') return this.scrollBy(k === 'pageup' ? 10 : 3);
+    if (k === 'pagedown' || k === 'wheel-down') return this.scrollBy(k === 'pagedown' ? -10 : -3);
+  }
+
+  _applyEdit(res) {
+    const inp = this.state.input;
+    inp.value = res.value;
+    inp.cursor = res.cursor;
+    inp.historyIndex = -1;
+    inp.draft = '';
+    this.state.slashIndex = 0;
+    this.requestRender();
+  }
+
+  _applyCursor(res) {
+    const inp = this.state.input;
+    inp.value = res.value;
+    inp.cursor = res.cursor;
+    this.requestRender();
+  }
+
+  clearInput() {
+    const inp = this.state.input;
+    inp.value = '';
+    inp.cursor = 0;
+    inp.historyIndex = -1;
+    inp.draft = '';
+    this.state.slashIndex = 0;
+    this.requestRender();
+  }
+
+  insertInput(text, { paste = false } = {}) {
+    const inp = this.state.input;
+    let t = sanitizeTerminal(paste ? text : String(text ?? ''));
+    t = t.replace(/\t/g, '    ');
+    if (inp.value.length + t.length > 120_000) {
+      this.toast('Input is too long.', 'warn', 2000);
+      return;
+    }
+    this._applyEdit(Ed.insertAt(inp.value, inp.cursor, t));
+  }
+
+  historyPrev() {
+    const inp = this.state.input;
+    const h = inp.history;
+    if (!h.length) return;
+    if (inp.historyIndex === -1) {
+      inp.draft = inp.value;
+      inp.historyIndex = h.length - 1;
+    } else if (inp.historyIndex > 0) inp.historyIndex--;
+    inp.value = h[inp.historyIndex];
+    inp.cursor = inp.value.length;
+    this.state.slashIndex = 0;
+    this.requestRender();
+  }
+
+  historyNext() {
+    const inp = this.state.input;
+    if (inp.historyIndex === -1) return;
+    if (inp.historyIndex < inp.history.length - 1) {
+      inp.historyIndex++;
+      inp.value = inp.history[inp.historyIndex];
+    } else {
+      inp.historyIndex = -1;
+      inp.value = inp.draft || '';
+    }
+    inp.cursor = inp.value.length;
+    this.state.slashIndex = 0;
+    this.requestRender();
+  }
+
+  scrollBy(delta) {
+    this.state.scroll = Math.max(0, (this.state.scroll || 0) + delta);
+    this.requestRender();
+  }
+
+  handleCtrlC() {
+    const now = Date.now();
+    const st = this.state;
+    if (st.running || st.compacting) {
+      this.abortRun();
+      st.lastCtrlC = now;
+      return;
+    }
+    if (st.input.value) {
+      this.clearInput();
+      this.toast('Input cleared — Ctrl+C again to quit', 'info', 1600);
+      st.lastCtrlC = now;
+      return;
+    }
+    if (now - (st.lastCtrlC || 0) < 1200) {
+      this.quit();
+      return;
+    }
+    st.lastCtrlC = now;
+    this.toast('Press Ctrl+C again to quit · Ctrl+D also quits', 'info', 1600);
+  }
+
+  abortRun() {
+    const st = this.state;
+    if (st.runAbort) {
+      st.runAbort.abort();
+      this.toast('Cancelling…', 'warn', 1200);
+    } else if (st.compactAbort) {
+      st.compactAbort.abort();
+      this.toast('Cancelling compaction…', 'warn', 1200);
+    }
+  }
+
+  _runAsync(promise) {
+    Promise.resolve(promise).catch((err) => {
+      if (this.disposed) return;
+      this.state.items.push({ type: 'notice', level: 'error', text: sanitizeTerminal(err?.message || String(err)) });
+      this.requestRender();
+    });
+  }
+
+  async submitInput() {
+    const st = this.state;
+    const inp = st.input;
+    const text = inp.value.trim();
+    if (!text) return;
+    if (st.running) {
+      this.toast('Agent is running — press Esc to cancel first.', 'warn', 2000);
+      return;
+    }
+    if (st.compacting) {
+      this.toast('Compacting… press Esc to cancel first.', 'warn', 2000);
+      return;
+    }
+    if (inp.history[inp.history.length - 1] !== text) {
+      inp.history.push(text);
+      if (inp.history.length > 100) inp.history.shift();
+    }
+    inp.historyIndex = -1;
+    inp.draft = '';
+    inp.value = '';
+    inp.cursor = 0;
+    st.slashIndex = 0;
+    st.scroll = 0;
+    if (text.startsWith('/')) {
+      await this.runSlash(text);
+      return;
+    }
+    await this.startAgentTurn(text);
+  }
+
+  // -------------------------------------------------------------------------
+  // Slash commands
+  // -------------------------------------------------------------------------
+
+  async runSlash(raw) {
+    const parsed = parseSlash(raw);
+    if (!parsed) return;
+    const cmd = findCommand(parsed.name);
+    if (!cmd) {
+      this.toast(`Unknown command /${parsed.name} — type /help for the list.`, 'warn', 2600);
+      return;
+    }
+    const args = parsed.rawArgs;
+    switch (cmd.name) {
+      case 'help':
+        this.openHelpOverlay();
+        break;
+      case 'model':
+        await this.handleModelCommand(args);
+        break;
+      case 'login':
+        this.handleLoginCommand(args);
+        break;
+      case 'logout':
+        await this.handleLogoutCommand(args);
+        break;
+      case 'mode':
+        this.handleModeCommand(args);
+        break;
+      case 'new':
+        this.newSessionAction();
+        break;
+      case 'resume':
+        if (args) this.loadSession(args);
+        else this.openSessionsOverlay();
+        break;
+      case 'sessions':
+        this.openSessionsOverlay();
+        break;
+      case 'compact':
+        await this.compactConversation();
+        break;
+      case 'init':
+        if (this.state.mode === 'plan') this.toast('Plan mode is read-only — switch modes (Shift+Tab) before /init.', 'warn', 3000);
+        else this._runAsync(this.startAgentTurn(INIT_PROMPT, { displayText: '/init' }));
+        break;
+      case 'export':
+        this.handleExport(args);
+        break;
+      case 'add-dir':
+        this.handleAddDir(args);
+        break;
+      case 'providers':
+        this.handleProvidersInfo();
+        break;
+      case 'status':
+        this.handleStatusInfo();
+        break;
+      case 'verbose':
+        this.state.verboseTools = !this.state.verboseTools;
+        this.toast(this.state.verboseTools ? 'Tool output: expanded' : 'Tool output: collapsed', 'info', 1400);
+        break;
+      case 'think':
+        this.state.showReasoning = !this.state.showReasoning;
+        this.toast(this.state.showReasoning ? 'Reasoning: expanded' : 'Reasoning: collapsed', 'info', 1400);
+        break;
+      case 'quit':
+        this.quit();
+        break;
+      default:
+        break;
+    }
+  }
+
+  handleModeCommand(args) {
+    const a = args.trim().toLowerCase();
+    if (!a) {
+      this.cycleMode();
+      return;
+    }
+    if (!MODES.includes(a)) {
+      this.toast('Usage: /mode [ask|auto|plan]', 'warn', 2200);
+      return;
+    }
+    this.setMode(a);
+  }
+
+  cycleMode() {
+    this.setMode(nextMode(this.state.mode));
+  }
+
+  setMode(mode) {
+    const m = normalizeMode(mode);
+    this.state.mode = m;
+    this.permissions.setMode(m);
+    if (this.session) this.session.mode = m;
+    try {
+      this.store.save(this.session);
+    } catch {
+      /* saving is best-effort here */
+    }
+    const info = MODE_INFO[m];
+    this.toast(`${info.title}: ${info.description}`, m === 'plan' ? 'info' : 'success', 2800);
+    this.requestRender();
+  }
+
+  handleLoginCommand(args) {
+    const a = args.trim();
+    const providers = getProviders(this.config).filter((p) => !p.invalid);
+    if (!a) {
+      this._loginReturn = null;
+      this.state.overlay = { type: 'login', stage: 'pick', providers: this.buildLoginProviders(), index: 0, afterLogin: null };
+      this.requestRender();
+      return;
+    }
+    const provider = findProvider(providers, a);
+    if (!provider) {
+      this.toast(`Unknown provider "${truncate(a, 24)}". Try /login to pick from a list.`, 'warn', 2600);
+      return;
+    }
+    this._loginReturn = null;
+    this._openLoginForProvider(provider, null);
+  }
+
+  buildLoginProviders() {
+    return getProviders(this.config)
+      .filter((p) => !p.invalid)
+      .map((p) => {
+        const res = this.state.catalog?.byProvider[p.id];
+        const st = providerState(p, res);
+        return {
+          id: p.id,
+          name: p.name,
+          tierLabel: p.tierLabel || p.tier,
+          state: st.state === 'connected' ? 'connected' : st.state === 'offline' ? 'offline' : 'unconfigured',
+          sourceLabel: st.sourceLabel,
+        };
+      });
+  }
+
+  _openLoginForProvider(provider, afterSpec) {
+    const st = this.state;
+    if (!provider.requiresKey && !provider.needsAccountId) {
+      // Local or keyless endpoint: just verify reachability.
+      st.overlay = null;
+      this._runAsync(this._connectLocal(provider, afterSpec));
+      return;
+    }
+    const prev = st.overlay;
+    if (prev && prev.type === 'model') this._loginReturn = { overlay: prev };
+    st.overlay = {
+      type: 'login',
+      stage: 'key',
+      provider,
+      inputs: { key: '', accountId: (process.env[provider.accountIdEnv || ''] || '').trim() },
+      busy: false,
+      error: null,
+      afterLogin: afterSpec ? { spec: afterSpec } : null,
+    };
+    this.requestRender();
+  }
+
+  async _connectLocal(provider, afterSpec) {
+    this.toast(`Checking ${provider.name}…`, 'info', 1600);
+    try {
+      const cred = getCredential(provider);
+      const v = await validateCredential(provider, { key: cred.key || '', accountId: cred.accountId || '' }, { timeoutMs: 3500 });
+      if (this.disposed) return;
+      if (v.ok) {
+        const res = await this.refreshProviderModels(provider, { refresh: true });
+        const n = res?.models?.length ?? v.modelCount ?? 0;
+        if (afterSpec) {
+          this.applyModel(afterSpec);
+          this._loginReturn = null;
+          this.toast(`${provider.name} is ready · using ${truncate(afterSpec, 36)}`, 'success', 3200);
+        } else {
+          this.toast(`${provider.name} is ready · ${n} model${n === 1 ? '' : 's'}`, 'success', 2800);
+        }
+      } else {
+        this.toast(`${provider.name} is not reachable: ${v.error || 'check the local server'}`, 'error', 4200);
+      }
+    } catch (err) {
+      if (this.disposed) return;
+      this.toast(`${provider.name} check failed: ${err.message}`, 'error', 4200);
+    }
+  }
+
+  closeLoginBack() {
+    const ret = this._loginReturn;
+    this._loginReturn = null;
+    if (ret?.overlay) {
+      this.state.overlay = ret.overlay;
+    } else {
+      this.state.overlay = null;
+    }
+    this.requestRender();
+  }
+
+  startKeyStage(provider, afterLogin) {
+    this.state.overlay = {
+      type: 'login',
+      stage: 'key',
+      provider,
+      inputs: { key: '', accountId: (process.env[provider.accountIdEnv || ''] || '').trim() },
+      busy: false,
+      error: null,
+      afterLogin: afterLogin || null,
+    };
+    this.requestRender();
+  }
+
+  handleLoginKey(key) {
+    const ov = this.state.overlay;
+    if (!ov || ov.type !== 'login') return;
+    const k = key.name;
+    if (ov.stage === 'pick') {
+      const list = ov.providers || [];
+      if (!list.length) {
+        if (k === 'escape' || k === 'ctrl-c') this.closeLoginBack();
+        return;
+      }
+      const sel = Math.max(0, Math.min(list.length - 1, ov.index || 0));
+      if (k === 'up' || k === 'shift-tab') {
+        ov.index = (sel - 1 + list.length) % list.length;
+        this.requestRender();
+      } else if (k === 'down' || k === 'tab') {
+        ov.index = (sel + 1) % list.length;
+        this.requestRender();
+      } else if (k === 'enter') {
+        const row = list[sel];
+        const provider = getProviders(this.config).find((p) => p.id === row.id);
+        if (!provider) return;
+        if (!provider.requiresKey && !provider.needsAccountId) {
+          this.closeLoginBack();
+          this._runAsync(this._connectLocal(provider, ov.afterLogin?.spec || null));
+        } else {
+          this.startKeyStage(provider, ov.afterLogin);
+        }
+      } else if (k === 'escape' || k === 'ctrl-c') {
+        this.closeLoginBack();
+      }
+      return;
+    }
+
+    // key / account stages
+    if (k === 'ctrl-c') {
+      this.closeLoginBack();
+      return;
+    }
+    if (k === 'escape') {
+      if (ov.busy) {
+        this.closeLoginBack();
+      } else if (ov.stage === 'account') {
+        ov.stage = 'key';
+        ov.error = null;
+        this.requestRender();
+      } else {
+        this.closeLoginBack();
+      }
+      return;
+    }
+    if (ov.busy) return;
+    const field = ov.stage === 'account' ? 'accountId' : 'key';
+    if (k === 'text' || k === 'paste') {
+      const t = sanitizeTerminal(key.text || '').replace(/\s+/g, '');
+      if (t) {
+        ov.inputs[field] = (ov.inputs[field] || '') + t;
+        ov.error = null;
+        this.requestRender();
+      }
+      return;
+    }
+    if (k === 'backspace') {
+      const arr = [...(ov.inputs[field] || '')];
+      arr.pop();
+      ov.inputs[field] = arr.join('');
+      ov.error = null;
+      this.requestRender();
+      return;
+    }
+    if (k === 'ctrl-u') {
+      ov.inputs[field] = '';
+      ov.error = null;
+      this.requestRender();
+      return;
+    }
+    if (k === 'enter') {
+      this._runAsync(this.submitLoginInput());
+    }
+  }
+
+  async submitLoginInput() {
+    const ov = this.state.overlay;
+    if (!ov || ov.type !== 'login' || ov.busy) return;
+    const provider = ov.provider;
+    const key = (ov.inputs.key || '').trim();
+    let accountId = (ov.inputs.accountId || '').trim();
+    if (ov.stage === 'key') {
+      if (!key && provider.requiresKey) {
+        ov.error = 'Paste a key first.';
+        this.requestRender();
+        return;
+      }
+      if (provider.needsAccountId && !accountId) {
+        ov.stage = 'account';
+        ov.error = null;
+        this.requestRender();
+        return;
+      }
+    } else if (ov.stage === 'account') {
+      if (!accountId) {
+        ov.error = 'Enter your Account ID.';
+        this.requestRender();
+        return;
+      }
+      if (!key && provider.requiresKey) {
+        ov.stage = 'key';
+        ov.error = 'Paste your API token first.';
+        this.requestRender();
+        return;
+      }
+    }
+    const credential = { key, accountId };
+    ov.busy = true;
+    ov.error = null;
+    this.requestRender();
+    let v;
+    try {
+      v = await validateCredential(provider, credential, { timeoutMs: 12_000 });
+    } catch (err) {
+      v = { ok: false, error: err?.message || String(err), code: 'error' };
+    }
+    if (this.disposed || this.state.overlay !== ov) return;
+    ov.busy = false;
+
+    if (v.ok || !['auth_error', 'config_error'].includes(v.code)) {
+      // Success, or a non-auth issue (offline, no credits, rate limit): save and tell the user.
+      try {
+        setStoredCredential(provider.id, { key, ...(accountId ? { accountId } : {}) });
+      } catch (err) {
+        ov.error = 'Could not save credentials: ' + err.message;
+        this.requestRender();
+        return;
+      }
+      await this.refreshProviderModels(provider, { refresh: v.ok });
+      if (this.disposed) return;
+      const after = ov.afterLogin;
+      const live = getProviders(this.config).find((p) => p.id === provider.id) || provider;
+      this.state.overlay = null;
+      this._loginReturn = null;
+      if (after?.spec) {
+        this.applyModel(after.spec);
+        if (v.ok) this.toast(`Connected to ${provider.name} · using ${truncate(after.spec, 36)}`, 'success', 3200);
+        else this.toast(`Saved ${provider.name} key (${v.code === 'payment_required' ? 'API needs credits' : 'not verified yet'}) · model set to ${truncate(after.spec, 28)}`, 'warn', 4200);
+      } else if (v.ok) {
+        const count = v.modelCount || this.state.catalog?.byProvider[provider.id]?.models?.length || 0;
+        this.toast(`Connected to ${live.name} · ${count} model${count === 1 ? '' : 's'} ready`, 'success', 3000);
+      } else if (v.code === 'payment_required') {
+        this.toast(`Saved ${live.name} key — the API needs credits (HTTP 402). Mistral Free mode may not include API usage.`, 'warn', 4800);
+      } else {
+        this.toast(`Saved ${live.name} key, but it could not be verified: ${truncate(v.error || 'unknown error', 80)}`, 'warn', 4200);
+      }
+      this.updateContextLimit();
+      this.requestRender();
+      return;
+    }
+
+    // Auth/config error: stay in the modal and let the user fix it.
+    ov.error = v.error || 'The key was rejected.';
+    ov.inputs.key = '';
+    if (ov.stage === 'account' && /account/i.test(ov.error)) ov.inputs.accountId = '';
+    this.requestRender();
+  }
+
+  async handleModelCommand(args) {
+    const a = args.trim();
+    if (!a) {
+      this.openModelPicker();
+      return;
+    }
+    if (a === 'auto') {
+      this.applyModel('auto');
+      this.toast('Model set to auto — best available free model with automatic failover.', 'success', 3000);
+      return;
+    }
+    await this.ensureCatalog();
+    const entries = this.buildModelEntries().filter((e) => e.kind === 'model');
+    const entry = entries.find((e) => e.spec === a);
+    if (entry) {
+      if (entry.configured) {
+        this.applyModel(entry.spec);
+        this.toast(`Model set to ${entry.spec}`, 'success', 2600);
+      } else {
+        this._openLoginForProvider(entry.provider, entry.spec);
+      }
+      return;
+    }
+    const parsed = parseModelSpec(a);
+    if (parsed.provider) {
+      const provider = this.state.catalog?.providers.find((p) => p.id === parsed.provider) || getProvider(parsed.provider, this.config);
+      if (provider && providerConfigured(provider) && (!provider.needsAccountId || getCredential(provider).accountId)) {
+        this.applyModel(a);
+        this.toast(`Model set to ${a}`, 'success', 2600);
+        return;
+      }
+      if (provider) {
+        this._openLoginForProvider(provider, a);
+        return;
+      }
+    }
+    this.toast(`Unknown model "${truncate(a, 44)}" — use /model to browse.`, 'warn', 3000);
+  }
+
+  async handleLogoutCommand(args) {
+    const a = args.trim();
+    const providers = getProviders(this.config).filter((p) => !p.invalid);
+    if (!a) {
+      const stored = providers.filter((p) => getCredential(p).source === 'stored').map((p) => p.id);
+      this.toast(stored.length ? `Stored keys: ${stored.join(', ')} — use /logout <provider>` : 'No stored keys. (Environment variables are not managed here.)', 'info', 4000);
+      return;
+    }
+    const provider = findProvider(providers, a);
+    if (!provider) {
+      this.toast(`Unknown provider "${truncate(a, 24)}"`, 'warn', 2400);
+      return;
+    }
+    const had = removeStoredCredential(provider.id);
+    const remaining = getCredential(provider);
+    await this.refreshProviderModels(provider, { refresh: false });
+    if (this.disposed) return;
+    if (had) {
+      this.toast(`Removed stored key for ${provider.name}${remaining.source.startsWith('env:') ? ` · ${remaining.envVar} is still set` : ''}`, 'success', 3600);
+    } else {
+      this.toast(`No stored key for ${provider.name}`, 'info', 2400);
+    }
+  }
+
+  newSessionAction() {
+    if (this.state.running || this.state.compacting) {
+      this.toast('Agent is busy — press Esc to cancel first.', 'warn', 2200);
+      return;
+    }
+    this.session = newSession({ cwd: this.cwd, model: this.state.modelSpec, mode: this.state.mode });
+    this.state.items = [];
+    this.state.overlay = null;
+    this.state.context.tokens = 0;
+    this.state.scroll = 0;
+    this.state.activeSpec = null;
+    this.state.currentStreamId = null;
+    this.state.lastUsedSpec = null;
+    this._loginReturn = null;
+    this.updateContextLimit();
+    this.toast('New session started', 'success', 1800);
+    this.requestRender();
+  }
+
+  loadSession(idOrSession) {
+    try {
+      const s = typeof idOrSession === 'string' ? this.store.load(idOrSession) : idOrSession;
+      s.cwd = this.cwd;
+      this.session = s;
+      this.state.items = hydrateItems(s);
+      this.state.overlay = null;
+      this.state.activeSpec = null;
+      this.state.currentStreamId = null;
+      this.state.scroll = 0;
+      this.state.lastUsedSpec = s.lastUsedSpec || null;
+      const lastAssistant = [...s.messages].reverse().find((m) => m.role === 'assistant' && m.usage);
+      this.state.context.tokens = s.messages.length ? Math.max(lastAssistant?.usage?.totalTokens || 0, estimateTokens(s.messages)) : 0;
+      this.updateContextLimit();
+      this.toast(`Resumed: ${sanitizeTerminal(s.title || 'session')}`, 'success', 2200);
+      this.requestRender();
+      return true;
+    } catch (err) {
+      this.toast(err.message || String(err), 'error', 3600);
+      return false;
+    }
+  }
+
+  handleExport(args) {
+    const session = this.session;
+    if (!session || (!session.messages?.length && !session.summary)) {
+      this.toast('Nothing to export yet.', 'info', 2000);
+      return;
+    }
+    const name = args.trim() || `fuse-${session.id}.md`;
+    const file = path.resolve(this.cwd, expandHome(name));
+    try {
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, sessionToMarkdown(session, { cwd: this.cwd }), 'utf8');
+      this.toast(`Exported to ${displayPath(file)}`, 'success', 3200);
+    } catch (err) {
+      this.toast(`Export failed: ${err.message}`, 'error', 4200);
+    }
+  }
+
+  handleAddDir(args) {
+    const a = args.trim();
+    if (!a) {
+      const lines = [`Workspace: ${this.cwd}`, ...this.permissions.extraRoots.map((r) => `Additional: ${r}`)];
+      this.state.items.push({ type: 'notice', level: 'info', text: lines.join('\n') });
+      this.requestRender();
+      return;
+    }
+    const target = path.resolve(this.cwd, expandHome(a));
+    try {
+      const real = fs.realpathSync(target);
+      if (!fs.statSync(real).isDirectory()) throw new Error('not a directory');
+      if (this.permissions.resolve(real).inside) {
+        this.toast(`${displayPath(real)} is already inside the workspace.`, 'info', 2600);
+        return;
+      }
+      this.permissions.addRoot(real);
+      this.state.items.push({ type: 'notice', level: 'info', text: `Added folder for this session: ${displayPath(real)}` });
+      this.toast(`Added ${displayPath(real)} for this session`, 'success', 2800);
+    } catch (err) {
+      this.toast(`Could not add folder: ${err.message}`, 'error', 4000);
+    }
+  }
+
+  handleProvidersInfo() {
+    const providers = getProviders(this.config).filter((p) => !p.invalid);
+    const lines = providers.map((p) => {
+      const res = this.state.catalog?.byProvider[p.id];
+      const st = providerState(p, res);
+      const count = res?.models?.length || 0;
+      if (p.local) {
+        return `${st.state === 'connected' ? '●' : '○'} ${p.id} — ${st.state === 'connected' ? `local server connected · ${count} model${count === 1 ? '' : 's'}` : `not running · ${p.tierLabel}`}`;
+      }
+      if (st.state === 'connected') return `● ${p.id} — connected via ${st.sourceLabel} · ${count} model${count === 1 ? '' : 's'}`;
+      return `○ ${p.id} — not connected · ${p.tierLabel} · /login ${p.id}`;
+    });
+    lines.push('', 'Connect: /login [provider] · Details: fuse providers');
+    this.state.items.push({ type: 'notice', level: 'info', text: lines.join('\n') });
+    this.requestRender();
+  }
+
+  handleStatusInfo() {
+    const st = this.state;
+    const s = this.session;
+    const u = s?.usage || {};
+    const lines = [
+      `Session: ${s?.id || '—'} · ${sanitizeTerminal(s?.title || 'New session')}`,
+      `Workspace: ${this.cwd}`,
+      `Model: ${st.modelSpec}${st.lastUsedSpec ? ` (last used ${st.lastUsedSpec})` : ''}`,
+      `Mode: ${MODE_INFO[st.mode].label} — ${MODE_INFO[st.mode].description}`,
+      `Access: ${[this.cwd, ...this.permissions.extraRoots].map((r) => displayPath(r)).join(' · ')}`,
+      `Context: ~${formatTokens(st.context.tokens)} / ${formatTokens(st.context.limit)} tokens`,
+      `Usage: ${u.requests || 0} request${u.requests === 1 ? '' : 's'} · ${formatTokens(u.promptTokens || 0)} in · ${formatTokens(u.completionTokens || 0)} out (${formatTokens((u.promptTokens || 0) + (u.completionTokens || 0))} total)`,
+      `Messages: ${s?.messages?.length || 0}${s?.summary ? ' · has compacted summary' : ''}`,
+    ];
+    st.items.push({ type: 'notice', level: 'info', text: lines.join('\n') });
+    this.requestRender();
+  }
+
+  // -------------------------------------------------------------------------
+  // Overlays: help / sessions
+  // -------------------------------------------------------------------------
+
+  openHelpOverlay() {
+    this.state.overlay = { type: 'help', scroll: 0 };
+    this.requestRender();
+  }
+
+  handleHelpKey(key) {
+    const ov = this.state.overlay;
+    if (!ov || ov.type !== 'help') return;
+    const k = key.name;
+    if (k === 'escape' || k === 'enter' || k === 'ctrl-c' || (k === 'text' && key.text.trim().toLowerCase() === 'q')) {
+      this.state.overlay = null;
+      this.requestRender();
+      return;
+    }
+    if (k === 'up' || k === 'wheel-up') ov.scroll = Math.max(0, (ov.scroll || 0) - 1);
+    else if (k === 'down' || k === 'wheel-down') ov.scroll = (ov.scroll || 0) + 1;
+    else if (k === 'pageup') ov.scroll = Math.max(0, (ov.scroll || 0) - 12);
+    else if (k === 'pagedown') ov.scroll = (ov.scroll || 0) + 12;
+    else if (k === 'home') ov.scroll = 0;
+    else if (k === 'end') ov.scroll = 99_999;
+    else return;
+    this.requestRender();
+  }
+
+  openSessionsOverlay() {
+    this.state.overlay = { type: 'sessions', index: 0, list: this.store.list({ cwd: this.cwd, limit: 40 }) };
+    this.requestRender();
+  }
+
+  handleSessionsKey(key) {
+    const ov = this.state.overlay;
+    if (!ov || ov.type !== 'sessions') return;
+    const k = key.name;
+    const list = ov.list || [];
+    if (k === 'escape' || k === 'ctrl-c') {
+      this.state.overlay = null;
+      this.requestRender();
+      return;
+    }
+    if (!list.length) return;
+    const sel = Math.max(0, Math.min(list.length - 1, ov.index || 0));
+    if (k === 'up' || k === 'shift-tab') {
+      ov.index = (sel - 1 + list.length) % list.length;
+      this.requestRender();
+    } else if (k === 'down' || k === 'tab') {
+      ov.index = (sel + 1) % list.length;
+      this.requestRender();
+    } else if (k === 'enter') {
+      this.loadSession(list[sel].id);
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Overlays: model picker / login
+  // -------------------------------------------------------------------------
+
+  buildModelEntries() {
+    const entries = [{ kind: 'auto', id: 'auto', spec: 'auto', configured: true }];
+    const cat = this.state.catalog;
+    if (!cat) return entries;
+    const connected = [];
+    const unconfigured = [];
+    for (const p of cat.providers) {
+      const res = cat.byProvider[p.id];
+      if (!res || !res.models?.length) continue;
+      const isConn = Boolean(res.configured) && res.source !== 'offline';
+      for (const m of res.models) {
+        const entry = { kind: 'model', spec: `${p.id}/${m.id}`, provider: p, model: m, configured: isConn };
+        (isConn ? connected : unconfigured).push(entry);
+      }
+    }
+    return [...entries, ...connected, ...unconfigured];
+  }
+
+  openModelPicker() {
+    this.state.overlay = {
+      type: 'model',
+      entries: this.buildModelEntries(),
+      query: '',
+      index: 0,
+      refreshing: false,
+      error: null,
+    };
+    this.requestRender();
+    this._runAsync(this.refreshCatalogsForOverlay());
+  }
+
+  rebuildModelOverlay() {
+    const ov = this.state.overlay;
+    if (!ov || ov.type !== 'model') return;
+    const before = pickerFilteredEntries(ov);
+    const prevSpec = before[Math.max(0, Math.min(before.length - 1, ov.index || 0))]?.spec || 'auto';
+    ov.entries = this.buildModelEntries();
+    const after = pickerFilteredEntries(ov);
+    let idx = after.findIndex((e) => e.spec === prevSpec);
+    if (idx === -1) idx = 0;
+    ov.index = Math.max(0, Math.min(Math.max(0, after.length - 1), idx));
+  }
+
+  async refreshCatalogsForOverlay() {
+    const ov = this.state.overlay;
+    if (!ov || ov.type !== 'model' || ov.refreshing) return;
+    ov.refreshing = true;
+    ov.error = null;
+    this.requestRender();
+    try {
+      const cat = await getCatalog(this.config, { refresh: true });
+      if (this.disposed) return;
+      this.applyCatalog(cat);
+    } catch (err) {
+      if (!this.disposed && this.state.overlay === ov) ov.error = err?.message || String(err);
+    } finally {
+      if (!this.disposed && this.state.overlay === ov) {
+        ov.refreshing = false;
+        this.requestRender();
+      }
+    }
+  }
+
+  handleModelKey(key) {
+    const ov = this.state.overlay;
+    if (!ov || ov.type !== 'model') return;
+    const k = key.name;
+    const filtered = pickerFilteredEntries(ov);
+    const sel = Math.max(0, Math.min(Math.max(0, filtered.length - 1), ov.index || 0));
+    if (k === 'escape' || k === 'ctrl-c') {
+      this.state.overlay = null;
+      this.requestRender();
+      return;
+    }
+    if (k === 'ctrl-r') {
+      this._runAsync(this.refreshCatalogsForOverlay());
+      return;
+    }
+    if (k === 'up' || k === 'shift-tab') {
+      if (filtered.length) ov.index = (sel - 1 + filtered.length) % filtered.length;
+      this.requestRender();
+      return;
+    }
+    if (k === 'down' || k === 'tab') {
+      if (filtered.length) ov.index = (sel + 1) % filtered.length;
+      this.requestRender();
+      return;
+    }
+    if (k === 'pageup') {
+      if (filtered.length) ov.index = Math.max(0, sel - 6);
+      this.requestRender();
+      return;
+    }
+    if (k === 'pagedown') {
+      if (filtered.length) ov.index = Math.min(filtered.length - 1, sel + 6);
+      this.requestRender();
+      return;
+    }
+    if (k === 'text' || k === 'paste') {
+      const t = sanitizeTerminal(key.text || '').replace(/\s+/g, ' ');
+      if (t) {
+        ov.query = (ov.query || '') + t;
+        ov.index = 0;
+        this.requestRender();
+      }
+      return;
+    }
+    if (k === 'backspace') {
+      const arr = [...(ov.query || '')];
+      arr.pop();
+      ov.query = arr.join('');
+      ov.index = 0;
+      this.requestRender();
+      return;
+    }
+    if (k === 'ctrl-u') {
+      ov.query = '';
+      ov.index = 0;
+      this.requestRender();
+      return;
+    }
+    if (k === 'enter') {
+      if (!filtered.length) return;
+      const e = filtered[sel];
+      if (e.kind === 'auto') {
+        this.applyModel('auto');
+        this.state.overlay = null;
+        this.toast('Model set to auto — best available free model with automatic failover.', 'success', 3000);
+        return;
+      }
+      if (e.configured) {
+        this.applyModel(e.spec);
+        this.state.overlay = null;
+        this.toast(`Model set to ${e.spec}`, 'success', 2600);
+        return;
+      }
+      this._openLoginForProvider(e.provider, e.spec);
+    }
+  }
+
+  applyModel(spec, { silent = false } = {}) {
+    this.config.model = spec;
+    try {
+      saveConfig(this.config);
+    } catch (err) {
+      if (!silent) this.toast('Could not save config: ' + err.message, 'warn', 3000);
+    }
+    this.state.modelSpec = spec;
+    this.state.lastUsedSpec = null;
+    this.updateContextLimit();
+    this.requestRender();
+  }
+
+  // -------------------------------------------------------------------------
+  // Overlays: approval
+  // -------------------------------------------------------------------------
+
+  requestApproval(req) {
+    if (this.disposed) return Promise.resolve('deny');
+    return new Promise((resolve) => {
+      this.state.overlay = { type: 'approval', request: req, selected: 0, _resolve: resolve };
+      this.requestRender();
+    });
+  }
+
+  _approvalOptions(req) {
+    const opts = [{ key: 'once', ans: 'once' }];
+    if (req.allowSession !== false) opts.push({ key: 'session', ans: 'session' });
+    opts.push({ key: 'deny', ans: 'deny' });
+    return opts;
+  }
+
+  resolveApproval(answer) {
+    const ov = this.state.overlay;
+    if (!ov || ov.type !== 'approval') return;
+    const resolve = ov._resolve;
+    this.state.overlay = null;
+    this.requestRender();
+    resolve?.(answer);
+  }
+
+  handleApprovalKey(key) {
+    const ov = this.state.overlay;
+    if (!ov || ov.type !== 'approval') return;
+    const opts = this._approvalOptions(ov.request || {});
+    const n = opts.length;
+    const sel = Math.max(0, Math.min(n - 1, ov.selected || 0));
+    const k = key.name;
+    if (k === 'left' || k === 'up' || k === 'shift-tab') {
+      ov.selected = (sel - 1 + n) % n;
+      this.requestRender();
+      return;
+    }
+    if (k === 'right' || k === 'down' || k === 'tab') {
+      ov.selected = (sel + 1) % n;
+      this.requestRender();
+      return;
+    }
+    if (k === 'enter') {
+      this.resolveApproval(opts[sel].ans);
+      return;
+    }
+    if (k === 'escape') {
+      this.resolveApproval('deny');
+      return;
+    }
+    if (k === 'ctrl-c' || k === 'ctrl-d') {
+      this.resolveApproval('deny');
+      this.abortRun();
+      return;
+    }
+    if (k === 'text') {
+      const t = key.text.trim().toLowerCase();
+      if (!t || t.length > 6) return;
+      if (t === '1' || t === 'y' || t === 'yes' || t === 'o' || t === 'once') return this.resolveApproval('once');
+      if (t === '2') return this.resolveApproval(opts[1].ans);
+      if (t === '3') return this.resolveApproval(opts[n - 1].ans);
+      if (t === 'a' || t === 's' || t === 'always' || t === 'session') return this.resolveApproval(ov.request?.allowSession !== false ? 'session' : 'deny');
+      if (t === 'n' || t === 'no' || t === 'd' || t === 'deny') return this.resolveApproval('deny');
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Agent turn
+  // -------------------------------------------------------------------------
+
+  async startAgentTurn(promptText, { displayText = null } = {}) {
+    const st = this.state;
+    if (st.running || st.compacting || this.disposed) return;
+    if (!this.session) this.session = newSession({ cwd: this.cwd, model: st.modelSpec, mode: st.mode });
+    this.session.cwd = this.cwd;
+    st.items.push({ type: 'user', text: displayText ?? promptText, at: Date.now() });
+    st.scroll = 0;
+    st.running = true;
+    st.activeSpec = null;
+    st.currentStreamId = null;
+    const ac = new AbortController();
+    st.runAbort = ac;
+    this.requestRender();
+    try {
+      const res = await runAgent({
+        prompt: promptText,
+        session: this.session,
+        store: this.store,
+        config: this.config,
+        permissions: this.permissions,
+        workspace: this.cwd,
+        emit: (ev) => this.onAgentEvent(ev),
+        signal: ac.signal,
+        modelSpec: st.modelSpec,
+        maxSteps: Number.isFinite(Number(this.flags.maxSteps)) && Number(this.flags.maxSteps) >= 1 ? Number(this.flags.maxSteps) : undefined,
+        catalog: st.catalog || null,
+      });
+      if (!this.disposed && res?.finishReason === 'complete' && res.usage) {
+        // Context meter was already updated in assistant_done; nothing else to do.
+      }
+    } catch (err) {
+      if (!this.disposed) {
+        st.items.push({ type: 'notice', level: 'error', text: 'Agent error: ' + sanitizeTerminal(err?.message || String(err)) });
+      }
+    } finally {
+      st.running = false;
+      st.runAbort = null;
+      st.activeSpec = null;
+      st.currentStreamId = null;
+      if (!this.disposed) {
+        this.loadSessions();
+        this.requestRender();
+      }
+    }
+  }
+
+  onAgentEvent(ev) {
+    if (this.disposed) return;
+    const st = this.state;
+    switch (ev.type) {
+      case 'notice': {
+        const level = ev.level === 'warn' ? 'warn' : ev.level === 'error' ? 'error' : 'info';
+        st.items.push({ type: 'notice', level, text: ev.message || '' });
+        this.requestRender();
+        break;
+      }
+      case 'request_start': {
+        const id = `s${++st.streamSeq}`;
+        st.currentStreamId = id;
+        st.activeSpec = ev.spec;
+        st.items.push({
+          type: 'assistant',
+          id,
+          text: '',
+          reasoning: '',
+          streaming: true,
+          model: ev.spec,
+          startedAt: Date.now(),
+          phase: 'thinking',
+          hasToolCalls: false,
+          at: Date.now(),
+        });
+        this.requestRender();
+        break;
+      }
+      case 'reasoning_delta': {
+        const it = lastStreamItem(st);
+        if (it) {
+          it.reasoning = (it.reasoning || '') + (ev.delta || '');
+          this.requestRender();
+        }
+        break;
+      }
+      case 'text_delta': {
+        const it = lastStreamItem(st);
+        if (it) {
+          it.text = (it.text || '') + (ev.delta || '');
+          it.phase = 'writing';
+          this.requestRender();
+        }
+        break;
+      }
+      case 'request_reset': {
+        st.items = st.items.filter((it) => !(it.type === 'assistant' && it.id === st.currentStreamId && it.streaming));
+        st.currentStreamId = null;
+        st.activeSpec = null;
+        this.requestRender();
+        break;
+      }
+      case 'request_end': {
+        const it = lastStreamItem(st);
+        if (it) {
+          it.durationMs = ev.durationMs;
+          it.usage = ev.usage;
+        }
+        this.requestRender();
+        break;
+      }
+      case 'assistant_done': {
+        const msg = ev.message || {};
+        let it = lastStreamItem(st);
+        if (!it) {
+          it = { type: 'assistant', id: `h${st.items.length}`, at: msg.at || Date.now() };
+          st.items.push(it);
+        }
+        it.text = msg.content || '';
+        it.reasoning = msg.reasoning || '';
+        it.streaming = false;
+        it.model = msg.model || it.model;
+        it.durationMs = msg.durationMs || it.durationMs;
+        it.usage = msg.usage || it.usage;
+        it.hasToolCalls = Boolean(msg.tool_calls?.length);
+        it.error = false;
+        st.currentStreamId = null;
+        if (msg.model) st.lastUsedSpec = msg.model;
+        if (msg.usage) {
+          st.context.tokens = Math.max(0, (msg.usage.promptTokens || 0) + (msg.usage.completionTokens || 0));
+          this.updateContextLimit();
+        }
+        this.requestRender();
+        break;
+      }
+      case 'tool_start': {
+        st.items.push({
+          type: 'tool',
+          id: ev.id,
+          callId: ev.id,
+          name: ev.name || 'tool',
+          args: ev.args || {},
+          summary: ev.summary || '',
+          status: 'running',
+          startedAt: Date.now(),
+          liveOutput: '',
+          content: '',
+          meta: {},
+        });
+        this.requestRender();
+        break;
+      }
+      case 'tool_output': {
+        const it = lastRunningTool(st, ev.id);
+        if (it && it.status === 'running') {
+          it.liveOutput = (it.liveOutput || '') + (ev.text || '');
+          if (it.liveOutput.length > 24_000) it.liveOutput = it.liveOutput.slice(-24_000);
+          this.requestRender();
+        }
+        break;
+      }
+      case 'tool_end': {
+        let it = lastRunningTool(st, ev.id);
+        if (!it) {
+          it = { type: 'tool', id: ev.id, callId: ev.id, name: ev.name || 'tool', args: {}, summary: '', status: 'running', startedAt: Date.now(), liveOutput: '', content: '', meta: {} };
+          st.items.push(it);
+        }
+        it.status = ev.denied ? 'denied' : ev.isError ? 'error' : 'ok';
+        it.content = ev.content || '';
+        it.meta = ev.meta || {};
+        it.durationMs = ev.durationMs || 0;
+        it.endedAt = Date.now();
+        this.requestRender();
+        break;
+      }
+      case 'error': {
+        st.items.push({ type: 'notice', level: 'error', text: ev.message || 'Request failed.' });
+        this.requestRender();
+        break;
+      }
+      case 'done': {
+        st.running = false;
+        st.runAbort = null;
+        st.currentStreamId = null;
+        st.activeSpec = null;
+        // A cancelled or failed stream must never leave a spinner item behind.
+        st.items = st.items.filter((it) => !(it.type === 'assistant' && it.streaming));
+        this.requestRender();
+        break;
+      }
+      default:
+        break;
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Compaction
+  // -------------------------------------------------------------------------
+
+  async compactConversation() {
+    const st = this.state;
+    if (st.running) {
+      this.toast('Agent is busy — press Esc to cancel first.', 'warn', 2200);
+      return;
+    }
+    if (st.compacting) return;
+    const msgs = this.session?.messages || [];
+    if (msgs.length < 2) {
+      this.toast('Nothing to compact yet.', 'info', 2200);
+      return;
+    }
+    const ac = new AbortController();
+    st.compactAbort = ac;
+    st.compacting = { startedAt: Date.now() };
+    this.requestRender();
+    let oldLen = msgs.length;
+    try {
+      const cat = await this.ensureCatalog();
+      if (ac.signal.aborted) throw Object.assign(new Error('Aborted'), { name: 'AbortError' });
+      const resolved = await resolveCandidates(this.config, { spec: st.modelSpec, catalog: cat, signal: ac.signal });
+      const cand = resolved.candidates[0];
+      if (!cand) throw new Error('No provider is available to summarize the conversation.');
+      const transcript = transcriptForSummary(msgs);
+      const prompt = [
+        {
+          role: 'system',
+          content:
+            'You are a precise conversation summarizer for a coding agent. Summarize the conversation so the agent can continue the work seamlessly in a fresh context. Preserve: the user goals and preferences, decisions made, files read or changed (with paths), commands run and their outcomes, errors and how they were resolved, current state, and pending next steps. Use concise bullet points grouped under short headings. Do not invent anything; if something is unknown, omit it. Output only the summary.',
+        },
+        { role: 'user', content: `Summarize this conversation:\n\n${transcript}` },
+      ];
+      let summary = '';
+      await streamChat({
+        provider: cand.provider,
+        credential: cand.credential,
+        model: cand.model,
+        messages: prompt,
+        temperature: 0.1,
+        signal: ac.signal,
+        onEvent: (ev) => {
+          if (ev.type === 'text') summary += ev.text;
+        },
+      });
+      if (ac.signal.aborted) throw Object.assign(new Error('Aborted'), { name: 'AbortError' });
+      if (!summary.trim()) throw new Error('The model returned an empty summary.');
+      if (this.disposed) return;
+      this.session.summary = summary.trim();
+      this.session.messages = [];
+      this.session.compactedAt = Date.now();
+      this.session.model = st.modelSpec;
+      try {
+        this.store.save(this.session);
+      } catch {
+        /* best effort */
+      }
+      st.items = [
+        {
+          type: 'notice',
+          level: 'info',
+          text: `Compacted ${oldLen} messages into a summary (${this.session.summary.length} chars). It is saved with this session and included in future prompts.`,
+        },
+      ];
+      st.scroll = 0;
+      st.activeSpec = null;
+      st.context.tokens = Math.ceil(this.session.summary.length / 3.6) + 40;
+      this.updateContextLimit();
+      this.toast('Context compacted', 'success', 2600);
+      this.loadSessions();
+    } catch (err) {
+      if (this.disposed) return;
+      if (err?.name === 'AbortError' || err?.code === 'aborted' || ac.signal.aborted) this.toast('Compaction cancelled', 'info', 2200);
+      else this.toast('Compaction failed: ' + truncate(err?.message || String(err), 90), 'error', 4200);
+    } finally {
+      st.compacting = null;
+      st.compactAbort = null;
+      this.requestRender();
+    }
+  }
+}
+
+export async function startTui({ parsed, ui = null, config, cwd }) {
+  const app = new TuiApp({ parsed, ui, config, cwd });
+  await app.run();
+  return app;
+}

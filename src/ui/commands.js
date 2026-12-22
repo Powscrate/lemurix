@@ -1,0 +1,47 @@
+export const TUI_COMMANDS = [
+  { name: 'help', args: '', desc: 'Commands, shortcuts and modes' },
+  { name: 'model', args: '[spec]', desc: 'Pick a model, or set e.g. /model groq/openai/gpt-oss-120b' },
+  { name: 'login', args: '[provider]', desc: 'Connect a free AI provider' },
+  { name: 'logout', args: '[provider]', desc: 'Remove a stored provider key' },
+  { name: 'mode', args: '[ask|auto|plan]', desc: 'Change permission mode (cycles with no argument)' },
+  { name: 'new', args: '', desc: 'Start a fresh session' },
+  { name: 'resume', args: '[id]', desc: 'Resume a saved session from this folder' },
+  { name: 'sessions', args: '', desc: 'Open saved sessions for this folder' },
+  { name: 'compact', args: '', desc: 'Summarize the conversation to free up context' },
+  { name: 'init', args: '', desc: 'Create FUSE.md with project conventions' },
+  { name: 'export', args: '[file]', desc: 'Save this conversation as Markdown' },
+  { name: 'add-dir', args: '<path>', desc: 'Allow tools to access another folder this session' },
+  { name: 'providers', args: '', desc: 'Show provider status and setup hints' },
+  { name: 'status', args: '', desc: 'Show session, model, mode and usage' },
+  { name: 'verbose', args: '', desc: 'Toggle expanded tool output' },
+  { name: 'think', args: '', desc: 'Toggle expanded model reasoning' },
+  { name: 'quit', args: '', desc: 'Exit Fuse' },
+];
+
+export const COMMAND_ALIASES = { exit: 'quit', clear: 'new', models: 'model', 'add_dir': 'add-dir', folder: 'add-dir' };
+
+export function findCommand(name) {
+  const key = String(name || '').toLowerCase();
+  const resolved = COMMAND_ALIASES[key] || key;
+  return TUI_COMMANDS.find((c) => c.name === resolved) || null;
+}
+
+/** Parse a slash input into {name, args, rawArgs}. */
+export function parseSlash(value) {
+  const raw = String(value || '').trim();
+  if (!raw.startsWith('/')) return null;
+  const body = raw.slice(1);
+  const m = /^(\S+)(?:\s+([\s\S]*))?$/.exec(body);
+  if (!m) return null;
+  return { name: m[1].toLowerCase(), rawArgs: (m[2] || '').trim() };
+}
+
+/** Matching commands for the autocomplete menu; null when the menu should be hidden. */
+export function slashMenuMatches(value) {
+  const s = String(value || '');
+  if (!s.startsWith('/') || /\s/.test(s)) return null;
+  const q = s.slice(1).toLowerCase();
+  const matches = TUI_COMMANDS.filter((c) => c.name.startsWith(q));
+  if (!matches.length) return null;
+  return matches;
+}

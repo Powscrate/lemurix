@@ -1,0 +1,38 @@
+{
+  "name": "fusecode",
+  "version": "0.1.0",
+  "description": "Every free model. One coding agent. A zero-dependency AI coding CLI that fuses free AI providers together.",
+  "type": "module",
+  "bin": {
+    "fuse": "bin/fuse.js"
+  },
+  "files": [
+    "bin",
+    "src",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "test": "node --test test/*.test.js",
+    "test:watch": "node --test --watch test/*.test.js",
+    "check": "node scripts/check.js",
+    "start": "node bin/fuse.js"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "keywords": [
+    "ai",
+    "cli",
+    "coding-agent",
+    "tui",
+    "free-ai",
+    "mistral",
+    "openrouter",
+    "groq",
+    "gemini",
+    "ollama",
+    "llm"
+  ],
+  "license": "MIT"
+}

@@ -1,0 +1,167 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { configDir, configFile, ensureDir } from './paths.js';
+import { deepMerge, getByPath, setByPath } from './util/misc.js';
+
+export class ConfigError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = 'ConfigError';
+  }
+}
+
+export const DEFAULT_CONFIG = {
+  model: 'auto',
+  mode: 'ask',
+  fallback: true,
+  maxSteps: 40,
+  temperature: 0.2,
+  // Providers tried, in order, when model is "auto" or when a provider fails.
+  autoOrder: [
+    'openrouter',
+    'gemini',
+    'groq',
+    'cerebras',
+    'sambanova',
+    'mistral',
+    'cohere',
+    'nvidia',
+    'cloudflare',
+    'lmstudio',
+    'ollama',
+  ],
+  providers: {},
+  ui: {
+    ascii: false,
+    showReasoning: false,
+    animations: true,
+  },
+  permissions: {
+    allowOutsideWorkspace: false,
+  },
+};
+
+export function loadConfig() {
+  const file = configFile();
+  let raw = {};
+  if (fs.existsSync(file)) {
+    let text;
+    try {
+      text = fs.readFileSync(file, 'utf8');
+    } catch (err) {
+      throw new ConfigError(`Could not read ${file}: ${err.message}`);
+    }
+    try {
+      raw = text.trim() ? JSON.parse(text) : {};
+    } catch (err) {
+      throw new ConfigError(`Invalid JSON in ${file}: ${err.message}`);
+    }
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+      throw new ConfigError(`${file} must contain a JSON object.`);
+    }
+  }
+  const merged = deepMerge(DEFAULT_CONFIG, raw);
+  // Keep custom provider definitions intact, but ensure defaults for UI/permissions.
+  merged.ui = { ...DEFAULT_CONFIG.ui, ...(raw.ui || {}) };
+  merged.permissions = { ...DEFAULT_CONFIG.permissions, ...(raw.permissions || {}) };
+  merged.providers = raw.providers && typeof raw.providers === 'object' ? raw.providers : {};
+  return merged;
+}
+
+export function saveConfig(config) {
+  ensureDir(configDir(), 0o700);
+  const file = configFile();
+  const tmp = path.join(configDir(), `.config.${process.pid}.tmp`);
+  const body = JSON.stringify(config, null, 2) + '\n';
+  fs.writeFileSync(tmp, body, { mode: 0o600 });
+  fs.renameSync(tmp, file);
+  try {
+    fs.chmodSync(file, 0o600);
+  } catch {
+    /* best effort */
+  }
+  return file;
+}
+
+export function coerceConfigValue(key, rawValue) {
+  const value = String(rawValue);
+  if (key === 'mode') {
+    if (!['ask', 'auto', 'plan'].includes(value)) throw new ConfigError('mode must be one of: ask, auto, plan');
+    return value;
+  }
+  if (key === 'model') {
+    if (!value.trim()) throw new ConfigError('model cannot be empty');
+    return value.trim();
+  }
+  if (key === 'fallback') {
+    if (['true', '1', 'yes', 'on'].includes(value)) return true;
+    if (['false', '0', 'no', 'off'].includes(value)) return false;
+    throw new ConfigError('fallback must be true or false');
+  }
+  if (key === 'maxSteps') {
+    const n = Number(value);
+    if (!Number.isInteger(n) || n < 1 || n > 500) throw new ConfigError('maxSteps must be an integer between 1 and 500');
+    return n;
+  }
+  if (key === 'temperature') {
+    const n = Number(value);
+    if (!Number.isFinite(n) || n < 0 || n > 2) throw new ConfigError('temperature must be a number between 0 and 2');
+    return n;
+  }
+  if (key === 'autoOrder') {
+    if (value.startsWith('[')) {
+      const arr = JSON.parse(value);
+      if (!Array.isArray(arr)) throw new ConfigError('autoOrder must be a list of provider ids');
+      return arr.map(String);
+    }
+    return value.split(',').map((s) => s.trim()).filter(Boolean);
+  }
+  if (key.startsWith('ui.')) {
+    if (['true', '1', 'yes', 'on'].includes(value)) return true;
+    if (['false', '0', 'no', 'off'].includes(value)) return false;
+    throw new ConfigError(`${key} must be true or false`);
+  }
+  if (key.startsWith('permissions.') && key !== 'permissions.allowOutsideWorkspace') {
+    throw new ConfigError(`Unknown permission setting: ${key}`);
+  }
+  if (key === 'permissions.allowOutsideWorkspace') {
+    if (['true', '1', 'yes', 'on'].includes(value)) return true;
+    if (['false', '0', 'no', 'off'].includes(value)) return false;
+    throw new ConfigError(`${key} must be true or false`);
+  }
+  if (value === 'true') return true;
+  if (value === 'false') return false;
+  if (/^-?\d+(\.\d+)?$/.test(value)) return Number(value);
+  if (value.startsWith('{') || value.startsWith('[')) {
+    try {
+      return JSON.parse(value);
+    } catch {
+      /* fall through to string */
+    }
+  }
+  return value;
+}
+
+export function setConfigValue(key, rawValue, config = loadConfig()) {
+  const allowedRoots = ['model', 'mode', 'fallback', 'maxSteps', 'temperature', 'autoOrder', 'ui', 'permissions', 'providers', 'freeOnly'];
+  const root = String(key).split('.')[0];
+  if (!allowedRoots.includes(root)) {
+    throw new ConfigError(`Unknown config key: ${key}. Try: model, mode, fallback, maxSteps, temperature, autoOrder, ui.*, permissions.allowOutsideWorkspace, providers.*`);
+  }
+  const value = coerceConfigValue(key, rawValue);
+  setByPath(config, key, value);
+  saveConfig(config);
+  return value;
+}
+
+export function getConfigValue(key, config = loadConfig()) {
+  return getByPath(config, key);
+}
+
+export function effectiveMode(config, overrides = {}) {
+  if (overrides.mode) return overrides.mode;
+  if (overrides.plan) return 'plan';
+  if (overrides.auto) return 'auto';
+  if (overrides.ask) return 'ask';
+  return config.mode || 'ask';
+}

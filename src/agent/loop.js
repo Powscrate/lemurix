@@ -1,0 +1,442 @@
+import { resolveCandidates } from '../providers/router.js';
+import { getCatalog } from '../providers/catalog.js';
+import { streamChat } from '../providers/client.js';
+import { ProviderError, isAbort } from '../providers/errors.js';
+import { buildSystemPrompt } from './prompt.js';
+import { toApiMessages, trimMessages } from './context.js';
+import { getToolSchemas, executeTool, summarizeToolCall, TOOLS } from '../tools/index.js';
+import { makeTitle, emptyUsage } from '../session.js';
+import { estimateTokens, sleep, truncate } from '../util/misc.js';
+
+function addUsage(target, u) {
+  target.requests = (target.requests || 0) + 1;
+  target.promptTokens = (target.promptTokens || 0) + (u.promptTokens || 0);
+  target.completionTokens = (target.completionTokens || 0) + (u.completionTokens || 0);
+  target.totalTokens = (target.totalTokens || 0) + (u.totalTokens || u.promptTokens + u.completionTokens || 0);
+  target.cachedTokens = (target.cachedTokens || 0) + (u.cachedTokens || 0);
+}
+
+function parseToolArgs(raw) {
+  try {
+    let s = String(raw ?? '').trim();
+    if (!s) return {};
+    const fence = s.match(/^```(?:json)?\s*([\s\S]*?)\s*```$/i);
+    if (fence) s = fence[1];
+    let v = JSON.parse(s);
+    if (typeof v === 'string') {
+      try {
+        v = JSON.parse(v);
+      } catch {
+        /* keep original string so the error below is accurate */
+      }
+    }
+    if (v === null) return {};
+    if (typeof v !== 'object' || Array.isArray(v)) throw new Error('expected a JSON object');
+    return v;
+  } catch (err) {
+    throw new Error(`arguments are not valid JSON (${err.message})`);
+  }
+}
+
+const COMPACT_META_KEYS = [
+  'kind',
+  'additions',
+  'deletions',
+  'created',
+  'replacements',
+  'lines',
+  'totalLines',
+  'offset',
+  'end',
+  'truncated',
+  'matches',
+  'files',
+  'count',
+  'entries',
+  'exitCode',
+  'signal',
+  'timedOut',
+  'aborted',
+  'durationMs',
+  'path',
+  'rel',
+  'command',
+  'cwd',
+  'status',
+  'unchanged',
+  'trimmedForContext',
+];
+
+function compactToolMeta(meta) {
+  const out = {};
+  if (!meta) return out;
+  for (const k of COMPACT_META_KEYS) if (meta[k] !== undefined) out[k] = meta[k];
+  return out;
+}
+
+function describeUnavailable(notes) {
+  const n = notes?.[0];
+  if (n?.type === 'unconfigured') return `${n.providerId} isn't connected (${n.reason}). Run \`fuse login ${n.providerId}\` to add a key, or \`fuse providers\` to see your options.`;
+  if (n?.type === 'unknown_provider') return `Unknown provider "${n.providerId}". Run \`fuse providers\` to see available providers, or set a model like "groq/openai/gpt-oss-120b".`;
+  if (n?.type === 'unknown_model') return `No configured provider offers the model "${n.model}". Run \`fuse models --all\` to see available models.`;
+  return 'No AI provider is configured yet. Connect a free provider with `fuse login openrouter`, `fuse login groq` or `fuse login gemini` (or start Ollama locally) and try again.';
+}
+
+function moveFirst(list, spec) {
+  const idx = list.findIndex((c) => c.spec === spec);
+  if (idx <= 0) return list;
+  return [list[idx], ...list.slice(0, idx), ...list.slice(idx + 1)];
+}
+
+/**
+ * Run one user turn of the coding agent.
+ *
+ * Events emitted via `emit`:
+ *   notice, request_start, request_reset, text_delta, reasoning_delta,
+ *   request_end, assistant_done, tool_start, tool_output, tool_end, error, done
+ */
+export async function runAgent({
+  prompt = null,
+  session,
+  store = null,
+  config,
+  permissions,
+  workspace,
+  emit = () => {},
+  signal,
+  catalog = null,
+  refreshCatalog = false,
+  modelSpec = null,
+  temperature,
+  maxSteps,
+  stream: _stream = true,
+}) {
+  const cwd = workspace || session.cwd || process.cwd();
+  const requestedSpec = modelSpec || config.model || 'auto';
+  const temp = temperature !== undefined ? temperature : config.temperature;
+  const max = Math.max(1, Number(maxSteps || config.maxSteps || 40));
+
+  if (typeof prompt === 'string' && prompt.length) {
+    if (!session.title || session.title === 'New session') session.title = makeTitle(prompt);
+    session.messages.push({ role: 'user', content: prompt, at: Date.now() });
+    session.model = requestedSpec;
+    store?.save(session);
+  }
+
+  const finish = (reason, extra = {}) => {
+    const payload = { type: 'done', reason, spec: activeSpec || requestedSpec, usage: turnUsage, ...extra };
+    emit(payload);
+    return { ok: reason !== 'error' && reason !== 'cancelled', finishReason: reason, usage: turnUsage, spec: activeSpec || requestedSpec, ...extra };
+  };
+
+  const turnUsage = emptyUsage();
+  let activeSpec = null;
+  let finishReason = 'complete';
+  let completed = false;
+  let lastError = null;
+
+  if (signal?.aborted) return finish('cancelled');
+
+  let cat = catalog;
+  try {
+    if (!cat) cat = await getCatalog(config, { refresh: refreshCatalog, signal });
+  } catch (err) {
+    if (signal?.aborted || isAbort(err)) return finish('cancelled');
+    const message = `Could not load provider catalogs: ${err?.message || err}`;
+    emit({ type: 'error', message, code: 'catalog_error' });
+    return finish('error', { error: message });
+  }
+
+  let resolved;
+  try {
+    resolved = await resolveCandidates(config, { spec: requestedSpec, catalog: cat, signal });
+  } catch (err) {
+    const message = `Could not resolve a model: ${err?.message || err}`;
+    emit({ type: 'error', message, code: 'router_error' });
+    return finish('error', { error: message });
+  }
+
+  const baseCandidates = resolved.candidates;
+  if (!baseCandidates.length) {
+    const message = describeUnavailable(resolved.notes);
+    emit({ type: 'error', message, code: 'no_provider' });
+    return finish('error', { error: message });
+  }
+  // If the user explicitly asked for something unavailable but failover found
+  // another provider, tell them once.
+  if (resolved.notes.length) {
+    const note = resolved.notes[0];
+    if (note.type === 'unconfigured') emit({ type: 'notice', level: 'warn', message: `${note.providerId} isn't connected — using ${baseCandidates[0].spec} instead.` });
+    else if (note.type === 'unknown_provider') emit({ type: 'notice', level: 'warn', message: `Unknown provider "${note.providerId}" — using ${baseCandidates[0].spec} instead.` });
+    else if (note.type === 'unknown_model') emit({ type: 'notice', level: 'warn', message: `Model "${note.model}" not found — using ${baseCandidates[0].spec} instead.` });
+  }
+
+  let systemPrompt = buildSystemPrompt({ cwd, mode: permissions.mode, modelSpec: requestedSpec });
+  if (session.summary) {
+    systemPrompt += `\n\n# Earlier conversation summary\nThe conversation so far was compacted into this summary. Use it as context and continue seamlessly:\n\n${session.summary}`;
+  }
+  const toolSchemas = getToolSchemas();
+
+  for (let step = 0; step < max; step++) {
+    if (signal?.aborted) {
+      finishReason = 'cancelled';
+      break;
+    }
+
+    const ordered = activeSpec ? moveFirst(baseCandidates, activeSpec) : baseCandidates.slice();
+    let success = null;
+    let stepFailed = null;
+    let cancelled = false;
+    let retryCount = 0;
+
+    for (let ci = 0; ci < ordered.length; ci++) {
+      if (signal?.aborted) {
+        cancelled = true;
+        break;
+      }
+      const cand = ordered[ci];
+      const ctxLimit = Number(cand.modelMeta?.context) || Number(cand.provider.defaultContext) || (cand.provider.local ? 32_000 : 96_000);
+      const reserve = Math.min(8192, Math.max(2048, Math.floor(ctxLimit * 0.12)));
+      const systemTokens = estimateTokens(systemPrompt);
+      const toolTokens = estimateTokens(toolSchemas);
+      const budget = Math.max(2000, ctxLimit - reserve - systemTokens - toolTokens - 600);
+      const trimmed = trimMessages(session.messages, { budgetTokens: budget });
+      let sys = systemPrompt;
+      if (trimmed.trimmed) {
+        sys += `\n\n# Conversation note\nSome earlier messages or tool outputs were trimmed to fit this model's context window. If you need details from earlier work, re-read files or ask the user.`;
+      }
+      const apiMessages = [{ role: 'system', content: sys }, ...toApiMessages(trimmed.messages, cand.provider)];
+
+      const isFallback = ci > 0 || (activeSpec && cand.spec !== activeSpec && cand.spec !== requestedSpec);
+      emit({
+        type: 'request_start',
+        providerId: cand.provider.id,
+        providerName: cand.providerName,
+        model: cand.model,
+        spec: cand.spec,
+        step,
+        attempt: ci,
+        isFallback: Boolean(isFallback),
+      });
+
+      const started = Date.now();
+      let streamedAny = false;
+      try {
+        const res = await streamChat({
+          provider: cand.provider,
+          credential: cand.credential,
+          model: cand.model,
+          messages: apiMessages,
+          tools: toolSchemas,
+          temperature: temp,
+          signal,
+          onEvent: (ev) => {
+            if (ev.type === 'text' && ev.text) {
+              streamedAny = true;
+              emit({ type: 'text_delta', delta: ev.text, spec: cand.spec });
+            } else if (ev.type === 'reasoning' && ev.text) {
+              emit({ type: 'reasoning_delta', delta: ev.text, spec: cand.spec });
+            }
+          },
+        });
+        success = { cand, res, apiMessages, started };
+        break;
+      } catch (err) {
+        const durationMs = Date.now() - started;
+        if (signal?.aborted || isAbort(err)) {
+          cancelled = true;
+          emit({ type: 'request_reset', reason: 'Cancelled' });
+          emit({ type: 'notice', level: 'info', message: 'Cancelled.' });
+          break;
+        }
+        const pe =
+          err instanceof ProviderError
+            ? err
+            : new ProviderError(err?.message || String(err), { provider: cand.provider.id, model: cand.model, code: 'internal_error', fallback: true });
+        pe.durationMs = durationMs;
+        const hasMore = ci < ordered.length - 1;
+        if (hasMore && pe.fallback !== false) {
+          const next = ordered[ci + 1];
+          emit({ type: 'request_reset', reason: pe.message });
+          const cleanMsg = pe.message.endsWith('.') ? pe.message.slice(0, -1) : pe.message;
+          emit({ type: 'notice', level: 'warn', message: `${truncate(cleanMsg, 110)} — switching to ${next.spec}` });
+          continue;
+        }
+        // Last candidate: retry transient errors once or twice if nothing streamed yet.
+        if (!hasMore && pe.retryable && !streamedAny && retryCount < 2 && (pe.retryAfter == null || pe.retryAfter <= 5)) {
+          retryCount++;
+          const waitMs = pe.retryAfter != null ? Math.min(3000, Math.max(150, pe.retryAfter * 1000)) : 650 * retryCount;
+          emit({ type: 'request_reset', reason: pe.message });
+          const cleanMsg = pe.message.endsWith('.') ? pe.message.slice(0, -1) : pe.message;
+          emit({ type: 'notice', level: 'warn', message: `${truncate(cleanMsg, 110)} — retrying in ${(waitMs / 1000).toFixed(1)}s` });
+          try {
+            await sleep(waitMs, signal);
+          } catch {
+            cancelled = true;
+            emit({ type: 'notice', level: 'info', message: 'Cancelled.' });
+            break;
+          }
+          ci--; // retry the same candidate
+          continue;
+        }
+        emit({ type: 'request_reset', reason: pe.message });
+        stepFailed = pe;
+        break;
+      }
+    }
+
+    if (cancelled) {
+      finishReason = 'cancelled';
+      break;
+    }
+    if (!success) {
+      const pe = stepFailed || new ProviderError('The request failed.', { code: 'unknown_error' });
+      lastError = pe;
+      const hint =
+        pe.code === 'auth_error'
+          ? ` Hint: run \`fuse login ${pe.provider || '<provider>'}\` to update the key, or \`fuse models\` to pick another provider.`
+          : pe.code === 'payment_required'
+            ? ' Hint: switch to a free provider with /model or `fuse models`.'
+            : pe.code === 'rate_limited'
+              ? ' Hint: wait a moment, add another free provider with `fuse login`, or pick a different model with /model.'
+              : '';
+      const message = `${pe.message}${hint}`;
+      emit({ type: 'error', message, code: pe.code || 'provider_error', provider: pe.provider, model: pe.model });
+      return finish('error', { error: message });
+    }
+
+    const { cand, res, apiMessages, started } = success;
+    activeSpec = cand.spec;
+    const durationMs = Date.now() - started;
+    const estimated = !res.usage;
+    const promptTokens = res.usage?.promptTokens ?? estimateTokens(apiMessages) + estimateTokens(toolSchemas);
+    const completionTokens =
+      res.usage?.completionTokens ??
+      estimateTokens(res.content || '') + estimateTokens(res.reasoning || '') + estimateTokens(res.toolCalls.map((t) => t.function.arguments).join(''));
+    const usage = {
+      promptTokens,
+      completionTokens,
+      totalTokens: res.usage?.totalTokens || promptTokens + completionTokens,
+      cachedTokens: res.usage?.cachedTokens || 0,
+      estimated,
+    };
+    addUsage(turnUsage, usage);
+    addUsage(session.usage, usage);
+    turnUsage.estimated = turnUsage.estimated || estimated;
+
+    const assistantMsg = {
+      role: 'assistant',
+      content: res.content || '',
+      at: Date.now(),
+      model: cand.spec,
+      provider: cand.provider.id,
+      usage,
+      durationMs,
+    };
+    if (res.reasoning) assistantMsg.reasoning = truncate(res.reasoning, 30_000);
+    if (Array.isArray(res.reasoningDetails) && res.reasoningDetails.length) assistantMsg.reasoning_details = res.reasoningDetails;
+    if (res.toolCalls.length) assistantMsg.tool_calls = res.toolCalls;
+
+    session.messages.push(assistantMsg);
+    session.model = requestedSpec;
+    session.lastUsedSpec = cand.spec;
+    store?.save(session);
+
+    emit({
+      type: 'request_end',
+      spec: cand.spec,
+      providerId: cand.provider.id,
+      model: cand.model,
+      usage,
+      finishReason: res.finishReason,
+      durationMs,
+      estimated,
+    });
+    emit({ type: 'assistant_done', message: assistantMsg });
+
+    if (!res.toolCalls.length) {
+      if (res.empty) emit({ type: 'notice', level: 'warn', message: 'The model returned an empty response. Try again, switch models with /model, or add another provider.' });
+      completed = true;
+      finishReason = 'complete';
+      break;
+    }
+
+    // Execute tool calls sequentially, preserving history validity on cancel.
+    let cancelledDuringTools = false;
+    for (let ti = 0; ti < res.toolCalls.length; ti++) {
+      const tc = res.toolCalls[ti];
+      const name = tc.function?.name || '';
+      const rawArgs = tc.function?.arguments || '{}';
+      let args = {};
+      let parseError = null;
+      try {
+        args = parseToolArgs(rawArgs);
+      } catch (err) {
+        parseError = err.message;
+      }
+      const summary = TOOLS[name] ? summarizeToolCall(name, args) : truncate(rawArgs, 80);
+      emit({ type: 'tool_start', id: tc.id, name, args, rawArguments: rawArgs, summary, parseError });
+
+      const t0 = Date.now();
+      let result;
+      if (parseError) {
+        result = { ok: false, isError: true, content: `Error: could not parse tool arguments: ${parseError}. Received: ${truncate(rawArgs, 240)}`, meta: {} };
+      } else if (signal?.aborted) {
+        result = { ok: false, isError: true, content: 'Error: Cancelled by user.', meta: {} };
+      } else {
+        result = await executeTool(name, args, {
+          cwd,
+          extraRoots: permissions.extraRoots,
+          permissions,
+          signal,
+          onToolOutput: ({ stream, text }) => emit({ type: 'tool_output', id: tc.id, stream, text }),
+        });
+      }
+      const toolDuration = Date.now() - t0;
+
+      emit({
+        type: 'tool_end',
+        id: tc.id,
+        name,
+        ok: Boolean(result.ok),
+        isError: Boolean(result.isError),
+        denied: Boolean(result.denied),
+        content: result.content,
+        meta: result.meta || {},
+        durationMs: toolDuration,
+      });
+
+      session.messages.push({
+        role: 'tool',
+        tool_call_id: tc.id,
+        name,
+        content: result.content,
+        at: Date.now(),
+        meta: { ...compactToolMeta(result.meta), durationMs: toolDuration },
+      });
+      store?.save(session);
+
+      if (signal?.aborted) {
+        // Fill in skipped tool results so the transcript remains a valid chat history.
+        for (let k = ti + 1; k < res.toolCalls.length; k++) {
+          const rtc = res.toolCalls[k];
+          emit({ type: 'tool_start', id: rtc.id, name: rtc.function?.name || '', args: {}, summary: 'skipped (cancelled)', parseError: 'cancelled' });
+          emit({ type: 'tool_end', id: rtc.id, name: rtc.function?.name || '', ok: false, isError: true, denied: false, content: 'Error: Cancelled by user.', meta: {}, durationMs: 0 });
+          session.messages.push({ role: 'tool', tool_call_id: rtc.id, name: rtc.function?.name || '', content: 'Error: Cancelled by user.', at: Date.now(), meta: {} });
+        }
+        store?.save(session);
+        cancelledDuringTools = true;
+        finishReason = 'cancelled';
+        emit({ type: 'notice', level: 'info', message: 'Cancelled.' });
+        break;
+      }
+    }
+    if (cancelledDuringTools) break;
+  }
+
+  if (finishReason === 'complete' && !completed) {
+    finishReason = 'max_steps';
+    emit({ type: 'notice', level: 'warn', message: `Reached the maximum of ${max} steps. Ask Fuse to continue when you're ready.` });
+  }
+  return finish(finishReason, lastError ? { error: lastError.message } : {});
+}

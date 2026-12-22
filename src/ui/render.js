@@ -1,0 +1,1031 @@
+import { MODE_INFO } from '../permissions.js';
+import { displayPath, shortPath } from '../paths.js';
+import { padAnsi, sanitizeTerminal, stringWidth, truncateAnsi, wrapAnsi } from '../util/ansi.js';
+import { formatDuration, formatTokens, parseModelSpec, relativeTime, truncate } from '../util/misc.js';
+import { THEME, MODE_COLORS, providerColor, modelBadge, getGlyphs } from './theme.js';
+import { renderMarkdown } from './markdown.js';
+import { gradientText } from './logo.js';
+import { renderBox } from './log.js';
+import { TUI_COMMANDS, slashMenuMatches } from './commands.js';
+import { layoutInput, windowRows } from './editor.js';
+
+const DARK = THEME.bg;
+
+export function spinnerGlyph(glyphs, now = Date.now()) {
+  return glyphs.spinner[Math.floor(now / 90) % glyphs.spinner.length];
+}
+
+function fit(line, width) {
+  const s = line ?? '';
+  const w = stringWidth(s);
+  if (w > width) return truncateAnsi(s, width);
+  return s + ' '.repeat(Math.max(0, width - w));
+}
+
+function wrapStyled(styled, width) {
+  return wrapAnsi(styled, Math.max(8, width));
+}
+
+// ===========================================================================
+// Header / footer
+// ===========================================================================
+
+export function renderHeader(state, width, P, theme, glyphs) {
+  const bg = theme.panel;
+  const S = (text, spec = {}) => P.style(text, { bg, ...spec });
+  const brandW = 8;
+  const brand = P.style(` ${glyphs.brand} FUSE `, { fg: DARK, bg: theme.accent, bold: true });
+  const modeInfo = MODE_INFO[state.mode] || MODE_INFO.ask;
+  const modeColor = MODE_COLORS[state.mode]?.bg || theme.accent;
+  const modePill = P.style(` ${modeInfo.label} `, { fg: DARK, bg: modeColor, bold: true });
+  const active = state.activeSpec || state.modelSpec || 'auto';
+  const parsed = parseModelSpec(active);
+  const mColor = parsed.provider ? providerColor(parsed.provider) : theme.accentHi;
+  let ctxChip = '';
+  if (state.context?.tokens) {
+    const pct = Math.min(100, Math.max(0, Math.round((state.context.tokens / state.context.limit) * 100)));
+    ctxChip = S(` ctx ${pct}% `, { fg: pct >= 85 ? theme.red : theme.textDim, bg: theme.panelAlt });
+  }
+  const ctxW = ctxChip ? stringWidth(ctxChip) + 1 : 0;
+  const modeW = stringWidth(modePill);
+  const maxModelW = Math.max(8, width - brandW - modeW - ctxW - 6);
+  const modelText = truncate(active, Math.max(6, maxModelW - 4));
+  const modelChip = S(` ${glyphs.brandAlt} ${modelText} `, { fg: mColor, bg: theme.panelAlt, bold: true });
+  const right = modePill + S(' ') + modelChip + (ctxChip ? S(' ') + ctxChip : '') + S(' ');
+  const rightW = stringWidth(right);
+  const cwdLabel = sanitizeTerminal(displayPath(state.cwd));
+  let cwdPart = '';
+  let cwdW = 0;
+  const roomForCwd = width - brandW - rightW;
+  if (roomForCwd >= 10) {
+    const text = truncate(cwdLabel, roomForCwd - 2);
+    cwdPart = S(' ' + text, { fg: theme.textDim });
+    cwdW = stringWidth(cwdPart);
+  }
+  const gap = Math.max(0, width - brandW - cwdW - rightW);
+  return brand + cwdPart + S(' '.repeat(gap)) + right;
+}
+
+export function renderFooter(state, width, P, theme, glyphs) {
+  const key = (k) => P.fg(theme.textDim, k);
+  const txt = (t) => P.fg(theme.textFaint, t);
+  const dot = txt(' · ');
+  const ov = state.overlay;
+  if (ov) {
+    let left;
+    if (ov.type === 'approval') left = '  ' + key('←→') + txt(' choose') + dot + key('Enter') + txt(' confirm') + dot + key('1/2/3') + txt(' quick pick') + dot + key('Esc') + txt(' deny');
+    else if (ov.type === 'model') left = '  ' + key('type') + txt(' to search') + dot + key('↑↓') + txt(' move') + dot + key('Enter') + txt(' select') + dot + key('Ctrl+R') + txt(' refresh') + dot + key('Esc') + txt(' close');
+    else if (ov.type === 'login') left = ov.stage === 'pick' ? '  ' + key('↑↓') + txt(' move') + dot + key('Enter') + txt(' connect') + dot + key('Esc') + txt(' close') : '  ' + key('Enter') + txt(' verify & save') + dot + key('Esc') + txt(' back');
+    else if (ov.type === 'help') left = '  ' + key('↑↓ / PgUp / PgDn') + txt(' scroll') + dot + key('Esc') + txt(' close');
+    else if (ov.type === 'sessions') left = '  ' + key('↑↓') + txt(' move') + dot + key('Enter') + txt(' resume') + dot + key('Esc') + txt(' close');
+    else left = '  ' + key('Esc') + txt(' close');
+    return fit(left, width);
+  }
+  if (state.toast) {
+    const tone = state.toast.tone || 'info';
+    const color = tone === 'success' ? theme.green : tone === 'warn' ? theme.yellow : tone === 'error' ? theme.red : theme.accent;
+    const icon = tone === 'warn' ? '!' : tone === 'error' ? glyphs.cross : tone === 'success' ? glyphs.check : glyphs.brand;
+    const text = truncate(sanitizeTerminal(state.toast.text || ''), Math.max(10, width - 8));
+    return fit('  ' + P.fg(color, icon) + ' ' + P.fg(tone === 'warn' || tone === 'error' ? theme.text : theme.textDim, text), width);
+  }
+  let left;
+  if (state.compacting) left = '  ' + key('Esc') + txt(' cancel compaction');
+  else if (state.running) left = '  ' + key('Esc') + txt(' cancel') + dot + key('Ctrl+O') + txt(' tools') + dot + key('PgUp/PgDn') + txt(' scroll');
+  else if (width < 76) left = '  ' + key('/') + txt(' commands') + dot + key('Shift+Tab') + txt(' mode') + dot + key('Esc') + txt(' cancel');
+  else left = '  ' + key('Enter') + txt(' send') + dot + key('Ctrl+J') + txt(' newline') + dot + key('Shift+Tab') + txt(' mode') + dot + key('/') + txt(' commands') + dot + key('Ctrl+O') + txt(' tools');
+
+  let right = '';
+  if (width >= 60) {
+    if (state.scroll > 0) {
+      right = P.fg(theme.accent, `↑ ${state.scroll} lines · PgDn to follow `);
+    } else if (state.context?.tokens) {
+      const pct = Math.min(100, Math.round((state.context.tokens / state.context.limit) * 100));
+      const c = pct >= 85 ? theme.red : pct >= 65 ? theme.yellow : theme.textFaint;
+      right = P.fg(c, `ctx ${pct}% · ${formatTokens(state.context.tokens)}/${formatTokens(state.context.limit)} `);
+    } else if (state.readyCount !== undefined && state.readyCount !== null) {
+      right = txt(`${state.readyCount} provider${state.readyCount === 1 ? '' : 's'} ready `);
+    }
+  }
+  if (stringWidth(left) + stringWidth(right) + 2 > width) right = '';
+  const gap = Math.max(1, width - stringWidth(left) - stringWidth(right));
+  return fit(left + ' '.repeat(gap) + right, width);
+}
+
+// ===========================================================================
+// Transcript items
+// ===========================================================================
+
+function renderUserItem(item, W, P, theme, glyphs) {
+  const out = [];
+  let text = sanitizeTerminal(item.text);
+  if (typeof text === 'string' && text.startsWith('/')) {
+    // Hidden prompts (e.g. /init) look like user turns; keep them as typed.
+  }
+  const bar = P.fg(theme.user, glyphs.bar);
+  out.push(`  ${bar} ${P.fg(theme.user, 'You', { bold: true })}`);
+  for (const line of wrapAnsi(P.fg(theme.text, text), Math.max(10, W - 4))) {
+    out.push(line ? `  ${bar} ${line}` : `  ${bar}`);
+  }
+  out.push('');
+  return out;
+}
+
+function renderAssistantItem(item, W, P, theme, glyphs, state, now) {
+  const out = [];
+  const streaming = Boolean(item.streaming);
+  const spin = streaming ? P.fg(theme.accent, spinnerGlyph(glyphs, now)) : P.fg(theme.accent, glyphs.brand);
+  let meta = sanitizeTerminal(item.model || '');
+  if (!streaming && item.durationMs) meta += `${meta ? ' · ' : ''}${formatDuration(item.durationMs)}`;
+  if (!streaming && item.usage) {
+    const toks = item.usage.completionTokens || item.usage.totalTokens || 0;
+    if (toks) meta += `${meta ? ' · ' : ''}${formatTokens(toks)} tok`;
+  }
+  const metaMax = Math.max(8, W - 12);
+  const metaText = meta ? truncate(meta, metaMax) : '';
+  out.push(`  ${spin} ${P.fg(theme.text, 'Fuse', { bold: true })}${metaText ? '  ' + P.fg(theme.textFaint, metaText) : ''}`);
+
+  const reasoning = sanitizeTerminal(item.reasoning || '');
+  if (reasoning) {
+    if (state.showReasoning) {
+      out.push(`  ${P.fg(theme.purple, glyphs.think)} ${P.fg(theme.purple, 'Reasoning', { bold: true })}`);
+      let lines = wrapAnsi(P.fg(theme.textDim, reasoning.trim()), Math.max(10, W - 6));
+      const cap = streaming ? 10 : 28;
+      if (lines.length > cap) lines = lines.slice(-cap);
+      for (const l of lines) out.push(`  ${P.fg(theme.border, glyphs.v)} ${l}`);
+    } else if (streaming && !item.text) {
+      const tail = reasoning.trim().split('\n').slice(-2);
+      for (const l of tail) out.push(`  ${P.fg(theme.textFaint, truncate(l.trim(), Math.max(10, W - 4)))}`);
+    } else if (!streaming) {
+      out.push(`  ${P.fg(theme.purple, glyphs.think)} ${P.fg(theme.textFaint, 'Thought process')} ${P.fg(theme.textFaint, '· Ctrl+T to expand')}`);
+    }
+  }
+
+  let bodyText = sanitizeTerminal(item.text || '');
+  const showBody = bodyText.length > 0 || (streaming && !item.hasToolCalls) || (!streaming && !item.hasToolCalls && !item.error);
+  if (showBody) {
+    if (streaming) {
+      const md = bodyText ? renderMarkdown(bodyText, { width: W, P, theme, glyphs }) : [];
+      if (md.length) md[md.length - 1] += P.fg(theme.accent, P.level > 0 ? glyphs.cursor : '▏');
+      else md.push(P.fg(theme.accent, glyphs.cursor));
+      out.push(...md);
+    } else if (bodyText.trim()) {
+      out.push(...renderMarkdown(bodyText, { width: W, P, theme, glyphs }));
+    } else {
+      out.push(`  ${P.fg(theme.textFaint, '(empty response)', { italic: true })}`);
+    }
+  }
+  if (streaming && !bodyText && !reasoning) {
+    const elapsed = formatDuration(Math.max(0, now - (item.startedAt || now)));
+    out.push(`  ${P.fg(theme.accent, spinnerGlyph(glyphs, now))} ${P.fg(theme.textDim, `Thinking with ${truncate(item.model || 'the model', Math.max(10, W - 34))}…`)} ${P.fg(theme.textFaint, '· ' + elapsed)}`);
+  } else if (streaming && !bodyText && reasoning) {
+    out.push(`  ${P.fg(theme.accent, spinnerGlyph(glyphs, now))} ${P.fg(theme.textDim, 'Thinking…')} ${P.fg(theme.textFaint, '· ' + formatDuration(Math.max(0, now - (item.startedAt || now))))}`);
+  }
+  out.push('');
+  return out;
+}
+
+function renderToolItem(item, W, P, theme, glyphs, state, now) {
+  const out = [];
+  const running = item.status === 'running';
+  const denied = item.status === 'denied';
+  const error = item.status === 'error';
+  let icon;
+  let statusText;
+  let statusW;
+  if (running) {
+    icon = P.fg(theme.accent, spinnerGlyph(glyphs, now));
+    statusText = P.fg(theme.accent, 'running') + P.fg(theme.textFaint, ' ' + formatDuration(Math.max(0, now - (item.startedAt || now))));
+  } else if (denied) {
+    icon = P.fg(theme.yellow, glyphs.cross);
+    statusText = P.fg(theme.yellow, 'not allowed') + P.fg(theme.textFaint, ' ' + formatDuration(item.durationMs || 0));
+  } else if (error) {
+    icon = P.fg(theme.red, glyphs.cross);
+    statusText = P.fg(theme.red, 'failed') + P.fg(theme.textFaint, ' ' + formatDuration(item.durationMs || 0));
+  } else {
+    icon = P.fg(theme.green, glyphs.check);
+    statusText = P.fg(theme.textFaint, formatDuration(item.durationMs || 0));
+  }
+  statusW = stringWidth(statusText);
+  const name = sanitizeTerminal(item.name || 'tool');
+  let summary = sanitizeTerminal(item.summary || '');
+  const meta0 = item.meta || {};
+  if (!running) {
+    if (!error && !denied) {
+      if ((meta0.kind === 'write' || meta0.kind === 'edit') && meta0.additions !== undefined) {
+        summary += meta0.unchanged ? ' · unchanged' : ` · +${meta0.additions || 0} −${meta0.deletions || 0}`;
+      } else if (meta0.kind === 'read' && meta0.lines) summary += ` · ${meta0.lines} line${meta0.lines === 1 ? '' : 's'}`;
+      else if (meta0.kind === 'grep' && meta0.matches !== undefined) summary += ` · ${meta0.matches} match${meta0.matches === 1 ? '' : 'es'}`;
+      else if (meta0.kind === 'glob' && meta0.count !== undefined) summary += ` · ${meta0.count} file${meta0.count === 1 ? '' : 's'}`;
+      else if (meta0.kind === 'list' && meta0.entries !== undefined) summary += ` · ${meta0.entries} entries`;
+    }
+    if (meta0.kind === 'command' && meta0.exitCode !== undefined && meta0.exitCode !== null) {
+      summary += ` · exit ${meta0.exitCode}`;
+    }
+  }
+  const prefix = `  ${icon} ${P.fg(error ? theme.red : denied ? theme.yellow : theme.tool, name, { bold: true })}`;
+  const prefixW = 4 + name.length;
+  const room = Math.max(8, W - prefixW - statusW - 3);
+  const sumText = summary ? truncate(summary, room) : '';
+  const left = prefix + (sumText ? `  ${P.fg(running || error || denied ? theme.text : theme.textDim, sumText)}` : '');
+  const leftW = prefixW + (sumText ? 2 + stringWidth(sumText) : 0);
+  const gap = Math.max(1, W - leftW - statusW - 1);
+  out.push(left + ' '.repeat(gap) + statusText);
+
+  const meta = item.meta || {};
+  if (running && item.name === 'run_command' && item.liveOutput) {
+    const lines = sanitizeTerminal(item.liveOutput).split('\n').map((l) => l.trimEnd()).filter(Boolean);
+    const last = lines[lines.length - 1];
+    if (last) out.push('      ' + P.fg(theme.textFaint, truncate(last, Math.max(10, W - 8))));
+  }
+
+  const expand = !running && (state.verboseTools || error || denied);
+  if (expand) {
+    let content = '';
+    if (meta.kind === 'command' && item.liveOutput && !error && !denied) content = item.liveOutput;
+    else content = sanitizeTerminal(item.content || '');
+    let lines = content.split('\n').map((l) => l.replace(/\s+$/, ''));
+    while (lines.length && lines[0] === '') lines.shift();
+    while (lines.length && lines[lines.length - 1] === '') lines.pop();
+    if (!lines.length) lines = [running ? '' : meta.kind === 'command' ? '(no output)' : '(no details)'];
+    const cap = state.verboseTools ? 26 : 10;
+    let omitted = 0;
+    if (lines.length > cap) {
+      omitted = lines.length - cap;
+      lines = lines.slice(0, cap);
+    }
+    const color = error ? theme.red : denied ? theme.yellow : theme.textDim;
+    for (const line of lines) {
+      if (line === '') {
+        out.push('');
+        continue;
+      }
+      const wrapped = wrapAnsi(P.fg(color, line), Math.max(10, W - 8));
+      for (const row of wrapped) out.push('      ' + row);
+    }
+    if (omitted) out.push('      ' + P.fg(theme.textFaint, `… ${omitted} more line${omitted === 1 ? '' : 's'} (Ctrl+O toggles full output)`));
+  }
+  out.push('');
+  return out;
+}
+
+function renderNoticeItem(item, W, P, theme, glyphs) {
+  const out = [];
+  const text = sanitizeTerminal(item.text || '');
+  if (item.level === 'error') {
+    const width = Math.min(W, 88);
+    const box = renderBox({ glyphs }, wrapAnsi(P.fg(theme.text, text), Math.max(20, width - 6)), {
+      width,
+      title: 'Error',
+      border: theme.red,
+      P,
+    });
+    out.push(...box);
+    out.push('');
+  } else if (item.level === 'warn') {
+    for (const row of wrapAnsi(text, Math.max(10, W - 5))) out.push(`  ${P.fg(theme.yellow, '!')} ${P.fg(theme.yellow, row)}`);
+    out.push('');
+  } else {
+    for (const row of wrapAnsi(text, Math.max(10, W - 5))) out.push(`  ${P.fg(theme.textFaint, glyphs.dot)} ${P.fg(theme.textDim, row)}`);
+  }
+  return out;
+}
+
+export function renderTranscript(state, W, { P, theme, glyphs, now = Date.now() }) {
+  const out = [];
+  for (const item of state.items || []) {
+    if (item.type === 'user') out.push(...renderUserItem(item, W, P, theme, glyphs));
+    else if (item.type === 'assistant') out.push(...renderAssistantItem(item, W, P, theme, glyphs, state, now));
+    else if (item.type === 'tool') out.push(...renderToolItem(item, W, P, theme, glyphs, state, now));
+    else if (item.type === 'notice') out.push(...renderNoticeItem(item, W, P, theme, glyphs));
+  }
+  if (state.compacting) {
+    const elapsed = formatDuration(Math.max(0, now - (state.compacting.startedAt || now)));
+    out.push(`  ${P.fg(theme.accent, spinnerGlyph(glyphs, now))} ${P.fg(theme.textDim, 'Compacting conversation…')} ${P.fg(theme.textFaint, '· ' + elapsed)}`);
+    out.push('');
+  }
+  return out;
+}
+
+// ===========================================================================
+// Home
+// ===========================================================================
+
+function homeChips(state, width, P, theme, glyphs) {
+  const chips = state.chips || [];
+  if (!chips.length) return [P.fg(theme.textFaint, 'Checking providers…')];
+  const tokens = chips.map((c) => {
+    if (c.state === 'connected') return P.fg(theme.green, glyphs.bullet) + ' ' + P.fg(providerColor(c.id), c.name, { bold: true });
+    if (c.state === 'offline') return P.fg(theme.textFaint, glyphs.circle) + ' ' + P.fg(theme.textFaint, c.name);
+    return P.fg(theme.textFaint, glyphs.circle) + ' ' + P.fg(theme.textDim, c.name);
+  });
+  const sep = '  ';
+  const lines = [];
+  let cur = '';
+  let curW = 0;
+  for (const t of tokens) {
+    const tw = stringWidth(t);
+    if (cur && curW + 2 + tw > width) {
+      lines.push(cur);
+      cur = t;
+      curW = tw;
+    } else {
+      cur = cur ? cur + sep + t : t;
+      curW = curW ? curW + 2 + tw : tw;
+    }
+  }
+  if (cur) lines.push(cur);
+  return lines;
+}
+
+export function renderHome(state, W, H, { P, theme, glyphs }) {
+  const g = glyphs;
+  const compact = H < 21 || W < 64;
+  const blocks = [];
+
+  // Brand block
+  if (!compact) {
+    const logo = [];
+    const art = [
+      '  ███████╗██╗   ██╗███████╗███████╗',
+      '  ██╔════╝██║   ██║██╔════╝██╔════╝',
+      '  █████╗  ██║   ██║███████╗█████╗  ',
+      '  ██╔══╝  ██║   ██║╚════██║██╔══╝  ',
+      '  ██║     ╚██████╔╝███████║███████╗',
+      '  ╚═╝      ╚═════╝ ╚══════╝╚══════╝',
+    ];
+    if (state.ascii) {
+      for (const line of ['  +------+ +------+ +------+ +------+', '  |  F   | |  U   | |  S   | |  E   |', '  +------+ +------+ +------+ +------+']) {
+        logo.push(gradientText(line, P, { span: 38 }));
+      }
+    } else {
+      const maxW = 36;
+      art.forEach((line, row) => {
+        let out = '';
+        let x = 0;
+        for (const ch of line) {
+          if (ch === ' ') out += ch;
+          else {
+            const t = ((x / maxW) * 0.85 + (row / art.length) * 0.25) % 1;
+            out += P.style(ch, { fg: gradientAt(t), bold: true });
+          }
+          x++;
+        }
+        logo.push(out);
+      });
+    }
+    const logoW = Math.max(...logo.map((l) => stringWidth(l)));
+    const pad = Math.max(0, Math.floor((W - logoW) / 2));
+    blocks.push({ lines: logo.map((l) => ' '.repeat(pad) + l), priority: 10 });
+  } else {
+    const brand = P.style(` ${g.brand} FUSE `, { fg: DARK, bg: theme.accent, bold: true }) + '  ' + gradientText('FUSE CODE', P, { span: 12 });
+    blocks.push({ lines: [brand], priority: 10, center: true });
+  }
+
+  // Tagline
+  blocks.push({ lines: [P.level > 0 ? gradientText('Every free model. One coding agent.', P, { span: 36 }) : 'Every free model. One coding agent.'], priority: 8, center: true });
+
+  // Provider chips (can be dropped on very short terminals; the readiness
+  // message below is kept because it tells the user what to do next).
+  const chipLines = state.chips && state.chips.length ? homeChips(state, W - 4, P, theme, g) : [];
+  if (chipLines.length) blocks.push({ lines: ['', ...chipLines], priority: 7, center: true });
+  const ready = homeReadyLine(state, W, P, theme);
+  if (ready.length) blocks.push({ lines: ready, priority: 9, center: true });
+
+  // Quick start box
+  if (state.chips && state.chips.length) {
+    const boxW = Math.min(W, 72);
+    const k = (s) => P.fg(theme.accent, s.padEnd(12));
+    const d = (s) => P.fg(theme.textDim, s);
+    const boxLines = [
+      k('/login') + d('Connect OpenRouter, Groq, Gemini, Mistral & more'),
+      k('/model') + d('Pick a model or stay on auto'),
+      k('Shift+Tab') + d('Cycle Plan → Ask → Auto'),
+      k('/help') + d('Every command and shortcut'),
+      k('/init') + d('Generate FUSE.md for this repository'),
+    ];
+    const box = renderBox({ glyphs: g }, boxLines, { width: boxW, title: 'Quick start', border: theme.border, P });
+    blocks.push({ lines: ['', ...box], priority: 5, center: true });
+  }
+
+  // Recent sessions
+  if (state.sessions && state.sessions.length) {
+    const lines = ['', P.fg(theme.textFaint, 'Recent in this folder')];
+    for (const s of state.sessions.slice(0, 3)) {
+      const title = sanitizeTerminal(s.title || 'Untitled');
+      lines.push(`${P.fg(theme.accent3, g.arrow)} ${P.fg(theme.text, truncate(title, Math.min(44, W - 22)))} ${P.fg(theme.textFaint, '· ' + relativeTime(s.updatedAt) + ' · ' + s.messageCount + ' msg')}`);
+    }
+    lines.push(P.fg(theme.textFaint, '/resume to open a saved session'));
+    blocks.push({ lines, priority: 4, center: true, leftAlignAfterFirst: true });
+  }
+
+  // Tip
+  blocks.push({
+    lines: ['', P.fg(theme.textFaint, 'Tip: describe the outcome you want — Fuse reads, edits, runs tests and verifies.')],
+    priority: 2,
+    center: true,
+  });
+
+  // Fit to height: drop lowest-priority blocks first.
+  let chosen = blocks.slice();
+  const count = (bs) => bs.reduce((n, b) => n + b.lines.length, 0);
+  while (count(chosen) > H) {
+    let idx = -1;
+    let lowest = Infinity;
+    chosen.forEach((b, i) => {
+      if (b.priority < lowest) {
+        lowest = b.priority;
+        idx = i;
+      }
+    });
+    if (idx === -1) break;
+    chosen.splice(idx, 1);
+  }
+  const out = [];
+  for (const b of chosen) {
+    for (let i = 0; i < b.lines.length; i++) {
+      const line = b.lines[i];
+      const shouldCenter = b.center && !(b.leftAlignAfterFirst && i > 1 && b.lines.length > 3 && b.lines[i] !== '');
+      if (shouldCenter) {
+        const w = stringWidth(line);
+        out.push(w ? ' '.repeat(Math.max(0, Math.floor((W - w) / 2))) + line : '');
+      } else if (b.leftAlignAfterFirst && line) {
+        const w = stringWidth(line);
+        const indent = Math.max(2, Math.floor((W - Math.min(W - 4, 62)) / 2));
+        out.push(' '.repeat(w ? indent : 0) + line);
+      } else out.push(line);
+    }
+  }
+  if (count(chosen) < H) {
+    const topPad = Math.min(Math.max(0, Math.floor((H - out.length) / 3)), 3);
+    return [...Array(topPad).fill(''), ...out];
+  }
+  return out.slice(0, H);
+}
+
+function homeReadyLine(state, W, P, theme) {
+  const ready = (state.chips || []).filter((c) => c.state === 'connected').length;
+  if (state.catalogLoading && !state.chips.length) return [P.fg(theme.textFaint, 'Checking providers…')];
+  if (!ready && state.catalogLoading && (state.chips || []).some((c) => c.state === 'offline')) {
+    return ['', P.fg(theme.textFaint, 'Checking local providers…')];
+  }
+  if (!ready) {
+    return [
+      '',
+      W < 72
+        ? P.fg(theme.accent, 'No provider yet — type ') + P.fg(theme.accentHi, '/login', { bold: true }) + P.fg(theme.accent, ' to connect a free AI.')
+        : P.fg(theme.accent, 'No provider connected yet — type ') + P.fg(theme.accentHi, '/login', { bold: true }) + P.fg(theme.accent, ' to fuse your first free AI.'),
+    ];
+  }
+  if (W < 76) return ['', P.fg(theme.textDim, `${ready} provider${ready === 1 ? '' : 's'} ready`) + P.fg(theme.textFaint, ' · failover on')];
+  return ['', P.fg(theme.textDim, `${ready} provider${ready === 1 ? '' : 's'} ready`) + P.fg(theme.textFaint, ' · auto mode fuses them with automatic failover')];
+}
+
+function gradientAt(t) {
+  // Duplicated small helper to avoid importing the logo painter internals.
+  const palette = ['#ffd27a', '#ffb454', '#ff9a5c', '#ff7a59', '#f2607a'];
+  const clamped = Math.max(0, Math.min(1, t));
+  const scaled = clamped * (palette.length - 1);
+  const i = Math.min(palette.length - 2, Math.floor(scaled));
+  const f = scaled - i;
+  const rgb = (hex) => [parseInt(hex.slice(1, 3), 16), parseInt(hex.slice(3, 5), 16), parseInt(hex.slice(5, 7), 16)];
+  const a = rgb(palette[i]);
+  const b = rgb(palette[i + 1]);
+  return [Math.round(a[0] + (b[0] - a[0]) * f), Math.round(a[1] + (b[1] - a[1]) * f), Math.round(a[2] + (b[2] - a[2]) * f)];
+}
+
+// ===========================================================================
+// Composer + slash menu
+// ===========================================================================
+
+function topBorder(width, title, rightText, P, theme, glyphs, { borderColor = theme.accent, titleColor = theme.accentHi, rightColor = theme.textFaint } = {}) {
+  const b = (s) => P.fg(borderColor, s);
+  let titlePlain = String(title ?? '');
+  let right = rightText || '';
+  let rightW = right ? stringWidth(right) : 0;
+  if (rightW && width - 8 - stringWidth(titlePlain) - rightW < 0) {
+    right = '';
+    rightW = 0;
+  }
+  // tl + h + ' ' + title + ' ' + fill + [' ' + right + ' ' + h | h] + tr = width
+  const titleMax = width - 6 - (rightW ? rightW + 2 : 0);
+  if (stringWidth(titlePlain) > titleMax) titlePlain = truncateAnsi(titlePlain, Math.max(0, titleMax));
+  const fill = rightW ? width - 8 - stringWidth(titlePlain) - rightW : width - 6 - stringWidth(titlePlain);
+  return (
+    b(glyphs.tl) +
+    b(glyphs.h) +
+    ' ' +
+    P.fg(titleColor, titlePlain, { bold: true }) +
+    ' ' +
+    b(glyphs.h.repeat(Math.max(0, fill))) +
+    (rightW ? ' ' + right + ' ' + b(glyphs.h) : b(glyphs.h)) +
+    b(glyphs.tr)
+  );
+}
+
+function boxModal({ width, title, rightText = '', lines, P, theme, glyphs, borderColor = theme.accent, titleColor = theme.accentHi, rightColor = theme.textFaint }) {
+  const innerW = Math.max(8, width - 4);
+  const out = [];
+  out.push(topBorder(width, title, rightText, P, theme, glyphs, { borderColor, titleColor, rightColor }));
+  for (const line of lines) {
+    out.push(P.fg(borderColor, glyphs.v) + ' ' + padAnsi(truncateAnsi(line ?? '', innerW), innerW) + ' ' + P.fg(borderColor, glyphs.v));
+  }
+  out.push(P.fg(borderColor, glyphs.bl + glyphs.h.repeat(Math.max(0, width - 2)) + glyphs.br));
+  return out;
+}
+
+function renderSlashMenu(state, matches, W, P, theme, glyphs) {
+  const menuW = Math.min(W, 88);
+  const innerW = menuW - 4;
+  const visibleCount = Math.min(7, matches.length);
+  const sel = Math.max(0, Math.min(matches.length - 1, state.slashIndex || 0));
+  const start = Math.max(0, Math.min(matches.length - visibleCount, sel - visibleCount + 1));
+  const shown = matches.slice(start, start + visibleCount);
+  const cmdW = Math.min(24, Math.max(...matches.map((c) => c.name.length + (c.args ? c.args.length + 1 : 0))) + 1);
+  const lines = shown.map((c, i) => {
+    const idx = start + i;
+    const selected = idx === sel;
+    const ptr = selected ? P.fg(theme.accent, glyphs.pointer) + ' ' : '  ';
+    const usage = `/${c.name}${c.args ? ' ' + c.args : ''}`;
+    const cmd = P.fg(selected ? theme.accentHi : theme.text, usage.padEnd(cmdW), { bold: selected });
+    const descRoom = innerW - 2 - cmdW - 1;
+    const desc = P.fg(selected ? theme.textDim : theme.textFaint, truncate(c.desc, Math.max(4, descRoom)));
+    return ptr + cmd + ' ' + desc;
+  });
+  const right = P.fg(theme.textFaint, `${sel + 1}/${matches.length}`);
+  return boxModal({ width: menuW, title: 'Commands', rightText: right, lines, P, theme, glyphs, borderColor: theme.border, titleColor: theme.accentHi });
+}
+
+/**
+ * Build the composer block (optional slash menu + input box).
+ * Returns { lines: [...], height, layout, window }.
+ */
+export function computeComposer(state, contentW, P, theme, glyphs) {
+  const disabled = Boolean(state.overlay) || Boolean(state.compacting);
+  const matches = !disabled && !state.running ? slashMenuMatches(state.input.value) : null;
+  const menuLines = matches ? renderSlashMenu(state, matches, contentW, P, theme, glyphs) : [];
+  const layout = layoutInput(state.input.value, contentW - 6, state.input.cursor);
+  const maxRows = 6;
+  const win = windowRows(layout.rows, layout.cursorRow, maxRows);
+  const modeColor = MODE_COLORS[state.mode]?.bg || theme.accent;
+  const info = MODE_INFO[state.mode] || MODE_INFO.ask;
+  const borderColor = disabled ? theme.border : modeColor;
+  const b = (s) => P.fg(borderColor, s);
+  const label = info.label;
+  const top =
+    b(glyphs.tl + glyphs.h) +
+    ' ' +
+    P.fg(borderColor, label, { bold: true }) +
+    ' ' +
+    b(glyphs.h.repeat(Math.max(0, contentW - 6 - label.length))) +
+    b(glyphs.h) +
+    b(glyphs.tr);
+  const textW = Math.max(6, contentW - 6);
+  const innerW = Math.max(8, contentW - 4);
+  const rows = [];
+  let placeholder = 'Ask Fuse to build, fix, or explain…   / commands · Shift+Tab mode';
+  if (state.overlay?.type === 'approval') placeholder = 'Waiting for your approval above…';
+  else if (state.overlay) placeholder = '';
+  else if (state.running) placeholder = 'Agent is working — Esc cancels. Type your next message…';
+  else if (state.compacting) placeholder = 'Compacting…';
+  const empty = state.input.value.length === 0;
+  const cursor = P.level > 0 ? P.style(' ', { inverse: true }) : P.fg(theme.accent, '▏');
+
+  win.rows.forEach((row, ri) => {
+    const rowIndex = win.start + ri;
+    const isFirst = rowIndex === 0;
+    const prefix = isFirst ? P.fg(disabled ? theme.textFaint : modeColor, glyphs.prompt) + ' ' : '  ';
+    let styled = '';
+    if (empty) {
+      if (isFirst) styled = disabled ? P.fg(theme.textFaint, glyphs.prompt) + ' ' + P.fg(theme.textFaint, truncate(placeholder, Math.max(0, textW - 2))) : prefix + cursor + ' ' + P.fg(theme.textFaint, truncate(placeholder, Math.max(0, textW - 2)));
+      else styled = '';
+    } else if (!disabled && rowIndex === layout.cursorRow) {
+      const off = Math.max(0, Math.min(row.text.length, state.input.cursor - row.start));
+      const before = row.text.slice(0, off);
+      const cp = row.text.codePointAt(off);
+      const at = cp !== undefined ? String.fromCodePoint(cp) : '';
+      const after = row.text.slice(off + at.length);
+      const cur = at ? (P.level > 0 ? P.style(at, { inverse: true, fg: theme.text }) : P.fg(theme.accent, at) + P.fg(theme.accent, '▏')) : cursor;
+      styled = prefix + P.fg(theme.text, before) + cur + P.fg(theme.text, after);
+    } else {
+      styled = prefix + P.fg(disabled ? theme.textDim : theme.text, row.text);
+    }
+    const visible = stringWidth(styled);
+    const pad = Math.max(0, innerW - visible);
+    rows.push(`${b(glyphs.v)} ${styled}${' '.repeat(pad)} ${b(glyphs.v)}`);
+  });
+  const bottom = b(glyphs.bl + glyphs.h.repeat(Math.max(0, contentW - 2)) + glyphs.br);
+  const boxLines = [top, ...rows, bottom];
+  const lines = [...menuLines, ...boxLines].map((l) => (stringWidth(l) > contentW ? truncateAnsi(l, contentW) : l));
+  return { lines, height: lines.length, layout, window: win, boxLines, menuLines, matches };
+}
+
+// ===========================================================================
+// Overlays
+// ===========================================================================
+
+export function pickerFilteredEntries(overlay) {
+  const entries = overlay.entries || [];
+  const q = String(overlay.query || '').trim().toLowerCase();
+  if (!q) return entries;
+  const tokens = q.split(/\s+/).filter(Boolean);
+  return entries.filter((e) => {
+    const hay =
+      e.kind === 'auto'
+        ? 'auto best available free model automatic failover'
+        : `${e.spec} ${e.provider?.name || ''} ${e.provider?.id || ''} ${e.model?.name || ''} ${(e.model?.tags || []).join(' ')} ${e.configured ? 'connected' : 'needs key not connected'}`.toLowerCase();
+    return tokens.every((t) => hay.includes(t));
+  });
+}
+
+export function buildPickerRows(overlay) {
+  const filtered = pickerFilteredEntries(overlay);
+  const rows = [];
+  let lastGroup = null;
+  filtered.forEach((entry, idx) => {
+    if (entry.kind === 'auto') {
+      rows.push({ kind: 'entry', entry, entryIndex: idx });
+      lastGroup = null;
+      return;
+    }
+    const group = entry.configured ? 'connected' : 'unconfigured';
+    if (group !== lastGroup) {
+      rows.push({ kind: 'header', text: group === 'connected' ? 'Connected' : 'Not connected · Enter to set up' });
+      lastGroup = group;
+    }
+    rows.push({ kind: 'entry', entry, entryIndex: idx });
+  });
+  const selectedRow = rows.findIndex((r) => r.kind === 'entry' && r.entryIndex === Math.max(0, Math.min(filtered.length - 1, overlay.index || 0)));
+  return { rows, filtered, selectedRow };
+}
+
+function renderModelOverlay(state, overlay, { width, height, P, theme, glyphs, now }) {
+  const modalW = Math.max(44, Math.min(width - 4, 86));
+  const innerW = modalW - 4;
+  const { rows, filtered, selectedRow } = buildPickerRows(overlay);
+  const statusLines = [];
+  if (overlay.refreshing) statusLines.push(`${P.fg(theme.accent, spinnerGlyph(glyphs, now))} ${P.fg(theme.textFaint, 'Refreshing live catalogs…')}`);
+  if (overlay.error) statusLines.push(P.fg(theme.yellow, '! ' + truncate(sanitizeTerminal(overlay.error), innerW - 2)));
+  const maxList = Math.max(3, height - 3 - statusLines.length);
+  let shown = rows;
+  let start = 0;
+  if (rows.length > maxList) {
+    start = Math.max(0, Math.min(rows.length - maxList, (selectedRow < 0 ? 0 : selectedRow) - maxList + 1));
+    shown = rows.slice(start, start + maxList);
+  }
+  const listLines = [];
+  if (!shown.length) {
+    listLines.push(P.fg(theme.textFaint, overlay.query ? `No models match "${sanitizeTerminal(overlay.query)}".` : 'No models available yet. Connect a provider with /login or start Ollama.'));
+  }
+  for (const row of shown) {
+    if (row.kind === 'header') {
+      const label = `── ${row.text} `;
+      listLines.push(P.fg(theme.textFaint, (label + glyphs.h.repeat(Math.max(0, innerW - label.length))).slice(0, innerW)));
+      continue;
+    }
+    const e = row.entry;
+    const selected = row.entryIndex === Math.max(0, Math.min(filtered.length - 1, overlay.index || 0));
+    const ptr = selected ? P.fg(theme.accent, glyphs.pointer) + ' ' : '  ';
+    const isAuto = e.kind === 'auto';
+    const spec = isAuto ? 'auto' : e.spec;
+    const badge = isAuto ? { text: 'AUTO', color: theme.accent } : modelBadge(e.provider, e.model);
+    const ctx = isAuto ? 'best' : e.model?.context ? formatTokens(e.model.context) : '—';
+    const configured = isAuto ? true : Boolean(e.configured);
+    let desc = isAuto ? 'best available free model · automatic failover' : sanitizeTerminal(e.model?.name || '');
+    // Put "needs key" first so it survives truncation on narrow modals.
+    if (!isAuto && !configured) desc = 'needs key · ' + desc;
+    else if (!isAuto && e.model?.recommended) desc = '★ ' + desc;
+    const showCtx = innerW >= 66;
+    const badgeW = 9;
+    const ctxW = 7;
+    const specW = Math.max(16, Math.min(42, Math.floor(innerW * 0.46)));
+    const fixed = 2 + specW + 2 + badgeW + 2 + (showCtx ? ctxW + 2 : 0);
+    const descW = Math.max(0, innerW - fixed);
+    const specStyled = P.fg(selected ? theme.accentHi : configured ? theme.text : theme.textDim, truncate(spec, specW).padEnd(specW), { bold: selected });
+    const badgeStyled = P.fg(configured || selected ? badge.color : theme.textFaint, badge.text.padEnd(badgeW));
+    const ctxStyled = showCtx ? P.fg(theme.textFaint, ctx.padStart(ctxW)) + '  ' : '';
+    const descStyled = descW >= 10 ? P.fg(selected ? theme.text : configured ? theme.textDim : theme.textFaint, truncate(desc, descW)) : '';
+    listLines.push(ptr + specStyled + '  ' + badgeStyled + '  ' + ctxStyled + descStyled);
+  }
+  const selEntry = filtered[Math.max(0, Math.min(filtered.length - 1, overlay.index || 0))];
+  const actionHint = selEntry && selEntry.kind !== 'auto' && !selEntry.configured ? 'Enter connect' : 'Enter select';
+  const hint = P.fg(theme.textFaint, truncate(`${filtered.length} model${filtered.length === 1 ? '' : 's'} · ↑↓ move · ${actionHint} · Ctrl+R refresh · Esc close`, innerW));
+  const rightRaw = overlay.query ? `search: ${overlay.query}` : 'type to search';
+  const right = (overlay.query ? P.fg(theme.accent, 'search: ' + sanitizeTerminal(overlay.query)) : P.fg(theme.textFaint, rightRaw)) + (P.level > 0 ? P.style(' ', { inverse: true }) : P.fg(theme.accent, '▏'));
+  const lines = [...listLines, hint, ...statusLines];
+  return boxModal({ width: modalW, title: 'Models', rightText: right, lines, P, theme, glyphs, borderColor: theme.accent });
+}
+
+function renderLoginOverlay(state, overlay, { width, height, P, theme, glyphs, now }) {
+  const modalW = Math.max(46, Math.min(width - 4, 78));
+  const innerW = modalW - 4;
+  const g = glyphs;
+  const provider = overlay.provider;
+  const tierOf = overlay.tierLabel || '';
+
+  if (overlay.stage === 'pick') {
+    const list = overlay.providers || [];
+    const noteRows = wrapAnsi(P.fg(theme.textDim, 'Pick a provider to connect. Keys are stored only on this machine (~/.config/fusecode/auth.json, chmod 600).'), innerW);
+    const maxList = Math.max(2, height - 5 - noteRows.length);
+    const sel = Math.max(0, Math.min(list.length - 1, overlay.index || 0));
+    let start = 0;
+    if (list.length > maxList) start = Math.max(0, Math.min(list.length - maxList, sel - maxList + 1));
+    const shown = list.slice(start, start + maxList);
+    const lines = [...noteRows, ''];
+    const nameW = Math.min(22, Math.max(12, ...list.map((p) => p.name.length)) + 1);
+    shown.forEach((p, i) => {
+      const idx = start + i;
+      const selected = idx === sel;
+      const dot = p.state === 'connected' ? P.fg(theme.green, g.bullet) : P.fg(theme.textFaint, g.circle);
+      const ptr = selected ? P.fg(theme.accent, g.pointer) + ' ' : '  ';
+      const name = P.fg(selected ? theme.accentHi : p.state === 'connected' ? theme.text : theme.textDim, p.name.padEnd(nameW), { bold: selected });
+      const tier = P.fg(p.state === 'connected' ? theme.green : theme.textFaint, truncate(p.state === 'connected' ? `connected · ${p.sourceLabel}` : p.tierLabel, Math.max(8, innerW - 2 - nameW - 3)));
+      lines.push(ptr + dot + ' ' + name + ' ' + tier);
+    });
+    lines.push('');
+    lines.push(P.fg(theme.textFaint, '↑↓ move · Enter connect · Esc close'));
+    const right = P.fg(theme.textFaint, `${sel + 1}/${list.length}`);
+    return boxModal({ width: modalW, title: 'Connect a provider', rightText: right, lines, P, theme, glyphs, borderColor: theme.accent });
+  }
+
+  // key / account / checking
+  const lines = [];
+  const tierText = tierOf ? P.fg(theme.textFaint, tierOf) : '';
+  const note = sanitizeTerminal(provider?.freeNote || '');
+  if (note) {
+    const noteRows = wrapAnsi(P.fg(theme.textDim, note), innerW);
+    lines.push(...noteRows.slice(0, 4));
+    if (noteRows.length > 4) lines[lines.length - 1] = P.fg(theme.textDim, truncate(noteRows[3] + '…', innerW));
+  }
+  if (provider?.keysUrl) lines.push(P.fg(theme.textFaint, 'Get a key: ') + P.fg(theme.blue, provider.keysUrl));
+  if (overlay.stage === 'account' && provider?.needsAccountId) {
+    lines.push(P.fg(theme.textFaint, `Find your Account ID in the Cloudflare dashboard (env ${provider.accountIdEnv || 'CLOUDFLARE_ACCOUNT_ID'}).`));
+  }
+  lines.push('');
+  const maxInputW = Math.max(10, innerW - 6);
+  const value = overlay.stage === 'account' ? overlay.inputs.accountId : overlay.inputs.key;
+  const masked = overlay.stage === 'account' ? value : '•'.repeat(value.length);
+  const shownVal = masked.length > maxInputW ? masked.slice(-maxInputW) : masked;
+  const label = overlay.stage === 'account' ? 'Account ID' : 'API key';
+  lines.push(P.fg(theme.textFaint, label + (overlay.stage === 'key' ? ' (hidden)' : '')));
+  const cur = P.level > 0 ? P.style(' ', { inverse: true }) : P.fg(theme.accent, '▏');
+  lines.push(P.fg(theme.accent, g.pointer) + ' ' + P.fg(theme.text, shownVal) + (overlay.busy ? '' : cur));
+  if (overlay.busy) {
+    lines.push(`${P.fg(theme.accent, spinnerGlyph(glyphs, now))} ${P.fg(theme.textDim, `Checking with ${provider?.name || 'provider'}…`)}`);
+  } else if (overlay.error) {
+    for (const row of wrapAnsi(sanitizeTerminal(overlay.error), innerW - 2).slice(0, 4)) lines.push(P.fg(theme.red, `${g.cross} `) + P.fg(theme.red, row));
+  } else {
+    lines.push('');
+  }
+  lines.push(P.fg(theme.textFaint, overlay.stage === 'account' ? 'Enter verify & save · Esc back' : 'Input hidden · Enter verify & save · Esc back'));
+  const right = tierText || P.fg(theme.textFaint, overlay.stage === 'account' ? 'step 2 of 2' : provider?.needsAccountId ? 'step 1 of 2' : '');
+  return boxModal({ width: modalW, title: `Connect ${provider?.name || 'provider'}`, rightText: right, lines, P, theme, glyphs, borderColor: theme.accent });
+}
+
+function stylePreviewLine(E, theme, line) {
+  const text = sanitizeTerminal(line.text);
+  switch (line.type) {
+    case 'add':
+      return E.fg(theme.green, text);
+    case 'del':
+      return E.fg(theme.red, text);
+    case 'ctx':
+      return E.fg(theme.textDim, text);
+    case 'info':
+      return E.fg(theme.blue, text);
+    case 'cmd':
+      return E.fg(theme.accent, text, { bold: true });
+    default:
+      return E.fg(theme.text, text);
+  }
+}
+
+function renderApprovalOverlay(state, overlay, { width, height, P, theme, glyphs }) {
+  const modalW = Math.max(46, Math.min(width - 4, 84));
+  const innerW = modalW - 4;
+  const g = glyphs;
+  const req = overlay.request || {};
+  const pv = req.preview || { title: req.tool || 'tool', target: '', lines: [], additions: 0, deletions: 0 };
+  const risky = req.risk === 'risky';
+
+  const headerRows = wrapAnsi(
+    `${P.fg(risky ? theme.yellow : theme.accent, g.brand)} ${P.fg(theme.text, sanitizeTerminal(pv.title || 'Action'), { bold: true })}${pv.target ? '  ' + P.fg(theme.textDim, sanitizeTerminal(pv.target)) : ''}${pv.meta ? '  ' + P.fg(theme.textFaint, sanitizeTerminal(pv.meta)) : ''}`,
+    innerW,
+  );
+  const previewRows = [];
+  for (const line of pv.lines || []) {
+    const styled = stylePreviewLine(P, theme, line);
+    for (const row of wrapAnsi(styled, Math.max(8, innerW - 2))) previewRows.push('  ' + row);
+  }
+  if (pv.truncated) previewRows.push('  ' + P.fg(theme.textFaint, '… preview truncated'));
+
+  const tailRows = [];
+  if (req.warning) {
+    const w = wrapAnsi(P.fg(theme.red, '! ', { bold: true }) + P.fg(theme.yellow, sanitizeTerminal(req.warning), { bold: true }), innerW);
+    tailRows.push(...w);
+  }
+  if (req.reason) {
+    tailRows.push(...wrapAnsi(P.fg(theme.textDim, sanitizeTerminal(req.reason)), innerW));
+  }
+
+  // Reserve space for buttons + hint + borders.
+  const fixedRows = headerRows.length + 1 + (tailRows.length ? tailRows.length + 1 : 0) + 1 + 1;
+  const previewBudget = Math.max(1, height - 2 - fixedRows);
+  let shownPreview = previewRows;
+  if (previewRows.length > previewBudget) {
+    if (previewBudget <= 1) shownPreview = previewRows.slice(0, 1);
+    else shownPreview = [...previewRows.slice(0, previewBudget - 1), '  ' + P.fg(theme.textFaint, `… ${previewBudget > 0 ? previewRows.length - previewBudget + 1 : 0} more lines hidden`)];
+  }
+
+  const options = [{ key: 'once', label: 'Allow once', short: 'Once', color: theme.green }];
+  if (req.allowSession !== false) options.push({ key: 'session', label: 'Allow this session', short: 'Session', color: theme.blue });
+  options.push({ key: 'deny', label: 'Deny', short: 'Deny', color: theme.red });
+  const sel = Math.max(0, Math.min(options.length - 1, overlay.selected || 0));
+  const chip = (opt, i) => {
+    if (i === sel) return P.style(` ${opt.label} `, { fg: DARK, bg: opt.color, bold: true });
+    return P.style(` ${opt.label} `, { fg: theme.textDim, bg: theme.panelAlt });
+  };
+  let buttons = options.map(chip).join(' ');
+  if (stringWidth(buttons) > innerW) {
+    const shortChips = options.map((o, i) => (i === sel ? P.style(` ${o.short} `, { fg: DARK, bg: o.color, bold: true }) : P.style(` ${o.short} `, { fg: theme.textDim, bg: theme.panelAlt })));
+    buttons = shortChips.join(' ');
+    if (stringWidth(buttons) > innerW) buttons = options.map((o, i) => (i === sel ? P.fg(o.color, `${g.pointer} ${o.label}`, { bold: true }) : P.fg(theme.textDim, `  ${o.label}`))).join('\n');
+  }
+  const buttonLines = buttons.includes('\n') ? buttons.split('\n') : [buttons];
+  const hint = P.fg(theme.textFaint, truncate('←→ choose · Enter confirm · 1/2/3 quick pick · Esc deny', innerW));
+
+  const lines = [...headerRows, ...(shownPreview.length ? shownPreview : []), '', ...tailRows, ...(tailRows.length ? [''] : []), ...buttonLines, hint];
+  const borderColor = risky ? theme.yellow : theme.accent;
+  const rightText = risky ? P.fg(theme.red, ' RISKY ', { bold: true }) : '';
+  return boxModal({ width: modalW, title: 'Permission needed', rightText, lines, P, theme, glyphs, borderColor, titleColor: risky ? theme.yellow : theme.accentHi });
+}
+
+function renderHelpOverlay(state, overlay, { width, height, P, theme, glyphs }) {
+  const modalW = Math.max(48, Math.min(width - 4, 88));
+  const innerW = modalW - 4;
+  const g = glyphs;
+  const rows = [];
+  const push = (line) => rows.push(...wrapAnsi(line, innerW));
+  const sec = (s) => {
+    if (rows.length) rows.push('');
+    rows.push(P.fg(theme.accent, s, { bold: true }));
+  };
+  const row = (k, d) => push('  ' + P.fg(theme.text, k.padEnd(20)) + P.fg(theme.textDim, d));
+
+  sec('Keyboard');
+  row('Enter', 'Send message');
+  row('Ctrl+J / Alt+Enter', 'Insert a new line');
+  row('Shift+Tab', 'Cycle mode: Plan → Ask → Auto');
+  row('Esc', 'Cancel a run · close overlay · clear input');
+  row('Ctrl+C', 'Cancel a run, or press twice to quit');
+  row('PgUp / PgDn · wheel', 'Scroll the transcript');
+  row('Ctrl+O', 'Expand or collapse tool output');
+  row('Ctrl+T', 'Expand or collapse model reasoning');
+  row('Up / Down', 'Browse prompt history');
+  row('Ctrl+L', 'Redraw the screen');
+
+  sec('Slash commands');
+  const cW = Math.min(24, Math.max(...TUI_COMMANDS.map((c) => c.name.length + (c.args ? c.args.length + 1 : 0))) + 1);
+  for (const c of TUI_COMMANDS) {
+    push('  ' + P.fg(theme.accent, `/${c.name}${c.args ? ' ' + c.args : ''}`.padEnd(cW)) + ' ' + P.fg(theme.textDim, c.desc));
+  }
+
+  sec('Permission modes');
+  push(`  ${P.fg(theme.blue, 'PLAN', { bold: true })}   Read-only: explore and plan. Files and commands are blocked.`);
+  push(`  ${P.fg(theme.accent, 'ASK', { bold: true })}    Reads run freely. Every edit and command asks first.`);
+  push(`  ${P.fg(theme.green, 'AUTO', { bold: true })}   Edits and normal commands run automatically. Risky commands still ask.`);
+
+  sec('How Fuse works');
+  push(`  ${g.bulletList} Auto model tries each connected provider's recommended model in autoOrder and fails over on rate limits, auth errors, 402s, outages or missing models.`);
+  push(`  ${g.bulletList} Risky commands (sudo, rm -r, force-push, curl | sh, publishing, ...) always require approval, even in Auto mode. Catastrophic commands are blocked outright.`);
+  push(`  ${g.bulletList} Reading files outside this folder or credential-like files (.env, private keys, auth.json) requires approval.`);
+  push(`  ${g.bulletList} Project instructions are loaded from FUSE.md, AGENTS.md or .fusecode/instructions.md and sent with every prompt.`);
+  push(`  ${g.bulletList} Sessions are saved locally under ~/.local/share/fusecode/sessions. Resume with /resume or \`fuse --resume\`.`);
+
+  const visible = Math.max(3, height - 3);
+  const maxScroll = Math.max(0, rows.length - visible);
+  const scroll = Math.max(0, Math.min(maxScroll, overlay.scroll || 0));
+  const shown = rows.slice(scroll, scroll + visible);
+  const right = P.fg(theme.textFaint, `${scroll + 1}-${scroll + shown.length} of ${rows.length}`);
+  const hint = P.fg(theme.textFaint, '↑↓ / PgUp / PgDn scroll · Esc close');
+  return boxModal({ width: modalW, title: 'Help', rightText: right, lines: [...shown, hint], P, theme, glyphs, borderColor: theme.accent });
+}
+
+function renderSessionsOverlay(state, overlay, { width, height, P, theme, glyphs }) {
+  const modalW = Math.max(46, Math.min(width - 4, 86));
+  const innerW = modalW - 4;
+  const list = overlay.list || [];
+  const lines = [];
+  if (!list.length) {
+    lines.push(P.fg(theme.textFaint, 'No saved sessions in this folder yet.'));
+  } else {
+    const g = glyphs;
+    const maxList = Math.max(3, height - 4);
+    const sel = Math.max(0, Math.min(list.length - 1, overlay.index || 0));
+    let start = 0;
+    if (list.length > maxList) start = Math.max(0, Math.min(list.length - maxList, sel - maxList + 1));
+    const shown = list.slice(start, start + maxList);
+    const whenW = 9;
+    const msgW = 7;
+    const modelW = Math.min(24, Math.max(...list.map((s) => String(s.model || '').length)) + 1);
+    const titleW = Math.max(12, innerW - 2 - 2 - whenW - 2 - msgW - 2 - modelW - 2);
+    shown.forEach((s, i) => {
+      const idx = start + i;
+      const selected = idx === sel;
+      const ptr = selected ? P.fg(theme.accent, g.pointer) + ' ' : '  ';
+      const title = P.fg(selected ? theme.accentHi : theme.text, truncate(sanitizeTerminal(s.title || 'Untitled'), titleW).padEnd(titleW), { bold: selected });
+      const when = P.fg(theme.textFaint, relativeTime(s.updatedAt).padStart(whenW));
+      const msgs = P.fg(theme.textFaint, `${s.messageCount} msg`.padEnd(msgW));
+      const model = P.fg(theme.textFaint, truncate(s.model || 'auto', modelW));
+      lines.push(`${ptr}${title}  ${when}  ${msgs}  ${model}`);
+    });
+  }
+  lines.push('');
+  lines.push(P.fg(theme.textFaint, '↑↓ move · Enter resume · Esc close'));
+  const right = P.fg(theme.textFaint, list.length ? `${Math.min(list.length, (overlay.index || 0) + 1)}/${list.length}` : '');
+  return boxModal({ width: modalW, title: 'Resume a session', rightText: right, lines, P, theme, glyphs, borderColor: theme.accent });
+}
+
+export function renderOverlay(state, overlay, opts) {
+  switch (overlay.type) {
+    case 'model':
+      return renderModelOverlay(state, overlay, opts);
+    case 'login':
+      return renderLoginOverlay(state, overlay, opts);
+    case 'approval':
+      return renderApprovalOverlay(state, overlay, opts);
+    case 'help':
+      return renderHelpOverlay(state, overlay, opts);
+    case 'sessions':
+      return renderSessionsOverlay(state, overlay, opts);
+    default:
+      return [];
+  }
+}
+
+// ===========================================================================
+// Frame
+// ===========================================================================
+
+/** Render the complete TUI frame as a string of exactly `height` lines of width cells. */
+export function renderFrame(state, { width, height, P, theme = THEME, glyphs = getGlyphs(state.config), now = Date.now() }) {
+  if (width < 44 || height < 12) {
+    const msg = width < 44 ? 'Terminal too narrow (min 44 cols)' : 'Terminal too short (min 12 rows)';
+    const lines = ['', `  ${glyphs.brand} FUSE`, '', '  ' + msg, '', '  Resize the window or press Ctrl+C twice to quit.'];
+    while (lines.length < height) lines.push('');
+    return lines.slice(0, height).map((l) => fit(l, width)).join('\r\n');
+  }
+  const header = renderHeader(state, width, P, theme, glyphs);
+  const footer = renderFooter(state, width, P, theme, glyphs);
+  const contentW = Math.max(28, Math.min(width - 4, 112));
+  const marginL = Math.max(2, Math.floor((width - contentW) / 2));
+  const composer = computeComposer(state, contentW, P, theme, glyphs);
+  const bodyH = Math.max(1, height - 1 - 1 - composer.height);
+
+  // Base body.
+  let base = [];
+  const hasItems = (state.items && state.items.length > 0) || state.compacting;
+  if (!hasItems) {
+    if (!state.overlay) {
+      const homeLines = renderHome(state, contentW, bodyH, { P, theme, glyphs });
+      base = homeLines.map((l) => (l ? ' '.repeat(marginL) + l : ''));
+    }
+  } else {
+    const all = renderTranscript(state, contentW, { P, theme, glyphs, now });
+    let start;
+    const maxScroll = Math.max(0, all.length - bodyH);
+    state.scroll = Math.max(0, Math.min(maxScroll, state.scroll || 0));
+    if (all.length <= bodyH) start = 0;
+    else start = Math.max(0, all.length - bodyH - state.scroll);
+    const visible = all.slice(start, start + bodyH);
+    base = visible.map((l) => (l ? ' '.repeat(marginL) + l : ''));
+  }
+  // Normalize base body to exact body height and full width.
+  const body = [];
+  for (let i = 0; i < bodyH; i++) body.push(fit(base[i] || '', width));
+
+  let overlayLines = [];
+  if (state.overlay) {
+    overlayLines = renderOverlay(state, state.overlay, { width, height: bodyH, P, theme, glyphs, now });
+    if (overlayLines.length) {
+      const mw = Math.max(...overlayLines.map((l) => stringWidth(l)));
+      const mh = overlayLines.length;
+      const top = Math.max(0, Math.floor((bodyH - mh) / 2));
+      const left = Math.max(0, Math.floor((width - mw) / 2));
+      for (let i = 0; i < overlayLines.length && top + i < bodyH; i++) {
+        body[top + i] = fit(' '.repeat(left) + overlayLines[i], width);
+      }
+    }
+  }
+
+  const compLines = composer.lines.map((l) => fit((l ? ' '.repeat(marginL) + l : ''), width));
+  const lines = [];
+  lines.push(fit(header, width));
+  lines.push(...body);
+  lines.push(...compLines);
+  lines.push(fit(footer, width));
+  // Guarantee exact height.
+  while (lines.length < height) lines.push(' '.repeat(width));
+  return lines.slice(0, height).join('\r\n');
+}
+
+export { fit, wrapStyled, shortPath, getGlyphs };

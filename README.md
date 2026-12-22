@@ -1,0 +1,330 @@
+# FuseCode
+
+**Every free model. One coding agent.**
+
+`fuse` is a zero-dependency AI coding CLI for your terminal. It fuses the free tiers of OpenRouter, Google Gemini, Groq, Cerebras, SambaNova, Cohere, NVIDIA NIM and Cloudflare Workers AI — plus local models through Ollama or LM Studio and any OpenAI-compatible endpoint — into **one coding agent** that reads, edits, searches, runs commands, verifies its work and fails over automatically when a free quota runs out. Mistral is a first-class provider too if you have API access.
+
+```text
+$ fuse login openrouter        # or groq, gemini, ollama, mistral, ...
+$ fuse                         # interactive TUI in the current folder
+$ fuse "add tests for the auth middleware and run them"
+```
+
+![FuseCode home screen](docs/screenshot-home.png)
+
+## Why FuseCode
+
+- **Free-first router with real failover.** `auto` mode picks each connected provider's recommended model in your `autoOrder`. On a rate limit, auth error, HTTP 402, outage, missing model or unsupported feature it moves to the next provider — even mid-conversation, between steps. Transient errors on the last remaining provider are retried.
+- **A real coding agent.** Seven tools cover reading, writing, exact edits, directory listing, globbing, grep and shell commands. It reads before editing, runs tests, iterates on failures and summarises what changed.
+- **A TUI you will actually enjoy.** Truecolor ember theme, live Markdown with syntax-highlighted code blocks and tables, streaming reasoning, compact tool cards, searchable model picker, diff previews before edits, approval modal, provider setup inside the app, slash commands and saved sessions.
+- **Explicit permissions, safe defaults.** Three modes — **Plan**, **Ask**, **Auto**. Risky commands (`sudo`, `rm -r`, `git push --force`, `curl | sh`, publishes, …) always ask; catastrophic commands (`rm -rf /`, `mkfs`, disk overwrites, fork bombs, shutdown) are blocked outright. Files outside the workspace and credential-like files (`.env`, private keys, `auth.json`) need approval even in Auto mode.
+- **Multi-provider, one protocol.** Every provider speaks OpenAI-compatible Chat Completions, so one small client covers all of them. Live `/models` catalogs are refreshed and cached for 12 hours; OpenRouter's free, tool-capable list is fetched live.
+- **Zero runtime dependencies.** Plain Node.js ESM (20+). No build step, no SDK bloat, fast startup. MIT licensed.
+- **Yours locally.** Keys live in `~/.config/fusecode/auth.json` (`0600`), sessions in `~/.local/share/fusecode/sessions`. Nothing is sent anywhere except the provider you choose.
+
+| Chat, tools & Markdown | Permission previews |
+| --- | --- |
+| ![Chat screenshot](docs/screenshot-chat.png) | ![Approval screenshot](docs/screenshot-approval.png) |
+
+![Model picker](docs/screenshot-models.png)
+
+## Install
+
+Requirements: **Node.js 20 or newer** and a POSIX shell (Linux, macOS, WSL). Git is optional.
+
+```bash
+cd ~/Projects/fusecode
+npm link                 # puts `fuse` on your PATH
+# or: npm install -g .
+# or run without installing: node bin/fuse.js --help
+```
+
+Then connect at least one provider. No provider account? [Ollama](https://ollama.com) is completely free and local:
+
+```bash
+ollama serve & ollama pull qwen3-coder
+fuse login ollama
+fuse
+```
+
+Or connect a hosted free tier (in the TUI you can just type `/login`):
+
+```bash
+fuse login openrouter    # one key, many free :free tool-capable models
+fuse login groq          # free tier: gpt-oss-120b, gpt-oss-20b, qwen3.8-27b
+fuse login gemini        # free tier; daily quotas are small on Flash models
+fuse login mistral       # supported; API usage needs a paid plan/credits (see below)
+```
+
+`fuse login` hides your key while you type, validates it against the provider, and stores it locally with `0600` permissions. You can also skip stored keys and use environment variables (see [Providers](#providers)).
+
+## Providers (as of December 2026)
+
+Free tiers change constantly. FuseCode refreshes live catalogs at runtime and labels model access in the UI, but **always verify current limits with the provider** before relying on them. GitHub Models was retired on 30 July 2026 and is intentionally not included.
+
+| Provider | Access | Env var(s) | Signup / keys | Notes |
+| --- | --- | --- | --- | --- |
+| **OpenRouter** | Free models (`:free`) | `OPENROUTER_API_KEY` | <https://openrouter.ai/settings/keys> | One key, ~15 free tool-capable models at time of writing (GLM 5.3, Nemotron 3, Gemma 4, …). Fuse fetches the live free list and filters to tool-capable chat models. |
+| **Google Gemini** | Free tier | `GEMINI_API_KEY`, `GOOGLE_API_KEY` | <https://aistudio.google.com/apikey> | OpenAI-compatible endpoint. Strong agentic models, but free daily quotas are tight (Flash models around 20 requests/day). |
+| **Groq** | Free tier | `GROQ_API_KEY` | <https://console.groq.com/keys> | Very fast. Free plan covers `openai/gpt-oss-120b`, `openai/gpt-oss-20b` and `qwen/qwen3.8-27b` with daily token limits (~200K tokens/day, 1,000 requests/day). |
+| **Cerebras** | Free tier / trial | `CEREBRAS_API_KEY` | <https://cloud.cerebras.ai/> | Extremely fast inference, generous daily token limits with tight per-minute caps; account terms vary. |
+| **SambaNova** | Free tier | `SAMBANOVA_API_KEY` | <https://cloud.sambanova.ai/apis> | Fast open-weight models, small developer free tier (~20 requests/day per model). Good failover. |
+| **Mistral AI** | Free mode / paid API | `MISTRAL_API_KEY` | <https://console.mistral.ai/api-keys> | **Fully supported**, including Mistral 5 Flash/Nano. Mistral's Free mode covers its own apps; API requests may require a paid plan or credits (Mistral documents HTTP 402 on Free mode as of Dec 2026). Auto mode puts free-API providers first. |
+| **Cohere** | Free trial key | `COHERE_API_KEY`, `CO_API_KEY` | <https://dashboard.cohere.com/api-keys> | Trial keys are free but rate-limited with a monthly call cap. Command models are good at tool use. |
+| **NVIDIA NIM** | Free developer credits | `NVIDIA_API_KEY`, `NGC_API_KEY` | <https://build.nvidia.com/> | Hosted open models with free developer credits; large, changing catalog (refreshed live). |
+| **Cloudflare Workers AI** | Free daily allocation | `CLOUDFLARE_API_TOKEN` + `CLOUDFLARE_ACCOUNT_ID` | <https://dash.cloudflare.com/profile/api-tokens> | Token needs Workers AI access. `fuse login cloudflare` asks for the token and Account ID (or use env vars / `--account-id`). |
+| **Ollama** | Local · unlimited · private | none | <https://ollama.com> | No key, no rate limits. Tool calling depends on the model — Qwen3 Coder, Devstral, GPT-OSS and Llama 3.3 are good picks. |
+| **LM Studio** | Local · unlimited · private | none | <https://lmstudio.ai> | Start the local server on port 1234 and load a tool-capable model. |
+| **Anything OpenAI-compatible** | Custom | your choice | — | Add a custom provider in `config.json` (see below). |
+
+Mistral-specific note: your Mistral key stays valid and usable the moment you have API credits or a plan that includes API usage. FuseCode saves a Mistral key even when validation returns HTTP 402 and warns you clearly instead of pretending the free tier exists.
+
+## Using the TUI
+
+Run `fuse` in any folder. The header shows your workspace, permission mode, current model and context usage. The composer at the bottom accepts normal prompts and slash commands.
+
+### Permission modes
+
+Cycle with **Shift+Tab** or use `/mode`:
+
+| Mode | Reads | Edits | Normal commands | Risky commands | Outside workspace / secrets |
+| --- | --- | --- | --- | --- | --- |
+| **Plan** | automatic (inside workspace) | blocked | blocked | blocked | reads ask |
+| **Ask** (default) | automatic (inside workspace) | ask | ask | ask + warning | ask |
+| **Auto** | automatic | automatic | automatic | ask + warning | ask |
+
+Click-free approval modal: **←/→** choose, **Enter** confirm, **1/2/3** quick pick, **y** allow once, **a** allow this session, **Esc** deny, **Ctrl+C** deny and cancel the run. "Allow this session" covers the same file, exact command, or that folder (for outside-workspace access). `--allow-outside` / `permissions.allowOutsideWorkspace: true` skips outside-workspace prompts; credential files still ask.
+
+### Keyboard
+
+| Key | Action |
+| --- | --- |
+| `Enter` | Send message / confirm overlay / select model |
+| `Ctrl+J` or `Alt+Enter` | Insert a newline (multi-line prompts, pasted code) |
+| `Shift+Tab` | Cycle mode: Plan → Ask → Auto |
+| `Tab` | Complete the highlighted slash command (otherwise inserts spaces) |
+| `Esc` | Cancel a running agent · close overlay · clear input · jump to bottom of transcript |
+| `Ctrl+C` | Cancel a run; clears non-empty input; press twice (or `Ctrl+D` on empty input) to quit |
+| `PgUp` / `PgDn`, mouse wheel | Scroll the transcript |
+| `↑` / `↓` | Prompt history (or move through menus) |
+| `Ctrl+O` | Expand/collapse tool output and diffs |
+| `Ctrl+T` | Expand/collapse model reasoning |
+| `Ctrl+L` | Force a full redraw |
+| `Ctrl+R` | Refresh live catalogs inside the model picker |
+| `Ctrl+U`, `Ctrl+W`, `Ctrl+A/E`, `Ctrl+K`, word keys | Standard line editing (also works in overlays) |
+
+Bracketed paste is supported, including multi-line pastes into the composer.
+
+### Slash commands
+
+| Command | What it does |
+| --- | --- |
+| `/help` | Scrollable help: keys, commands, modes, internals |
+| `/model [spec]` | Open the searchable model picker, or set e.g. `/model groq/openai/gpt-oss-120b`, `/model auto`, `/model mistral/mistral-5-flash` |
+| `/login [provider]` | Connect a provider inside the TUI (hidden input, live key validation, optional Account ID step) |
+| `/logout [provider]` | Remove a stored key (environment variables are not touched) |
+| `/mode [ask\|auto\|plan]` | Change mode; no argument cycles |
+| `/new` (alias `/clear`) | Fresh session |
+| `/resume [id]` | Open the session picker for this folder, or resume by id/prefix |
+| `/sessions` | Open the session picker |
+| `/compact` | Summarise the conversation with the current model, save the summary in the session and clear old messages to free context |
+| `/init` | Ask the agent to inspect the repo and create `FUSE.md` |
+| `/export [file]` | Save the conversation as Markdown (default `fuse-<session-id>.md`) |
+| `/add-dir <path>` | Grant tools access to another folder for this session |
+| `/providers` | Provider status and setup hints |
+| `/status` | Session, model, mode, access roots, context, usage |
+| `/verbose` / `/think` | Toggle expanded tool output / reasoning |
+| `/quit` (alias `/exit`) | Exit |
+
+### Overlays
+
+- **Model picker** — `auto` first, then connected providers, then not-connected providers (with their curated/live free models). Type to filter by provider, model name, tag, `free`, or `needs key`; selecting an unconnected model takes you straight to its login modal and then activates it.
+- **Login** — pick a provider or go directly to its key screen, paste the hidden key, optional Account ID for Cloudflare, validate, save, refresh that provider's catalog.
+- **Approval** — title, target and metadata, unified diff or command preview, risk warning, reason, and three actions. Diffs show hunk headers, context, additions and deletions; new files show `+` lines.
+- **Sessions** — scrollable list of this folder's saved sessions with relative time, message count and model.
+- **Help** — scrollable reference.
+
+### Tools
+
+| Tool | Behaviour |
+| --- | --- |
+| `read_file` | Numbered text lines; `offset`/`limit` paging; refuses binaries and files over 10 MB |
+| `write_file` | Create or overwrite; creates parent folders; reports `+adds −dels`; unchanged writes are no-ops |
+| `edit_file` | Exact `old_string` → `new_string`; must be unique unless `replace_all`; CRLF files handled; read-before-edit encouraged in the prompt |
+| `list_dir` | Tree of names/sizes up to depth 3, skipping VCS/dependency/build folders and `.gitignore` entries |
+| `glob` | `**`, `*`, `?`, `{a,b}`, `[abc]`; respects `.gitignore` and default ignores; optional hidden files |
+| `grep` | Regex or literal search with line numbers, optional file glob, case-insensitivity and context lines; skips binaries, huge files and credential files |
+| `run_command` | `bash -c` (or `sh`, `cmd` on Windows) with closed stdin, 120s default timeout (max 600s), streamed output, capped buffers, and whole-process-group termination on timeout/cancel |
+
+Tool output and command results are capped before being sent back to the model. Old tool outputs are trimmed when a conversation approaches the model's context window (the UI footer shows live context usage). `FUSE.md`, `AGENTS.md` or `.fusecode/instructions.md` is loaded into the system prompt; `FUSE.md` wins when several exist.
+
+### Safety model
+
+- Catastrophic commands are **always blocked**, even in Auto or if the model asks twice: recursive deletes of `/`, `/home`, `/home/<user>`, `~`, `$HOME`, `/etc` and similar top-level paths; `mkfs`; `wipefs`; `dd`/`shred`/redirection to block devices; recursive `chmod`/`chown` on system paths; shutdown/reboot; fork bombs.
+- Risky commands ask in every mode: `sudo`/`doas`, `rm -r`, other `dd`/`shred`, `kill -9`/`pkill`/`killall`, `git push --force`, `git reset --hard`, `git clean -f`, `find -delete`, package publishes, `terraform destroy`, `kubectl delete`, Docker prune, `curl|wget … | sh`.
+- Credential-like files (`.env*`, `id_rsa*`, `*.pem`, `*.key`, `.npmrc`, `.netrc`, `.ssh/`, `.aws/`, `.kube/config`, `.docker/config.json`, `service-account*.json`, `fusecode/auth.json`) always need approval before an agent reads them. `.env.example`-style templates are exempt. `grep`/`glob` skip these files during directory walks.
+- Path containment is checked on **canonical (symlink-resolved) paths**, including for files that do not exist yet, so a symlink cannot silently escape the workspace.
+- API keys are redacted from provider error messages. Terminal control sequences from model output, files, command output and session titles are stripped before rendering.
+- **Important:** permissions are an approval layer, not an OS sandbox. Approved tools run as your user with your full environment. Use a container, VM or dedicated user for untrusted repositories.
+
+## One-shot / print mode
+
+```bash
+fuse "explain the retry logic in src/api.js"                  # plain prompt
+fuse --plan "map out how auth works here"                    # read-only
+fuse --auto "fix the failing tests"                          # edits + normal commands auto
+fuse run --json --auto "add a docstring to every exported function" > events.ndjson
+echo "summarise README.md" | fuse --auto                     # prompt from stdin
+fuse -c "now add tests for that"                             # continue latest session here
+fuse --resume ses_abc123 "what did we change?"               # resume a specific session
+fuse -m mistral/mistral-5-flash "review my error handling"
+```
+
+- If stdout is a TTY, FuseCode renders the answer as coloured Markdown and shows a spinner and tool lines on stderr. When piped, raw Markdown streams to stdout (tool errors and warnings go to stderr), so `fuse "…" > answer.md` just works.
+- `--json` emits newline-delimited events: `request_start`, `reasoning_delta`, `text_delta`, `tool_start`, `tool_output`, `tool_end`, `request_end`, `assistant_done`, `notice`, `error`, `done`.
+- In non-interactive mode there is nobody to approve tool calls. Use `--auto` (or `--mode auto`) for normal edits/commands; in Ask mode mutations are denied with a message to the model. Plan mode stays read-only. `--mode`/`--auto` are one-run overrides; `fuse config set mode auto` persists a default.
+- Exit codes: `0` success, `1` failed, `2` usage/config error, `130` cancelled.
+
+### CLI reference
+
+| Command | Description |
+| --- | --- |
+| `fuse` | Interactive TUI in the current folder |
+| `fuse "prompt..."` / `fuse run [...]` | One-shot answer with tools (`--json` for NDJSON) |
+| `fuse models [--all] [--provider id] [--limit n] [--refresh] [--json]` | Model listing; live-refreshes catalogs; `--limit 0` shows everything |
+| `fuse providers [--refresh] [--json]` | Provider states, credential sources, free notes, signup links |
+| `fuse login [provider] [--key key] [--account-id id] [--skip-validate]` | Connect a provider; interactive picker when run in a TTY with no argument |
+| `fuse logout <provider>` | Remove a stored key |
+| `fuse config [list\|get <key>\|set <key> <value>\|path]` | Inspect or change configuration |
+| `fuse sessions [list\|show <id>\|rm <id>] [--here] [--json]` | Manage saved sessions |
+| `fuse doctor [--json]` | Check Node, folders, permissions, shell/git/PATH and every provider/key |
+| `fuse resume [id]` | Open the TUI with a session (latest in this folder if omitted) |
+| `fuse help` / `fuse --version` | Help / version |
+
+Common options: `-m, --model <spec>`, `--mode <ask|auto|plan>`, `--auto`, `--ask`, `--plan`, `-C, --cwd <dir>`, `--allow-outside`, `-c, --continue`, `--resume [id]`, `--session <id>`, `--max-steps <n>`, `--json`, `--no-color`, `--ascii`, `-q/--quiet`, `-v/--verbose`, `--no-tui`, `--no-fallback`.
+
+## Model routing
+
+```jsonc
+// config.json (excerpt)
+{
+  "model": "auto",
+  "autoOrder": ["openrouter", "gemini", "groq", "cerebras", "sambanova", "mistral", "cohere", "nvidia", "cloudflare", "lmstudio", "ollama"]
+}
+```
+
+- **`auto`** builds a chain from `autoOrder` (custom providers not listed are appended) and skips anything not connected. For each provider it takes the recommended model — `openrouter/free` for OpenRouter, the locally best-looking coding model for Ollama/LM Studio, otherwise the first curated/live recommended model. It tries candidates in order until one succeeds. On success, that model stays first for the next step of the same turn.
+- **Explicit `provider/model`** starts with that model, then (unless `"fallback": false` or `--no-fallback`) continues through the auto chain to other providers. If the explicit provider isn't connected, FuseCode tells you and falls back if it can; with fallback disabled it returns an actionable error (`fuse login …`).
+- **Retries:** when no other candidate remains, HTTP 429 / 5xx errors are retried up to two times (honouring small `Retry-After` values) if nothing has streamed yet.
+- **Streaming fallbacks:** if a provider fails mid-stream, partial text is discarded, the next provider is tried and the UI is reset cleanly.
+- **Compatibility:** requests start with `stream_options: {include_usage: true}` and `temperature`; if a provider rejects either field with HTTP 400, FuseCode automatically retries without it. Non-streaming JSON responses and legacy `function_call` payloads are also handled. Token usage is estimated when providers omit it.
+- **Context trimming:** per-candidate context limits come from live model metadata. Before sending, older tool outputs are shortened and, if still needed, the oldest message groups are dropped without ever orphaning a tool result. Use `/compact` for a summarised reset that keeps long-term context.
+- **Reasoning models:** reasoning text from `reasoning`, `reasoning_content`, `reasoning_details` and `thinking` deltas is captured and displayed (Ctrl+T expands it). OpenRouter `reasoning_details` are echoed back on tool continuations.
+
+## Configuration
+
+Everything lives under XDG paths (override with `FUSE_CONFIG_DIR`, `FUSE_DATA_DIR`, `FUSE_CACHE_DIR`):
+
+| Path | Purpose |
+| --- | --- |
+| `~/.config/fusecode/config.json` | Settings (created with `0600`) |
+| `~/.config/fusecode/auth.json` | Stored provider keys (`0600`, folder `0700`) |
+| `~/.cache/fusecode/models.json` | 12-hour model catalog cache |
+| `~/.local/share/fusecode/sessions/<id>.json` | Session transcripts, summaries and usage |
+
+```jsonc
+{
+  "model": "auto",                     // "auto" or "provider/model"
+  "mode": "ask",                       // ask | auto | plan (default for new TUI sessions & one-shot runs)
+  "fallback": true,
+  "maxSteps": 40,
+  "temperature": 0.2,
+  "autoOrder": ["openrouter", "groq", "ollama"],
+  "ui": { "ascii": false, "showReasoning": false, "animations": true },
+  "permissions": { "allowOutsideWorkspace": false },
+  "additionalDirs": ["~/shared-libs"], // allowed roots for every session
+  "providers": {
+    // Override a built-in (baseUrl, headers, name, extra models – merged with defaults):
+    "groq": { "baseUrl": "https://api.groq.com/openai/v1" },
+
+    // Add any OpenAI-compatible endpoint:
+    "my-gateway": {
+      "name": "My Gateway",
+      "baseUrl": "https://gateway.example.com/v1",
+      "requiresKey": true,                  // default: true unless the URL is localhost
+      "envKeys": ["MY_GATEWAY_API_KEY"],    // checked after auth.json
+      "models": [
+        { "id": "my-coder", "name": "My Coder", "context": 128000, "recommended": true, "free": true },
+        "my-fast-model"
+      ],
+      "headers": { "X-Team": "platform" }
+    }
+  }
+}
+```
+
+- Use `fuse login my-gateway` (or `MY_GATEWAY_API_KEY`) to store its key; `fuse logout` removes it.
+- `baseUrl` may contain `{account_id}`; Cloudflare uses this with `needsAccountId`/`accountIdEnv`.
+- Custom providers are queried for `/models` live; their `models` list is used as curated metadata/fallback. Built-in provider overrides with `models` prepend extra models.
+- Set `"enabled": false` on a provider to hide it.
+- Config keys can be changed with `fuse config set`, e.g. `fuse config set mode auto`, `fuse config set autoOrder openrouter,groq,ollama`, `fuse config set ui.ascii true`.
+
+Model spec format is always `provider/model-id` at the **first** slash; model IDs may contain slashes themselves (e.g. `groq/openai/gpt-oss-120b`, `openrouter/z-ai/glm-5.3:free`).
+
+## Development
+
+```bash
+node --test test/*.test.js     # 62 unit/integration tests (no network, no keys)
+npm run check                  # syntax-check every JS file
+node bin/fuse.js --help
+```
+
+Tests use local mock OpenAI-compatible servers to exercise real HTTP streaming, fragmented tool calls, retries, failover, approvals, cancellation, context trimming, tools, CLI parsing, keyboard parsing and rendered TUI frames. No test needs an API key or touches your real config.
+
+```
+bin/fuse.js              CLI entry point
+src/cli.js               argument parsing, help, dispatch
+src/config.js, auth.js   config & credential storage (0600), env fallback, redaction helpers
+src/paths.js             XDG config/data/cache/session paths
+src/providers/
+  registry.js            providers, tiers, curated fallback models, env keys
+  client.js              OpenAI-compatible client: SSE streaming, /models, credential validation
+  catalog.js             live catalogs, OpenRouter free filter, 12h cache, merge/sort
+  router.js              explicit/auto candidate chains & notes
+  errors.js              error classification (rate limit, auth, 402, context, network…)
+src/agent/
+  loop.js                agent loop, tool dispatch, failover, retries, cancellation, usage
+  context.js             wire format, token estimation, trimming, reasoning passthrough
+  prompt.js              system prompt, FUSE.md/AGENTS.md loading, git branch
+src/tools/
+  files.js               read_file, write_file, edit_file, list_dir, glob, grep
+  shell.js               command risk classifier + safe-ish process-group execution
+  preview.js             unified diffs for approvals
+  path-guard.js          symlink-safe path containment, sensitive-file detection
+  ignore.js              .gitignore parser, default ignores, glob matching, walker
+  index.js               tool schemas, summaries, execution through permissions
+src/permissions.js       Plan/Ask/Auto policy, session approvals
+src/session.js           session store, titles, Markdown export
+src/commands/            login, models, providers, config, sessions, doctor, run (print mode)
+src/ui/                  theme, logo, Markdown renderer, highlighter, TUI (keyboard, editor, render, app)
+docs/                    screenshots, provider guide, architecture notes
+```
+
+The core is deliberately small and dependency-free so new providers and tools are easy to add. See [docs/architecture.md](docs/architecture.md) for the event flow and extension points, and [docs/providers.md](docs/providers.md) for per-provider setup details.
+
+## Limitations & roadmap
+
+Honest limits of this first release:
+
+- No MCP servers, image/screenshot input, subagents or LSP diagnostics yet.
+- No OS-level sandbox or container isolation — approvals are the guardrail (see [Safety model](#safety-model)).
+- No browser OAuth flows yet (OpenRouter PKCE, Qwen device code, etc.); API keys and env vars only. Some providers with free OAuth-only quotas therefore need an API-key/credit path.
+- Free tiers are moving targets; curated fallback lists can lag until the live catalog refreshes. Mistral API usage may need paid credits.
+- Token counts are estimated for providers that don't return usage; context meters are approximate.
+- Windows is supported in the command layer (`cmd /c`) but is not a primary test target; Linux/macOS/WSL are the happy paths.
+
+Planned next: MCP client + tools, OpenRouter OAuth, more free-tier providers, plugin/skills system, LSP diagnostics, image attachments, per-project config, a subagent tool, richer session search and Windows ConPTY testing.
+
+## License
+
+MIT — see [LICENSE](LICENSE). Free to use, modify, fork and ship.

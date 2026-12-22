@@ -1,0 +1,233 @@
+// Raw-mode keyboard parser: turns stdin chunks into semantic key events.
+// Handles arrow/function keys, Home/End, PgUp/PgDn, Shift+Tab, Alt+Enter,
+// word movement, SGR mouse wheel and bracketed paste.
+
+const CSI_KEYS = new Map(
+  Object.entries({
+    '\x1b[A': 'up',
+    '\x1b[B': 'down',
+    '\x1b[C': 'right',
+    '\x1b[D': 'left',
+    '\x1bOA': 'up',
+    '\x1bOB': 'down',
+    '\x1bOC': 'right',
+    '\x1bOD': 'left',
+    '\x1b[H': 'home',
+    '\x1b[F': 'end',
+    '\x1bOH': 'home',
+    '\x1bOF': 'end',
+    '\x1b[1~': 'home',
+    '\x1b[4~': 'end',
+    '\x1b[7~': 'home',
+    '\x1b[8~': 'end',
+    '\x1b[2~': 'insert',
+    '\x1b[3~': 'delete',
+    '\x1b[5~': 'pageup',
+    '\x1b[6~': 'pagedown',
+    '\x1b[Z': 'shift-tab',
+    '\x1b[1;2A': 'shift-up',
+    '\x1b[1;2B': 'shift-down',
+    '\x1b[1;3D': 'word-left',
+    '\x1b[1;3C': 'word-right',
+    '\x1b[1;5D': 'word-left',
+    '\x1b[1;5C': 'word-right',
+    '\x1b[1;3A': 'up',
+    '\x1b[1;3B': 'down',
+    '\x1b\x7f': 'word-backspace',
+    '\x1b\b': 'word-backspace',
+    '\x1b\r': 'newline',
+    '\x1b\n': 'newline',
+  }),
+);
+
+const CSI_SEQS = [...CSI_KEYS.keys()].sort((a, b) => b.length - a.length);
+
+const CONTROL_KEYS = new Map([
+  ['\r', 'enter'],
+  ['\n', 'newline'],
+  ['\x03', 'ctrl-c'],
+  ['\x04', 'ctrl-d'],
+  ['\x7f', 'backspace'],
+  ['\b', 'backspace'],
+  ['\t', 'tab'],
+  ['\x01', 'home'],
+  ['\x05', 'end'],
+  ['\x0b', 'ctrl-k'],
+  ['\x15', 'ctrl-u'],
+  ['\x17', 'ctrl-w'],
+  ['\x0c', 'ctrl-l'],
+  ['\x0e', 'down'],
+  ['\x10', 'up'],
+  ['\x12', 'ctrl-r'],
+  ['\x14', 'ctrl-t'],
+  ['\x0f', 'ctrl-o'],
+  ['\x1a', 'ctrl-z'],
+]);
+
+export class KeyStream {
+  constructor({ onKey, escDelayMs = 35 } = {}) {
+    this.onKey = onKey;
+    this.escDelayMs = escDelayMs;
+    this.buf = '';
+    this.pasting = false;
+    this.pasteBuf = '';
+    this.escTimer = null;
+  }
+
+  destroy() {
+    if (this.escTimer) clearTimeout(this.escTimer);
+    this.escTimer = null;
+  }
+
+  feed(chunk) {
+    if (this.escTimer) {
+      clearTimeout(this.escTimer);
+      this.escTimer = null;
+    }
+    this.buf += chunk;
+    this._drain();
+  }
+
+  _emit(key) {
+    this.onKey?.(key);
+  }
+
+  _scheduleEscape() {
+    if (this.escTimer) clearTimeout(this.escTimer);
+    this.escTimer = setTimeout(() => {
+      this.escTimer = null;
+      if (this.buf === '\x1b') {
+        this.buf = '';
+        this._emit({ name: 'escape' });
+      } else if (this.buf) {
+        this._drain();
+      }
+    }, this.escDelayMs);
+    this.escTimer.unref?.();
+  }
+
+  _drain() {
+    if (this.pasting) {
+      const end = this.buf.indexOf('\x1b[201~');
+      if (end === -1) {
+        // Keep the last 5 chars in case the end marker is split across chunks.
+        if (this.buf.length > 6) {
+          this.pasteBuf += this.buf.slice(0, -6);
+          this.buf = this.buf.slice(-6);
+        }
+        return;
+      }
+      this.pasteBuf += this.buf.slice(0, end);
+      this.buf = this.buf.slice(end + 6);
+      this.pasting = false;
+      const text = this.pasteBuf;
+      this.pasteBuf = '';
+      this._emit({ name: 'paste', text });
+      if (!this.buf) return;
+    }
+
+    // Bracketed paste start.
+    const startIdx = this.buf.indexOf('\x1b[200~');
+    if (startIdx !== -1) {
+      // Process anything before the paste marker first.
+      const before = this.buf.slice(0, startIdx);
+      if (before) {
+        this.buf = before;
+        this._drainNormal();
+        if (!this.buf) this.buf = '';
+      }
+      if (this.buf.startsWith('\x1b[200~')) {
+        this.buf = this.buf.slice(6);
+        this.pasting = true;
+        this.pasteBuf = '';
+        this._drain();
+        return;
+      }
+    }
+    this._drainNormal();
+  }
+
+  _drainNormal() {
+    let guard = 0;
+    while (this.buf.length && guard++ < 20_000) {
+      if (this.buf.startsWith('\x1b')) {
+        if (this.buf === '\x1b') {
+          this._scheduleEscape();
+          return;
+        }
+        // Known key sequences (longest first).
+        let matched = false;
+        for (const seq of CSI_SEQS) {
+          if (this.buf.startsWith(seq)) {
+            this.buf = this.buf.slice(seq.length);
+            this._emit({ name: CSI_KEYS.get(seq) });
+            matched = true;
+            break;
+          }
+        }
+        if (matched) continue;
+        // Incomplete known sequence: wait for more bytes.
+        if (CSI_SEQS.some((seq) => seq.startsWith(this.buf))) {
+          this._scheduleEscape();
+          return;
+        }
+        // SGR mouse report: ESC [ < b ; x ; y M/m — only the wheel is used.
+        const mouse = /^\x1b\[<(\d+);(\d+);(\d+)([Mm])/.exec(this.buf);
+        if (mouse) {
+          this.buf = this.buf.slice(mouse[0].length);
+          const button = Number(mouse[1]);
+          if (mouse[4] === 'M' && button === 64) this._emit({ name: 'wheel-up' });
+          else if (mouse[4] === 'M' && button === 65) this._emit({ name: 'wheel-down' });
+          continue;
+        }
+        // Other CSI / SS3 sequence: consume through its final byte.
+        if (this.buf.startsWith('\x1b[') || this.buf.startsWith('\x1bO')) {
+          let end = -1;
+          for (let i = 2; i < this.buf.length; i++) {
+            const c = this.buf.charCodeAt(i);
+            if (c >= 0x40 && c <= 0x7e) {
+              end = i;
+              break;
+            }
+          }
+          if (end === -1) return; // incomplete
+          // Unknown sequence: ignore it.
+          this.buf = this.buf.slice(end + 1);
+          continue;
+        }
+        // Unknown two-byte escape (e.g. Alt+key): drop the ESC and process the rest.
+        this.buf = this.buf.slice(1);
+        continue;
+      }
+
+      const code = this.buf.codePointAt(0);
+      const ch = String.fromCodePoint(code);
+      const ctrl = CONTROL_KEYS.get(ch);
+      if (ctrl) {
+        this.buf = this.buf.slice(ch.length);
+        this._emit({ name: ctrl });
+        continue;
+      }
+      if (code < 0x20 || code === 0x7f) {
+        this.buf = this.buf.slice(ch.length);
+        continue;
+      }
+      // Gather a run of printable characters.
+      let end = 0;
+      let text = '';
+      while (end < this.buf.length) {
+        const c = this.buf.codePointAt(end);
+        if (c === 0x1b || c < 0x20 || c === 0x7f) break;
+        const s = String.fromCodePoint(c);
+        text += s;
+        end += s.length;
+      }
+      if (!end) {
+        this.buf = this.buf.slice(ch.length);
+        continue;
+      }
+      this.buf = this.buf.slice(end);
+      this._emit({ name: 'text', text });
+    }
+  }
+}
