@@ -8,9 +8,11 @@ FuseCode talks to every provider through the OpenAI-compatible **Chat Completion
 
 Three ways, in priority order:
 
-1. **Stored key** — `fuse login <provider>` (CLI) or `/login` (TUI). Keys are written to `~/.config/fusecode/auth.json` (`0600`).
+1. **Stored key** — `fuse login <provider>` (CLI) or `/login` (TUI). Keys are written to `~/.config/fusecode/auth.json` (`0600`). For OpenRouter you can sign in through the browser instead of pasting a key (see below).
 2. **Environment variable** — e.g. `export GROQ_API_KEY=...`. Checked only when no stored key exists for that provider.
 3. **No key** — Ollama, LM Studio and keyless custom endpoints.
+
+**OpenRouter browser sign-in (OAuth PKCE):** `fuse login openrouter` offers **Browser (recommended)** or **key paste**. Browser mode starts a temporary localhost callback server on any free port, opens `https://openrouter.ai/auth` with a PKCE `code_challenge` (S256), and exchanges the returned code at `POST https://openrouter.ai/api/v1/auth/keys` for a key tied to your account. The result is stored exactly like a pasted key and validated with `GET /key`. Headless machines (SSH, no `DISPLAY`) or `--headless` print the URL and ask you to paste the authorization code. In the TUI login screen for OpenRouter, press `Ctrl+O` to start the same browser flow; the modal shows `Waiting for OpenRouter authorization in your browser…` and `Esc` cancels it.
 
 Environment variables can be convenient in containers and CI. Because a stored key takes precedence, run `fuse logout <provider>` if an old stored key shadows a new environment variable.
 
@@ -18,20 +20,25 @@ Check everything with:
 
 ```bash
 fuse doctor            # human-readable checklist, exit code 1 on failures
+fuse doctor --deep     # also sends a tiny live chat probe per connected provider
 fuse doctor --json     # machine-readable
 fuse providers         # states, credential source, free notes, signup links
+fuse limits            # live OpenRouter usage + free daily request quota
+fuse models --free     # only genuinely free models across providers
 ```
 
 ## Built-in providers
 
 ### OpenRouter — free models
 
-- Keys: <https://openrouter.ai/settings/keys> · env `OPENROUTER_API_KEY`
+- Keys: <https://openrouter.ai/settings/keys> · env `OPENROUTER_API_KEY` · browser sign-in: `fuse login openrouter` (OAuth PKCE) or `Ctrl+O` in the TUI login modal.
 - Base URL: `https://openrouter.ai/api/v1`
-- Models: fetched live from the public `/models` endpoint, filtered to IDs ending in `:free` (or zero-priced) that support the `tools` parameter and output text. ScaleDown `toolcall*` models are excluded because they are tool-choice-only, not general coding models.
+- Models: fetched live from the public `/models` endpoint, filtered to IDs ending in `:free` (or zero-priced) that support the `tools` parameter and output text. ScaleDown `toolcall*` models are excluded because they are tool-choice-only, not general coding models. Models that are aliases of each other are collapsed to one friendly `-latest` entry (this is mainly for Mistral's catalog).
 - **Ordering:** concrete free models are ranked strongest-first (Nemotron 3 Ultra, GLM 5.3, Gemma 4 31B, INTELLECT-4, …) and the first four are marked recommended. `openrouter/free` (the Free Models Router) is kept only as the **last fallback** with a `fallback router` label — it is no longer auto-selected ahead of concrete models.
-- **Reality of upstream limits:** individual `:free` models are frequently rate-limited upstream (`429 temporarily rate-limited upstream`) while others work. FuseCode's `auto` tries up to four concrete OpenRouter free models first, then `openrouter/free` (which reroutes to an available free model), then other providers. Failed models get a short session cooldown (3 minutes for upstream 429s, 5 minutes for account 429s) so later turns skip them and go straight to what worked. When `openrouter/free` is used, the response header shows the actual upstream model (e.g. `openrouter/free → nvidia/nemotron-3.5-lightning:free`).
-- In the model picker, free models across **all** providers come first: **Free · top pick from each provider** (OpenRouter, Gemini, Groq, Cerebras, SambaNova, Cohere, Cloudflare, local models), then **More free models**. OpenRouter's generic router appears at the end of the free list.
+- **Reality of upstream limits:** individual `:free` models are frequently rate-limited upstream (`429 temporarily rate-limited upstream`) while others work. FuseCode's `auto` tries up to four concrete OpenRouter free models first, then `openrouter/free` (which reroutes to an available free model), then other providers. OpenRouter puts the useful upstream detail inside `error.metadata.raw`; FuseCode surfaces it in notices/errors (e.g. `temporarily rate-limited upstream`, or the account-level `free-models-per-day` message with the "Add 10 credits…" hint when the daily cap is hit).
+- **Free daily cap and limits:** without credits, a free-tier OpenRouter key has a daily free-model request cap (commonly 50/day; adding credits raises it). `fuse limits` (or `/limits` in the TUI) calls `GET /api/v1/key` and prints plan, spend, spending limit, and `free_model_daily_requests` as `used / limit / remaining`, marking `LIMIT REACHED` and warning when only a few requests are left. Only OpenRouter exposes this live quota data via API.
+- **Cooldowns & health:** failed models get a 3-minute cooldown for upstream 429s and 5 minutes for account-level 429s; `tier_not_allowed`, `model_not_found` and unsupported-tools get 24 hours. Cooldowns are stored both per-session and in the shared `~/.cache/fusecode/health.json` cache, so a model that just failed is skipped by `auto` in every session and marked `!` / `rate-limited recently` or `failed recently` in the picker. A cooling `openrouter/free` is skipped too, so `auto` moves to Groq/Gemini/etc. instead of dead-ending; if every candidate is cooling down, auto falls back to ignoring cooldowns. When `openrouter/free` is used, the response header shows the actual upstream model (e.g. `openrouter/free → nvidia/nemotron-3.5-lightning:free`).
+- **Global free-first picker:** free models across **all** providers come first: pinned **★ Favorites**, then **Free · top pick from each provider** (OpenRouter, Gemini, Groq, Cerebras, SambaNova, Cohere, Cloudflare, local models), then **More free models**. OpenRouter's generic router appears at the end of the free list. Only models with an explicit `free: true` flag (or local providers) enter free groups.
 - Why it is first in `autoOrder`: one key unlocks many free tool-capable models. Rate limits and catalog membership depend on your OpenRouter account; FuseCode refreshes the live list and fails over automatically.
 - Key validation uses `GET /key` (because `/models` is public).
 
@@ -61,6 +68,7 @@ fuse providers         # states, credential source, free notes, signup links
 - Keys: <https://cloud.sambanova.ai/apis> · env `SAMBANOVA_API_KEY` (or `SAMBA_API_KEY`)
 - Base URL: `https://api.sambanova.ai/v1`
 - Small developer free tier (about 20 requests/day per model at time of writing). Keep it later in `autoOrder` as a quick failover.
+- **Billing caveat (Dec 2026):** a key can pass validation and list models while chat completions still return **HTTP 402 "A payment method is required."** on some accounts. FuseCode reports this as a payment/plan restriction and fails over to another provider; add a payment method in SambaNova's billing dashboard if you want to use it. `fuse doctor --deep` surfaces this immediately.
 
 ### Mistral AI — fully supported, API may be paid
 
@@ -76,6 +84,7 @@ fuse providers         # states, credential source, free notes, signup links
     - After login from the model picker, if the preview model you clicked is not in your account's live catalog (e.g. `mistral-5-flash`), FuseCode selects a model that is actually listed instead and tells you.
     - In `auto` mode, FuseCode moves on to free-API providers; if Mistral is your only provider, the error hint explains that the account/plan does not include the model or API usage.
   - **No free API chat models:** checking every chat family listed for a Free-mode key (Mistral Medium, Mistral Small, Magistral, Codestral, Ministral, Mistral Vibe CLI, Voxtral) returns HTTP 402. Free mode covers only Mistral's own apps (Vibe/Studio), so FuseCode never puts Mistral models in its free sections — they appear under **Connected · may need credits / plan** with a `FREEMIUM` badge.
+- **Alias dedupe:** Mistral's live `/models` lists the same model under many aliases (`mistral-medium-latest`, `mistral-medium`, …). FuseCode groups aliases and keeps one friendly entry (preferring `-latest`, avoiding `vibe`/`magistral`/`fim` internals), so the catalog shows the 6 distinct families instead of 20+ duplicate rows.
   - To use Mistral for chat, add prepaid credits / a plan with API usage. Otherwise keep the key saved for later and connect a provider with a free API tier (OpenRouter, Groq, Gemini, Cerebras, …).
 - Mistral is placed after the free-API providers in the default `autoOrder`. Use `fuse -m mistral/mistral-small-latest "…"` or `/model mistral/...` to select it directly when you have API access.
 
@@ -150,8 +159,10 @@ Add a provider in `config.json`:
 | --- | --- | --- |
 | `HTTP 401` | Wrong/revoked key | `fuse login <provider>`, or `fuse logout <provider>` if a stale stored key shadows an env var |
 | `HTTP 403` "doesn't include model …" (`tier_not_allowed`) | Key is valid; the model is not in your plan's catalog | Pick another model with `/model` or `/model auto`; after login FuseCode avoids models missing from your live catalog |
-| `HTTP 402` | No API credits / plan excludes API (Mistral Free mode) | Add credits, or pick a provider with a free API tier; expected on Mistral Free mode |
-| `HTTP 429` / "rate-limited" | Free quota exhausted | Add another provider so failover has somewhere to go; wait, or pick a different model with `/model` |
+| `HTTP 402` | No API credits / plan excludes API (Mistral Free mode, some SambaNova accounts needing a payment method) | Add credits/a payment method, or pick a provider with a free API tier; `fuse doctor --deep` shows which providers can actually chat |
+| `HTTP 429` / "rate-limited" | Free quota exhausted (upstream per-model cap or OpenRouter `free-models-per-day`) | Run `fuse limits` / `/limits` to see OpenRouter's daily counter; add another provider so failover has somewhere to go (`fuse login gemini`, `fuse login groq`, …); wait for reset or pick a different model with `/model` |
+| Model marked `!` / `rate-limited recently` in picker | Recent failure recorded in `~/.cache/fusecode/health.json` | Wait for the short cooldown (3–5 min) or pick another model; `fuse doctor --deep` refreshes health with a live probe |
+| OpenRouter browser sign-in callback fails | Authorization denied/expired, port blocked, or remote/SSH session | Retry (`fuse login openrouter` or `Ctrl+O`); on headless machines use `fuse login openrouter --oauth --headless` and paste the code; `--key <key>` still works |
 | "not reachable" for Ollama/LM Studio | Local server not running | `ollama serve`, or start the LM Studio server |
 | "needs your Account ID" | Cloudflare without account id | `fuse login cloudflare` or set `CLOUDFLARE_ACCOUNT_ID` |
 | "model does not support tool calling" | Chosen model lacks tools | FuseCode falls back if another provider is connected; choose a tool-capable model (`fuse models --provider <id>`) |

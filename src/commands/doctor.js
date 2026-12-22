@@ -5,13 +5,16 @@ import { loadConfig } from '../config.js';
 import { authFilePermissions, getCredential, providerConfigured } from '../auth.js';
 import { configDir, configFile, dataDir } from '../paths.js';
 import { getProviders } from '../providers/registry.js';
-import { validateCredential } from '../providers/client.js';
+import { validateCredential, streamChat } from '../providers/client.js';
+import { getCatalog } from '../providers/catalog.js';
+import { recordModelSuccess, recordModelFailure } from '../health.js';
+import { truncate } from '../util/misc.js';
 import { THEME } from '../ui/theme.js';
 import { wraps } from '../ui/log.js';
 
 const ICONS = { ok: '✓', warn: '!', fail: '✗', info: '○' };
 
-export async function runChecks() {
+export async function runChecks({ deep = false } = {}) {
   const checks = [];
   const add = (name, status, detail, hint = '', group = 'system') => checks.push({ name, status, detail, hint, group });
 
@@ -65,6 +68,9 @@ export async function runChecks() {
   // Providers
   if (config) {
     const providers = getProviders(config).filter((p) => !p.invalid);
+    // --deep also sends a tiny real chat request per connected provider and
+    // records the result in the model health cache.
+    const deepCatalog = deep ? await getCatalog(config, { refresh: false }) : null;
     const results = await Promise.all(
       providers.map(async (provider) => {
         const credential = getCredential(provider);
@@ -82,7 +88,48 @@ export async function runChecks() {
         const src = credential.source === 'stored' ? 'stored key' : credential.envVar ? `env ${credential.envVar}` : 'no key';
         if (v.ok) {
           const apiNote = provider.id === 'mistral' ? ' · API usage needs credits/plan' : '';
-          return { ...base, status: 'ok', detail: `connected via ${src} · ${v.modelCount} model${v.modelCount === 1 ? '' : 's'} · ${Math.round(v.latencyMs)}ms${apiNote}` };
+          const baseDetail = `connected via ${src} · ${v.modelCount} model${v.modelCount === 1 ? '' : 's'} · ${Math.round(v.latencyMs)}ms${apiNote}`;
+          if (!deep) return { ...base, status: 'ok', detail: baseDetail };
+          // Deep probe: one tiny real chat completion using the configured
+          // model (when it belongs to this provider) or the recommended model.
+          const models = deepCatalog?.byProvider?.[provider.id]?.models || [];
+          let pickId = null;
+          if (config.model && config.model !== 'auto' && config.model.startsWith(`${provider.id}/`)) pickId = config.model.slice(provider.id.length + 1);
+          if (!pickId) pickId = (models.find((m) => m.recommended) || models[0])?.id || null;
+          if (!pickId) return { ...base, status: 'ok', detail: `${baseDetail} · deep chat skipped (no model in catalog)` };
+          const spec = `${provider.id}/${pickId}`;
+          const t0 = Date.now();
+          try {
+            await streamChat({
+              provider,
+              credential,
+              model: pickId,
+              messages: [{ role: 'user', content: 'Reply with the single word: ok' }],
+              maxTokens: 16,
+              temperature: 0,
+              connectTimeoutMs: 15_000,
+            });
+            const ms = Date.now() - t0;
+            recordModelSuccess(spec, { latencyMs: ms });
+            return { ...base, status: 'ok', detail: `${baseDetail} · deep chat OK (${pickId}, ${ms}ms)` };
+          } catch (err) {
+            recordModelFailure(spec, err);
+            const reason = truncate(err?.message || String(err), 150);
+            const status = ['rate_limited', 'tier_not_allowed', 'payment_required', 'oauth_timeout'].includes(err?.code) ? 'warn' : 'fail';
+            return {
+              ...base,
+              status,
+              detail: `${baseDetail} · deep chat failed (${pickId}): ${reason}`,
+              hint:
+                err?.code === 'payment_required'
+                  ? provider.id === 'mistral'
+                    ? 'The key is valid but Mistral Free mode has no API budget. Add credits/plan or use a free provider.'
+                    : 'Add credits with this provider or rely on another free provider.'
+                  : err?.code === 'rate_limited'
+                    ? 'Rate-limited right now — FuseCode will use another model/provider. Try again later.'
+                    : 'Check the model list with `fuse models --provider ' + provider.id + '` or pick another model.',
+            };
+          }
         }
         if (v.code === 'auth_error' || v.code === 'config_error') {
           return { ...base, status: 'fail', detail: `${src}: ${v.error}`, hint: `Update the key with \`fuse login ${provider.id}\`${provider.keysUrl ? ' (' + provider.keysUrl + ')' : ''}.` };
@@ -110,14 +157,15 @@ export function statusIcon(ui, status, P = ui.P) {
 
 export async function cmdDoctor(parsed, ui) {
   const { P } = ui;
-  const { checks, ok } = await runChecks();
+  const deep = Boolean(parsed.flags.deep);
+  const { checks, ok } = await runChecks({ deep });
   if (parsed.flags.json) {
-    ui.out(JSON.stringify({ ok, checks }, null, 2));
+    ui.out(JSON.stringify({ ok, deep, checks }, null, 2));
     if (!ok) process.exitCode = 1;
     return;
   }
   ui.out('');
-  ui.out('  ' + ui.gradient('Doctor', { span: 12 }) + P.fg(THEME.textFaint, `  ·  FuseCode v${VERSION} · Node ${process.versions.node} · ${process.platform}`));
+  ui.out('  ' + ui.gradient('Doctor', { span: 12 }) + P.fg(THEME.textFaint, `  ·  FuseCode v${VERSION} · Node ${process.versions.node} · ${process.platform}${deep ? ' · deep probes' : ''}`));
   ui.out('');
 
   const groups = [
@@ -130,7 +178,9 @@ export async function cmdDoctor(parsed, ui) {
     if (!list.length) continue;
     ui.out('  ' + P.fg(THEME.textFaint, label.toUpperCase()));
     for (const c of list) {
-      ui.out(`  ${statusIcon(ui, c.status)} ${P.fg(THEME.text, c.name.padEnd(20))} ${P.fg(THEME.textDim, c.detail)}`);
+      const prefix = `  ${statusIcon(ui, c.status)} ${P.fg(THEME.text, c.name.padEnd(20))} `;
+      const detailRows = wraps(P.fg(THEME.textDim, c.detail), Math.max(40, width - 24));
+      detailRows.forEach((row, idx) => ui.out((idx === 0 ? prefix : ' '.repeat(25)) + row));
       if (c.hint) {
         for (const line of wraps(c.hint, width - 4)) ui.out(`      ${P.fg(THEME.textFaint, '→ ' + line)}`);
       }

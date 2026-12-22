@@ -34,5 +34,6 @@
     "ollama",
     "llm"
   ],
-  "license": "MIT"
+  "license": "UNLICENSED",
+  "private": false
 }

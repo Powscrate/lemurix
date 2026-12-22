@@ -70,23 +70,25 @@ export function renderFooter(state, width, P, theme, glyphs) {
   const key = (k) => P.fg(theme.textDim, k);
   const txt = (t) => P.fg(theme.textFaint, t);
   const dot = txt(' · ');
-  const ov = state.overlay;
-  if (ov) {
-    let left;
-    if (ov.type === 'approval') left = '  ' + key('←→') + txt(' choose') + dot + key('Enter') + txt(' confirm') + dot + key('1/2/3') + txt(' quick pick') + dot + key('Esc') + txt(' deny');
-    else if (ov.type === 'model') left = '  ' + key('type') + txt(' to search') + dot + key('↑↓') + txt(' move') + dot + key('Enter') + txt(' select') + dot + key('Ctrl+R') + txt(' refresh') + dot + key('Esc') + txt(' close');
-    else if (ov.type === 'login') left = ov.stage === 'pick' ? '  ' + key('↑↓') + txt(' move') + dot + key('Enter') + txt(' connect') + dot + key('Esc') + txt(' close') : '  ' + key('Enter') + txt(' verify & save') + dot + key('Esc') + txt(' back');
-    else if (ov.type === 'help') left = '  ' + key('↑↓ / PgUp / PgDn') + txt(' scroll') + dot + key('Esc') + txt(' close');
-    else if (ov.type === 'sessions') left = '  ' + key('↑↓') + txt(' move') + dot + key('Enter') + txt(' resume') + dot + key('Esc') + txt(' close');
-    else left = '  ' + key('Esc') + txt(' close');
-    return fit(left, width);
-  }
+  // Toasts win over everything (including overlay hints) so picker actions
+  // such as pin/unpin and "no favorites yet" give visible feedback.
   if (state.toast) {
     const tone = state.toast.tone || 'info';
     const color = tone === 'success' ? theme.green : tone === 'warn' ? theme.yellow : tone === 'error' ? theme.red : theme.accent;
     const icon = tone === 'warn' ? '!' : tone === 'error' ? glyphs.cross : tone === 'success' ? glyphs.check : glyphs.brand;
     const text = truncate(sanitizeTerminal(state.toast.text || ''), Math.max(10, width - 8));
     return fit('  ' + P.fg(color, icon) + ' ' + P.fg(tone === 'warn' || tone === 'error' ? theme.text : theme.textDim, text), width);
+  }
+  const ov = state.overlay;
+  if (ov) {
+    let left;
+    if (ov.type === 'approval') left = '  ' + key('←→') + txt(' choose') + dot + key('Enter') + txt(' confirm') + dot + key('1/2/3') + txt(' quick pick') + dot + key('Esc') + txt(' deny');
+    else if (ov.type === 'model') left = '  ' + key('↑↓') + txt(' move') + dot + key('Enter') + txt(' select') + dot + key('Ctrl+F') + txt(' free') + dot + key('Ctrl+B') + txt(' ★ filter') + dot + key('Ctrl+T') + txt(' pin') + dot + key('Ctrl+R') + txt(' refresh') + dot + key('Esc') + txt(' close');
+    else if (ov.type === 'login') left = ov.stage === 'pick' ? '  ' + key('↑↓') + txt(' move') + dot + key('Enter') + txt(' connect') + dot + key('Esc') + txt(' close') : '  ' + key('Enter') + txt(' verify & save') + dot + key('Esc') + txt(' back');
+    else if (ov.type === 'help') left = '  ' + key('↑↓ / PgUp / PgDn') + txt(' scroll') + dot + key('Esc') + txt(' close');
+    else if (ov.type === 'sessions') left = '  ' + key('↑↓') + txt(' move') + dot + key('Enter') + txt(' resume') + dot + key('Esc') + txt(' close');
+    else left = '  ' + key('Esc') + txt(' close');
+    return fit(left, width);
   }
   let left;
   if (state.compacting) left = '  ' + key('Esc') + txt(' cancel compaction');
@@ -630,6 +632,7 @@ export function computeComposer(state, contentW, P, theme, glyphs) {
 // ===========================================================================
 
 export const PICKER_GROUP_HEADERS = {
+  favorites: '★ Favorites',
   free_top: 'Free · top pick from each provider',
   free_more: 'More free models',
   free_ready: 'Free · ready to use',
@@ -639,13 +642,18 @@ export const PICKER_GROUP_HEADERS = {
 };
 
 export function pickerFilteredEntries(overlay) {
-  const entries = overlay.entries || [];
+  let entries = overlay.entries || [];
+  // Filter toggles (Ctrl+F free-only, Ctrl+B favorites-only) combine with search.
+  if (overlay.favoritesOnly && overlay.freeOnly) entries = entries.filter((e) => e.kind !== 'auto' && e.favorite && e.free);
+  else if (overlay.favoritesOnly) entries = entries.filter((e) => e.kind !== 'auto' && e.favorite);
+  else if (overlay.freeOnly) entries = entries.filter((e) => e.kind === 'auto' || e.free);
   const q = String(overlay.query || '').trim().toLowerCase();
   if (!q) return entries;
   const tokens = q.split(/\s+/).filter(Boolean);
   return entries.filter((e) => {
     if (e.kind === 'auto') return tokens.every((t) => 'auto best available free model automatic failover'.includes(t));
-    const hay = `${e.spec} ${e.provider?.name || ''} ${e.provider?.id || ''} ${e.model?.name || ''} ${(e.model?.tags || []).join(' ')} ${e.free ? 'free' : ''} ${e.configured ? 'connected' : 'needs key not connected'}`.toLowerCase();
+    const healthWords = e.health?.status === 'limited' ? 'limited rate-limited recently' : e.health?.status === 'failed' || e.health?.status === 'degraded' ? 'failed unavailable recently' : e.health?.status === 'ok' ? 'ready working' : '';
+    const hay = `${e.spec} ${e.provider?.name || ''} ${e.provider?.id || ''} ${e.model?.name || ''} ${(e.model?.tags || []).join(' ')} ${e.free ? 'free' : ''} ${e.favorite ? 'favorite pinned' : ''} ${healthWords} ${e.configured ? 'connected' : 'needs key not connected'}`.toLowerCase();
     return tokens.every((t) => hay.includes(t));
   });
 }
@@ -674,12 +682,13 @@ export function buildPickerRows(overlay) {
 }
 
 function renderModelOverlay(state, overlay, { width, height, P, theme, glyphs, now }) {
-  const modalW = Math.max(44, Math.min(width - 4, 86));
+  const modalW = Math.max(48, Math.min(width - 4, 94));
   const innerW = modalW - 4;
   const { rows, filtered, selectedRow } = buildPickerRows(overlay);
   const statusLines = [];
   if (overlay.refreshing) statusLines.push(`${P.fg(theme.accent, spinnerGlyph(glyphs, now))} ${P.fg(theme.textFaint, 'Refreshing live catalogs…')}`);
   if (overlay.error) statusLines.push(P.fg(theme.yellow, '! ' + truncate(sanitizeTerminal(overlay.error), innerW - 2)));
+  // Keep room for one hint line + optional status lines.
   const maxList = Math.max(3, height - 3 - statusLines.length);
   let shown = rows;
   let start = 0;
@@ -689,7 +698,13 @@ function renderModelOverlay(state, overlay, { width, height, P, theme, glyphs, n
   }
   const listLines = [];
   if (!shown.length) {
-    listLines.push(P.fg(theme.textFaint, overlay.query ? `No models match "${sanitizeTerminal(overlay.query)}".` : 'No models available yet. Connect a provider with /login or start Ollama.'));
+    const filterActive = Boolean(overlay.freeOnly || overlay.favoritesOnly);
+    let empty = 'No models available yet. Connect a provider with /login or start Ollama.';
+    if (overlay.query) empty = `No models match "${sanitizeTerminal(overlay.query)}"${filterActive ? ' with the current filters' : ''}.`;
+    else if (overlay.freeOnly && overlay.favoritesOnly) empty = 'No models match both filters (free + favorites). Press Ctrl+F or Ctrl+B to relax them.';
+    else if (overlay.favoritesOnly) empty = 'No favorite models yet — press Ctrl+B to leave favorites, then Ctrl+T on a model to pin it.';
+    else if (overlay.freeOnly) empty = 'No free models match the current filters.';
+    listLines.push(P.fg(theme.textFaint, truncate(empty, innerW)));
   }
   for (const row of shown) {
     if (row.kind === 'header') {
@@ -699,34 +714,53 @@ function renderModelOverlay(state, overlay, { width, height, P, theme, glyphs, n
     }
     const e = row.entry;
     const selected = row.entryIndex === Math.max(0, Math.min(filtered.length - 1, overlay.index || 0));
-    const ptr = selected ? P.fg(theme.accent, glyphs.pointer) + ' ' : '  ';
     const isAuto = e.kind === 'auto';
+    const healthStatus = e.health?.status || 'unknown';
+    const limited = healthStatus === 'limited';
+    const failed = healthStatus === 'failed' || healthStatus === 'degraded';
+    // Gutter: selection pointer > favorite star > health warning.
+    let gutter = ' ';
+    if (selected) gutter = P.fg(theme.accent, glyphs.pointer);
+    else if (!isAuto && e.favorite) gutter = P.fg(theme.accentHi, '★');
+    else if (limited || failed) gutter = P.fg(theme.yellow, '!');
+    const ptr = gutter + ' ';
     const spec = isAuto ? 'auto' : e.spec;
     const badge = isAuto ? { text: 'AUTO', color: theme.accent } : modelBadge(e.provider, e.model);
     const ctx = isAuto ? 'best' : e.model?.context ? formatTokens(e.model.context) : '—';
     const configured = isAuto ? true : Boolean(e.configured);
     let desc = isAuto ? 'best available free model · automatic failover' : sanitizeTerminal(e.model?.name || '');
-    // Put "needs key" / "fallback" first so they survive truncation on narrow modals.
-    if (!isAuto && !configured) desc = 'needs key · ' + desc;
-    else if (!isAuto && e.provider?.id === 'openrouter' && e.model?.id === 'openrouter/free') desc = 'fallback router · ' + desc;
-    else if (!isAuto && e.model?.recommended) desc = '★ ' + desc;
-    const showCtx = innerW >= 66;
+    // Prepend status notes so they survive truncation; order: needs key, health, rank.
+    if (!isAuto) {
+      const notes = [];
+      if (!configured) notes.push('needs key');
+      if (limited) notes.push('rate-limited recently');
+      else if (failed) notes.push('failed recently');
+      if (e.provider?.id === 'openrouter' && e.model?.id === 'openrouter/free') notes.push('fallback router');
+      else if (e.model?.recommended && configured) notes.push('recommended');
+      if (notes.length) desc = notes.join(' · ') + ' · ' + desc;
+    }
+    const showCtx = innerW >= 68;
     const badgeW = 9;
     const ctxW = 7;
-    const specW = Math.max(16, Math.min(42, Math.floor(innerW * 0.46)));
+    const specW = Math.max(16, Math.min(44, Math.floor(innerW * 0.46)));
     const fixed = 2 + specW + 2 + badgeW + 2 + (showCtx ? ctxW + 2 : 0);
     const descW = Math.max(0, innerW - fixed);
     const specStyled = P.fg(selected ? theme.accentHi : configured ? theme.text : theme.textDim, truncate(spec, specW).padEnd(specW), { bold: selected });
     const badgeStyled = P.fg(configured || selected ? badge.color : theme.textFaint, badge.text.padEnd(badgeW));
     const ctxStyled = showCtx ? P.fg(theme.textFaint, ctx.padStart(ctxW)) + '  ' : '';
-    const descStyled = descW >= 10 ? P.fg(selected ? theme.text : configured ? theme.textDim : theme.textFaint, truncate(desc, descW)) : '';
+    const descStyled = descW >= 10 ? P.fg(selected ? theme.text : limited || failed ? theme.yellow : configured ? theme.textDim : theme.textFaint, truncate(desc, descW)) : '';
     listLines.push(ptr + specStyled + '  ' + badgeStyled + '  ' + ctxStyled + descStyled);
   }
   const selEntry = filtered[Math.max(0, Math.min(filtered.length - 1, overlay.index || 0))];
   const actionHint = selEntry && selEntry.kind !== 'auto' && !selEntry.configured ? 'Enter connect' : 'Enter select';
-  const hint = P.fg(theme.textFaint, truncate(`${filtered.length} model${filtered.length === 1 ? '' : 's'} · ↑↓ move · ${actionHint} · Ctrl+R refresh · Esc close`, innerW));
-  const rightRaw = overlay.query ? `search: ${overlay.query}` : 'type to search';
-  const right = (overlay.query ? P.fg(theme.accent, 'search: ' + sanitizeTerminal(overlay.query)) : P.fg(theme.textFaint, rightRaw)) + (P.level > 0 ? P.style(' ', { inverse: true }) : P.fg(theme.accent, '▏'));
+  const hintText = `${filtered.length} model${filtered.length === 1 ? '' : 's'} · ↑↓ · ${actionHint} · Ctrl+F free · Ctrl+B ★ · Ctrl+T pin · Ctrl+R · Esc`;
+  const hint = P.fg(theme.textFaint, truncate(hintText, innerW));
+  const filterBits = [];
+  if (overlay.freeOnly) filterBits.push('free');
+  if (overlay.favoritesOnly) filterBits.push('★ only');
+  const filterPrefix = filterBits.length ? `[${filterBits.join(' + ')}] ` : '';
+  const searchText = overlay.query ? 'search: ' + sanitizeTerminal(overlay.query) : 'type to search';
+  const right = (overlay.query || filterBits.length ? P.fg(theme.accent, filterPrefix + searchText) : P.fg(theme.textFaint, searchText)) + (P.level > 0 ? P.style(' ', { inverse: true }) : P.fg(theme.accent, '▏'));
   const lines = [...listLines, hint, ...statusLines];
   return boxModal({ width: modalW, title: 'Models', rightText: right, lines, P, theme, glyphs, borderColor: theme.accent });
 }
@@ -777,6 +811,9 @@ function renderLoginOverlay(state, overlay, { width, height, P, theme, glyphs, n
     lines.push(P.fg(theme.textFaint, `Find your Account ID in the Cloudflare dashboard (env ${provider.accountIdEnv || 'CLOUDFLARE_ACCOUNT_ID'}).`));
   }
   lines.push('');
+  if (overlay.stage === 'key' && provider?.id === 'openrouter' && !overlay.busy) {
+    lines.push(P.fg(theme.textDim, truncate('Browser sign-in: press Ctrl+O (or paste an API key below).', innerW)));
+  }
   const maxInputW = Math.max(10, innerW - 6);
   const value = overlay.stage === 'account' ? overlay.inputs.accountId : overlay.inputs.key;
   const masked = overlay.stage === 'account' ? value : '•'.repeat(value.length);
@@ -786,13 +823,17 @@ function renderLoginOverlay(state, overlay, { width, height, P, theme, glyphs, n
   const cur = P.level > 0 ? P.style(' ', { inverse: true }) : P.fg(theme.accent, '▏');
   lines.push(P.fg(theme.accent, g.pointer) + ' ' + P.fg(theme.text, shownVal) + (overlay.busy ? '' : cur));
   if (overlay.busy) {
-    lines.push(`${P.fg(theme.accent, spinnerGlyph(glyphs, now))} ${P.fg(theme.textDim, `Checking with ${provider?.name || 'provider'}…`)}`);
+    const busyText = overlay.oauth ? 'Waiting for OpenRouter authorization in your browser…' : `Checking with ${provider?.name || 'provider'}…`;
+    lines.push(`${P.fg(theme.accent, spinnerGlyph(glyphs, now))} ${P.fg(theme.textDim, busyText)}`);
   } else if (overlay.error) {
     for (const row of wrapAnsi(sanitizeTerminal(overlay.error), innerW - 2).slice(0, 4)) lines.push(P.fg(theme.red, `${g.cross} `) + P.fg(theme.red, row));
   } else {
     lines.push('');
   }
-  lines.push(P.fg(theme.textFaint, overlay.stage === 'account' ? 'Enter verify & save · Esc back' : 'Input hidden · Enter verify & save · Esc back'));
+  let keyHint = 'Input hidden · Enter verify & save · Esc back';
+  if (overlay.stage === 'account') keyHint = 'Enter verify & save · Esc back';
+  else if (provider?.id === 'openrouter') keyHint = overlay.busy ? 'Esc cancel browser sign-in' : 'Ctrl+O browser sign-in · Enter verify & save · Esc back';
+  lines.push(P.fg(theme.textFaint, keyHint));
   const right = tierText || P.fg(theme.textFaint, overlay.stage === 'account' ? 'step 2 of 2' : provider?.needsAccountId ? 'step 1 of 2' : '');
   return boxModal({ width: modalW, title: `Connect ${provider?.name || 'provider'}`, rightText: right, lines, P, theme, glyphs, borderColor: theme.accent });
 }

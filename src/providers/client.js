@@ -192,6 +192,53 @@ export async function validateCredential(provider, credential, { signal, timeout
 }
 
 /**
+ * Fetch live OpenRouter key/usage/quota info (GET /key). Used by `fuse limits`
+ * and the TUI /limits command to show free daily request caps.
+ */
+export async function fetchOpenRouterKeyInfo(credential, { baseUrl = 'https://openrouter.ai/api/v1', signal, timeoutMs = 12_000 } = {}) {
+  const provider = { id: 'openrouter', name: 'OpenRouter', headers: { 'HTTP-Referer': 'https://github.com/fusecode/fusecode', 'X-Title': 'FuseCode' } };
+  if (!credential?.key) {
+    throw new ProviderError('OpenRouter is not connected. Run `fuse login openrouter` first.', { provider: 'openrouter', code: 'auth_error', fallback: false });
+  }
+  const link = linkedSignal(signal, timeoutMs);
+  try {
+    let res = await fetch(`${String(baseUrl).replace(/\/+$/, '')}/key`, { headers: buildHeaders(provider, credential, { stream: false }), signal: link.signal });
+    if (res.status === 404) res = await fetch(`${String(baseUrl).replace(/\/+$/, '')}/auth/key`, { headers: buildHeaders(provider, credential, { stream: false }), signal: link.signal });
+    const text = await res.text();
+    if (!res.ok) throw errorFromResponse({ status: res.status, bodyText: text, headers: res.headers, provider });
+    const json = safeJsonParse(text, null);
+    const d = json?.data || json || {};
+    const num = (v) => (Number.isFinite(Number(v)) ? Number(v) : 0);
+    const free = d.free_model_daily_requests && typeof d.free_model_daily_requests === 'object' ? d.free_model_daily_requests : null;
+    return {
+      isFreeTier: Boolean(d.is_free_tier),
+      usage: num(d.usage),
+      usageDaily: num(d.usage_daily),
+      usageWeekly: num(d.usage_weekly),
+      usageMonthly: num(d.usage_monthly),
+      limit: d.limit === null || d.limit === undefined ? null : num(d.limit),
+      limitRemaining: d.limit_remaining === null || d.limit_remaining === undefined ? null : num(d.limit_remaining),
+      limitReset: d.limit_reset || null,
+      freeDaily: free
+        ? {
+            used: num(free.used),
+            limit: Number.isFinite(Number(free.limit)) ? Number(free.limit) : null,
+            remaining: free.remaining === null || free.remaining === undefined ? null : num(free.remaining),
+          }
+        : null,
+      rateLimit:
+        d.rate_limit && typeof d.rate_limit === 'object'
+          ? { requests: Number.isFinite(Number(d.rate_limit.requests)) ? Number(d.rate_limit.requests) : null, interval: d.rate_limit.interval || null, note: d.rate_limit.note || null }
+          : null,
+    };
+  } catch (err) {
+    throw asProviderError(err, { provider, model: null, timeoutMs, link });
+  } finally {
+    link.cleanup();
+  }
+}
+
+/**
  * Stream a chat completion. Accumulates text, reasoning and tool calls, and
  * invokes onEvent for incremental display events:
  *   {type:'text', text} | {type:'reasoning', text} | {type:'reset'}

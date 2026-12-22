@@ -1,5 +1,5 @@
 import { loadConfig } from '../config.js';
-import { getProviders } from '../providers/registry.js';
+import { getProviders, isFreeModel } from '../providers/registry.js';
 import { getCatalog } from '../providers/catalog.js';
 import { THEME, modelBadge, providerColor, tierColor } from '../ui/theme.js';
 import { wraps } from '../ui/log.js';
@@ -44,6 +44,7 @@ export async function cmdModels(parsed, ui) {
   const config = loadConfig();
   const flags = parsed.flags;
   const all = Boolean(flags.all);
+  const freeOnly = Boolean(flags.free);
   const limit = parseLimit(flags.limit, 40);
   const refresh = Boolean(flags.refresh);
   const filter = flags.provider ? String(flags.provider) : null;
@@ -64,11 +65,22 @@ export async function cmdModels(parsed, ui) {
   }
   const byId = new Map(providers.map((p) => [p.id, p]));
 
+  // --free keeps only models marked genuinely free (or local) across all providers.
+  if (freeOnly) {
+    for (const p of providers) {
+      const res = catalog.byProvider[p.id];
+      if (!res) continue;
+      const freeModels = (res.models || []).filter((m) => isFreeModel(p, m));
+      catalog.byProvider[p.id] = { ...res, models: freeModels };
+    }
+  }
+
   const connected = [];
   const unavailable = [];
   for (const p of providers) {
     const res = catalog.byProvider[p.id];
     if (!res) continue;
+    if (freeOnly && !res.models.length) continue;
     const isConnected = res.configured && res.source !== 'offline' && res.models.length > 0;
     if (isConnected) connected.push({ provider: p, res });
     else unavailable.push({ provider: p, res });
@@ -102,7 +114,7 @@ export async function cmdModels(parsed, ui) {
   }
 
   ui.out('');
-  ui.out('  ' + ui.gradient('Models', { span: 12 }) + P.fg(THEME.textFaint, '  ·  auto tries each connected provider in this order:'));
+  ui.out('  ' + ui.gradient('Models', { span: 12 }) + P.fg(THEME.textFaint, `  ·  ${freeOnly ? 'free models only · ' : ''}auto tries each connected provider in this order:`));
   const order = (config.autoOrder || []).filter((id) => byId.has(id) || !filter);
   const orderLine = order.map((id) => {
     const p = providers.find((x) => x.id === id) || allProviders.find((x) => x.id === id);
@@ -111,6 +123,13 @@ export async function cmdModels(parsed, ui) {
   });
   for (const line of wraps(orderLine.join(P.fg(THEME.textFaint, ' → ')), ui.width() - 4)) ui.out('  ' + line);
   ui.out('');
+
+  if (freeOnly && !connected.length && !unavailable.length) {
+    ui.out('  ' + P.fg(THEME.yellow, `No free models found${filter ? ' for that provider' : ''}.`));
+    ui.out('  ' + P.fg(THEME.textDim, 'Connect a free-API provider (OpenRouter, Groq, Gemini, …) or check `fuse providers`.'));
+    ui.out('');
+    return;
+  }
 
   if (connected.length) {
     ui.out('  ' + P.fg(THEME.green, ui.glyphs.bullet) + ' ' + P.fg(THEME.text, 'Connected'));

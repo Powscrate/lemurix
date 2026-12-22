@@ -1,6 +1,7 @@
 export const TUI_COMMANDS = [
   { name: 'help', args: '', desc: 'Commands, shortcuts and modes' },
   { name: 'model', args: '[spec]', desc: 'Pick a model, or set e.g. /model groq/openai/gpt-oss-120b' },
+  { name: 'retry', args: '', desc: 'Retry the last prompt after an error or cancellation' },
   { name: 'login', args: '[provider]', desc: 'Connect a free AI provider' },
   { name: 'logout', args: '[provider]', desc: 'Remove a stored provider key' },
   { name: 'mode', args: '[ask|auto|plan]', desc: 'Change permission mode (cycles with no argument)' },
@@ -12,6 +13,7 @@ export const TUI_COMMANDS = [
   { name: 'export', args: '[file]', desc: 'Save this conversation as Markdown' },
   { name: 'add-dir', args: '<path>', desc: 'Allow tools to access another folder this session' },
   { name: 'providers', args: '', desc: 'Show provider status and setup hints' },
+  { name: 'limits', args: '', desc: 'Show live OpenRouter usage and free daily quota' },
   { name: 'status', args: '', desc: 'Show session, model, mode and usage' },
   { name: 'verbose', args: '', desc: 'Toggle expanded tool output' },
   { name: 'think', args: '', desc: 'Toggle expanded model reasoning' },

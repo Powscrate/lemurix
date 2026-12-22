@@ -9,7 +9,7 @@ import { isAbort } from './errors.js';
 
 const CACHE_TTL_MS = 12 * 60 * 60 * 1000;
 // Bump when cached model ordering/flags change so stale catalog caches refresh.
-const CACHE_VERSION = 2;
+const CACHE_VERSION = 3;
 const NON_CHAT_RE =
   /(whisper|tts|text-to-speech|speech|transcribe|audio|realtime|embed|embedding|rerank|moderation|guard|safeguard|orpheus|lyria|imagen|dall-?e|sora|veo|aqa|ocr|vision-encoder|reranker|classifier|reward|codex-mini|computer-use)/i;
 
@@ -194,6 +194,7 @@ export async function modelsForProvider(provider, config, { refresh = false, sig
         id: m.id,
         name: m.name || null,
         context: m.context || null,
+        aliases: Array.isArray(m.raw?.aliases) ? m.raw.aliases.filter((a) => typeof a === 'string') : [],
       }));
     }
     const merged = mergeLiveWithStatic(provider, live);
@@ -216,6 +217,34 @@ export async function modelsForProvider(provider, config, { refresh = false, sig
     if (provider.local) result.source = result.source === 'static' ? 'offline' : result.source;
     return result;
   }
+}
+
+/**
+ * Collapse provider aliases into a single entry. Mistral (for example) lists
+ * the same model under many IDs (mistral-medium-latest, mistral-medium, …);
+ * without this the picker shows 23 mostly-duplicate rows. The friendliest ID
+ * wins: "-latest" preferred, internal aliases (vibe, magistral, fim) avoided.
+ */
+function dedupeAliasModels(live) {
+  const byId = new Map(live.map((m) => [m.id, m]));
+  const seenIds = new Set();
+  const seenGroups = new Set();
+  const out = [];
+  const score = (id) => (id.endsWith('-latest') ? 10 : 0) - (/vibe/i.test(id) ? 4 : 0) - (/^magistral/.test(id) ? 3 : 0) - (/fim/i.test(id) ? 2 : 0) + (id.length <= 32 ? 1 : 0);
+  for (const m of live) {
+    if (seenIds.has(m.id)) continue;
+    const aliases = Array.isArray(m.aliases) ? m.aliases : [];
+    const groupIds = [...new Set([m.id, ...aliases])].filter((id) => byId.has(id));
+    const groupKey = [...groupIds].sort().join('\u0000');
+    seenIds.add(m.id);
+    if (seenGroups.has(groupKey)) continue;
+    seenGroups.add(groupKey);
+    const repId = [...groupIds].sort((a, b) => score(b) - score(a) || a.length - b.length || a.localeCompare(b))[0] || m.id;
+    const rep = byId.get(repId) || m;
+    out.push({ ...rep, aliases: [] });
+    for (const id of groupIds) seenIds.add(id);
+  }
+  return out;
 }
 
 function mergeLiveWithStatic(provider, live) {
@@ -251,7 +280,8 @@ function mergeLiveWithStatic(provider, live) {
 
   const staticList = staticModels(provider);
   const staticById = new Map(staticList.map((m) => [m.id, m]));
-  const liveById = new Map(live.map((m) => [m.id, m]));
+  const effectiveLive = dedupeAliasModels(live);
+  const liveById = new Map(effectiveLive.map((m) => [m.id, m]));
   const out = [];
   const seen = new Set();
 
@@ -295,17 +325,20 @@ function mergeLiveWithStatic(provider, live) {
       ),
     );
   }
-  const rest = live
+  const rest = effectiveLive
     .filter((m) => !seen.has(m.id))
     .map((m) => ({ ...m, _score: modelPreferenceScore(m.id) }))
     .sort((a, b) => b._score - a._score || a.id.localeCompare(b.id));
   for (const lm of rest) {
     seen.add(lm.id);
+    // Use the provider's display name when it looks like a real name (has
+    // capitals/spaces); otherwise prettify the canonical id.
+    const displayName = lm.name && lm.name !== lm.id && /[A-Z\s]/.test(lm.name) ? lm.name : prettyModelName(lm.id, provider);
     out.push(
       normalizeModel(
         {
           id: lm.id,
-          name: lm.name || prettyModelName(lm.id, provider),
+          name: displayName,
           context: lm.context || provider.defaultContext || null,
           free: null,
           tags: inferTags(lm.id),

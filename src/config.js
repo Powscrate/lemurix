@@ -31,6 +31,8 @@ export const DEFAULT_CONFIG = {
     'ollama',
   ],
   providers: {},
+  // Model specs pinned by the user, e.g. ["openrouter/z-ai/glm-5.3:free"].
+  favorites: [],
   ui: {
     ascii: false,
     showReasoning: false,
@@ -109,13 +111,18 @@ export function coerceConfigValue(key, rawValue) {
     if (!Number.isFinite(n) || n < 0 || n > 2) throw new ConfigError('temperature must be a number between 0 and 2');
     return n;
   }
-  if (key === 'autoOrder') {
+  if (key === 'autoOrder' || key === 'favorites') {
     if (value.startsWith('[')) {
-      const arr = JSON.parse(value);
-      if (!Array.isArray(arr)) throw new ConfigError('autoOrder must be a list of provider ids');
-      return arr.map(String);
+      let arr;
+      try {
+        arr = JSON.parse(value);
+      } catch {
+        throw new ConfigError(`${key} must be a comma-separated list or a JSON array`);
+      }
+      if (!Array.isArray(arr)) throw new ConfigError(`${key} must be a list`);
+      return [...new Set(arr.map((s) => String(s).trim()).filter(Boolean))];
     }
-    return value.split(',').map((s) => s.trim()).filter(Boolean);
+    return [...new Set(value.split(',').map((s) => s.trim()).filter(Boolean))];
   }
   if (key.startsWith('ui.')) {
     if (['true', '1', 'yes', 'on'].includes(value)) return true;
@@ -144,7 +151,7 @@ export function coerceConfigValue(key, rawValue) {
 }
 
 export function setConfigValue(key, rawValue, config = loadConfig()) {
-  const allowedRoots = ['model', 'mode', 'fallback', 'maxSteps', 'temperature', 'autoOrder', 'ui', 'permissions', 'providers', 'freeOnly'];
+  const allowedRoots = ['model', 'mode', 'fallback', 'maxSteps', 'temperature', 'autoOrder', 'favorites', 'ui', 'permissions', 'providers'];
   const root = String(key).split('.')[0];
   if (!allowedRoots.includes(root)) {
     throw new ConfigError(`Unknown config key: ${key}. Try: model, mode, fallback, maxSteps, temperature, autoOrder, ui.*, permissions.allowOutsideWorkspace, providers.*`);

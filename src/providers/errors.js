@@ -52,15 +52,22 @@ export function extractErrorMessage(bodyText) {
 export function extractErrorInfo(bodyText) {
   let type = '';
   let code = '';
+  let raw = '';
   try {
     const j = JSON.parse(String(bodyText || ''));
     const e = j && typeof j.error === 'object' && j.error ? j.error : j || {};
     type = e.type !== undefined && e.type !== null ? String(e.type) : '';
     code = e.code !== undefined && e.code !== null ? String(e.code) : '';
+    // OpenRouter puts the useful upstream detail (e.g. "temporarily
+    // rate-limited upstream") inside error.metadata.raw while the top-level
+    // message is only "Provider returned error".
+    if (typeof e.raw === 'string') raw = e.raw;
+    else if (e.metadata && typeof e.metadata.raw === 'string') raw = e.metadata.raw;
+    else if (j && j.metadata && typeof j.metadata.raw === 'string') raw = j.metadata.raw;
   } catch {
     /* not JSON */
   }
-  return { type, code };
+  return { type, code, raw };
 }
 
 export function formatProviderName(provider) {
@@ -74,8 +81,11 @@ export function formatProviderName(provider) {
 export function errorFromResponse({ status, bodyText, headers, provider, model }) {
   const providerName = formatProviderName(provider);
   const isMistral = provider?.id === 'mistral';
-  const detail = redactSecrets(extractErrorMessage(bodyText) || (bodyText ? String(bodyText) : ''));
   const errInfo = extractErrorInfo(bodyText);
+  const basicDetail = redactSecrets(extractErrorMessage(bodyText) || (bodyText ? String(bodyText) : ''));
+  const rawDetail = redactSecrets(String(errInfo.raw || '')).replace(/\s+/g, ' ').trim();
+  // Prefer the upstream-specific detail when the provider supplies one.
+  const detail = rawDetail || basicDetail;
   const lower = `${detail} ${errInfo.type} ${errInfo.code} ${String(bodyText || '')}`.toLowerCase();
   const rawLower = String(bodyText || '').toLowerCase();
   const retryAfter = parseRetryAfter(headers?.get?.('retry-after'));
@@ -111,7 +121,7 @@ export function errorFromResponse({ status, bodyText, headers, provider, model }
   } else if (status === 429) {
     code = 'rate_limited';
     retryable = true;
-    message = `${providerName} is rate-limited (HTTP 429).${retryAfter ? ` Retry in about ${Math.ceil(retryAfter)}s.` : ''}`;
+    message = `${providerName} is rate-limited (HTTP 429).${retryAfter ? ` Retry in about ${Math.ceil(retryAfter)}s.` : ''}${detail ? ` ${truncate(detail, 180)}` : ''}`;
   } else if (status === 404) {
     code = /model/.test(lower) ? 'model_not_found' : 'not_found';
     message = `${providerName} returned 404${/model/.test(lower) ? ' for this model' : ''}.${detail ? ` ${truncate(detail, 180)}` : ''}`;

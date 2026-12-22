@@ -1,14 +1,17 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { saveConfig, effectiveMode } from '../config.js';
-import { getProviders, getProvider } from '../providers/registry.js';
+import { getProviders, getProvider, resolveBaseUrl } from '../providers/registry.js';
 import { getCatalog, modelsForProvider } from '../providers/catalog.js';
 import { getCredential, providerConfigured, removeStoredCredential, setStoredCredential } from '../auth.js';
-import { validateCredential, streamChat } from '../providers/client.js';
+import { validateCredential, streamChat, fetchOpenRouterKeyInfo } from '../providers/client.js';
+import { openRouterOAuth } from '../providers/oauth.js';
+import { formatOpenRouterLimits, openRouterLimitsWarning } from '../commands/limits.js';
 import { resolveCandidates } from '../providers/router.js';
 import { runAgent } from '../agent/loop.js';
 import { PermissionManager, MODE_INFO, MODES, nextMode, normalizeMode } from '../permissions.js';
 import { SessionStore, newSession, sessionToMarkdown } from '../session.js';
+import { healthSnapshot } from '../health.js';
 import { createPainter, detectColorLevel, sanitizeTerminal } from '../util/ansi.js';
 import { formatTokens, truncate, estimateTokens, parseModelSpec } from '../util/misc.js';
 import { displayPath, expandHome } from '../paths.js';
@@ -74,7 +77,7 @@ function hydrateItems(session) {
   let calls = new Map();
   for (const m of session.messages || []) {
     if (m.role === 'user') {
-      items.push({ type: 'user', text: String(m.content ?? ''), at: m.at || Date.now() });
+      items.push({ type: 'user', text: String(m.displayText || m.content || ''), at: m.at || Date.now() });
     } else if (m.role === 'assistant') {
       const tcs = Array.isArray(m.tool_calls) ? m.tool_calls : [];
       calls = new Map(tcs.map((tc) => [tc.id, tc]));
@@ -182,6 +185,7 @@ export class TuiApp {
     this._tickTimer = null;
     this._catalogPromise = null;
     this._loginReturn = null;
+    this._oauthAbort = null;
     this._resolveDone = null;
 
     const modelSpec = (typeof this.flags.model === 'string' && this.flags.model) || config.model || 'auto';
@@ -371,6 +375,7 @@ export class TuiApp {
     try {
       this.state.runAbort?.abort();
       this.state.compactAbort?.abort();
+      this._oauthAbort?.abort();
     } catch {
       /* ignore */
     }
@@ -840,6 +845,9 @@ export class TuiApp {
       case 'model':
         await this.handleModelCommand(args);
         break;
+      case 'retry':
+        this.retryLastTurn();
+        break;
       case 'login':
         this.handleLoginCommand(args);
         break;
@@ -874,6 +882,9 @@ export class TuiApp {
         break;
       case 'providers':
         this.handleProvidersInfo();
+        break;
+      case 'limits':
+        await this.handleLimitsCommand();
         break;
       case 'status':
         this.handleStatusInfo();
@@ -1008,6 +1019,14 @@ export class TuiApp {
   }
 
   closeLoginBack() {
+    if (this._oauthAbort) {
+      try {
+        this._oauthAbort.abort();
+      } catch {
+        /* ignore */
+      }
+      this._oauthAbort = null;
+    }
     const ret = this._loginReturn;
     this._loginReturn = null;
     if (ret?.overlay) {
@@ -1081,6 +1100,10 @@ export class TuiApp {
       }
       return;
     }
+    if (k === 'ctrl-o' && ov.provider?.id === 'openrouter') {
+      if (!ov.busy) this._runAsync(this.startOpenRouterOAuth());
+      return;
+    }
     if (ov.busy) return;
     const field = ov.stage === 'account' ? 'accountId' : 'key';
     if (k === 'text' || k === 'paste') {
@@ -1108,6 +1131,44 @@ export class TuiApp {
     }
     if (k === 'enter') {
       this._runAsync(this.submitLoginInput());
+    }
+  }
+
+  /**
+   * OpenRouter browser sign-in (OAuth PKCE) started from the login modal with
+   * Ctrl+O. On success the returned key is placed in the key field and goes
+   * through the normal validation/save flow.
+   */
+  async startOpenRouterOAuth() {
+    const ov = this.state.overlay;
+    if (!ov || ov.type !== 'login' || ov.busy || ov.provider?.id !== 'openrouter') return;
+    ov.busy = true;
+    ov.oauth = true;
+    ov.error = null;
+    this.requestRender();
+    const ac = new AbortController();
+    this._oauthAbort = ac;
+    let authUrl = '';
+    try {
+      const res = await openRouterOAuth({ keyLabel: 'FuseCode', timeoutMs: 180_000, signal: ac.signal, onUrl: (url) => { authUrl = url; } });
+      if (this.disposed || this.state.overlay !== ov) return;
+      ov.busy = false;
+      ov.oauth = false;
+      ov.inputs.key = res.key;
+      await this.submitLoginInput();
+    } catch (err) {
+      if (this.disposed || this.state.overlay !== ov) return;
+      ov.busy = false;
+      ov.oauth = false;
+      if (err?.name === 'AbortError' || err?.code === 'aborted') {
+        this.requestRender();
+        return;
+      }
+      const hint = authUrl && /timed out|browser/i.test(err?.message || '') ? ` If your browser did not open, visit: ${authUrl}` : '';
+      ov.error = `${err?.message || 'Browser sign-in failed.'}${hint}`;
+      this.requestRender();
+    } finally {
+      if (this._oauthAbort === ac) this._oauthAbort = null;
     }
   }
 
@@ -1378,6 +1439,74 @@ export class TuiApp {
     }
   }
 
+  /** Retry the last prompt when the previous turn ended without an assistant reply. */
+  retryLastTurn() {
+    const st = this.state;
+    if (st.running) {
+      this.toast('Agent is already running — press Esc to cancel it first.', 'warn', 2400);
+      return;
+    }
+    if (st.compacting) {
+      this.toast('Compacting… press Esc to cancel first.', 'warn', 2400);
+      return;
+    }
+    const msgs = this.session?.messages || [];
+    const last = msgs[msgs.length - 1];
+    if (!last) {
+      this.toast('Nothing to retry yet.', 'info', 1800);
+      return;
+    }
+    if (last.role !== 'user') {
+      this.toast('Nothing to retry — the last turn already has a response. Send a new message or edit your prompt.', 'info', 3000);
+      return;
+    }
+    // Remove trailing error/notice items after the last user block so the
+    // transcript stays clean, but keep the original user message visible.
+    let lastUserIdx = -1;
+    for (let i = st.items.length - 1; i >= 0; i--) {
+      if (st.items[i].type === 'user') {
+        lastUserIdx = i;
+        break;
+      }
+    }
+    if (lastUserIdx >= 0) st.items = st.items.slice(0, lastUserIdx + 1);
+    st.scroll = 0;
+    this._runAsync(
+      this.startAgentTurn(last.content, {
+        displayText: last.displayText || last.content,
+        appendUserItem: false,
+        appendSessionUser: false,
+      }),
+    );
+  }
+
+  async handleLimitsCommand() {
+    const st = this.state;
+    const provider = getProviders(this.config).find((p) => p.id === 'openrouter');
+    if (!provider) {
+      this.toast('OpenRouter is disabled in your config.', 'warn', 2400);
+      return;
+    }
+    const cred = getCredential(provider);
+    if (!providerConfigured(provider) || !cred.key) {
+      this.toast('OpenRouter is not connected — use /login openrouter first.', 'info', 3200);
+      return;
+    }
+    try {
+      const info = await fetchOpenRouterKeyInfo(cred, { baseUrl: resolveBaseUrl(provider, cred), timeoutMs: 10_000 });
+      if (this.disposed) return;
+      st.items.push({ type: 'notice', level: 'info', text: ['OpenRouter limits (live)', ...formatOpenRouterLimits(info)].join('\n') });
+      const warning = openRouterLimitsWarning(info);
+      if (warning) st.items.push({ type: 'notice', level: 'warn', text: warning });
+      const daily = info.freeDaily ? `OpenRouter free requests: ${info.freeDaily.used}/${info.freeDaily.limit ?? '?'} used today` : 'OpenRouter limits loaded';
+      this.toast(daily, warning ? 'warn' : 'info', 2600);
+      this.requestRender();
+    } catch (err) {
+      if (this.disposed) return;
+      this.toast('Limits check failed: ' + truncate(err?.message || String(err), 90), 'error', 4000);
+    }
+  }
+
   handleProvidersInfo() {
     const providers = getProviders(this.config).filter((p) => !p.invalid);
     const lines = providers.map((p) => {
@@ -1474,10 +1603,13 @@ export class TuiApp {
   // -------------------------------------------------------------------------
 
   buildModelEntries() {
-    const entries = [{ kind: 'auto', id: 'auto', spec: 'auto', configured: true }];
+    const entries = [{ kind: 'auto', id: 'auto', spec: 'auto', configured: true, favorite: false, health: { status: 'unknown' } }];
     const cat = this.state.catalog;
     if (!cat) return entries;
+    const favorites = new Set(Array.isArray(this.config.favorites) ? this.config.favorites : []);
+    const health = healthSnapshot();
     const freeByProvider = new Map();
+    const pinned = [];
     const otherReady = [];
     const otherLocked = [];
     const isRouter = (e) => e.provider.id === 'openrouter' && e.model.id === 'openrouter/free';
@@ -1486,12 +1618,22 @@ export class TuiApp {
       if (!res || !res.models?.length || res.source === 'offline') continue;
       const isConn = Boolean(res.configured);
       for (const m of res.models) {
+        const spec = `${p.id}/${m.id}`;
         // Strict free check: explicit free flag or local models only. Mistral
         // (freemium / API plan required), NVIDIA credits and other paid models
         // are never listed in the free sections.
-        const free = m.free === true || p.tier === 'local';
-        const entry = { kind: 'model', spec: `${p.id}/${m.id}`, provider: p, model: m, configured: isConn, free };
-        if (free) {
+        const entry = {
+          kind: 'model',
+          spec,
+          provider: p,
+          model: m,
+          configured: isConn,
+          free: m.free === true || p.tier === 'local',
+          favorite: favorites.has(spec),
+          health: health.statuses[spec] || { status: 'unknown' },
+        };
+        if (entry.favorite) pinned.push({ ...entry, group: 'favorites' });
+        else if (entry.free) {
           if (!freeByProvider.has(p.id)) freeByProvider.set(p.id, []);
           freeByProvider.get(p.id).push(entry);
         } else {
@@ -1499,7 +1641,7 @@ export class TuiApp {
         }
       }
     }
-    // Section 1: the best free model from every provider (connected or not).
+    // Section 1: the best (non-pinned) free model from every provider.
     // Section 2: every remaining free model, provider by provider.
     const top = [];
     const more = [];
@@ -1514,6 +1656,7 @@ export class TuiApp {
     }
     return [
       ...entries,
+      ...pinned,
       ...top,
       ...more,
       ...otherReady.map((e) => ({ ...e, group: 'other_connected' })),
@@ -1527,6 +1670,8 @@ export class TuiApp {
       entries: this.buildModelEntries(),
       query: '',
       index: 0,
+      freeOnly: false,
+      favoritesOnly: false,
       refreshing: false,
       error: null,
     };
@@ -1534,11 +1679,11 @@ export class TuiApp {
     this._runAsync(this.refreshCatalogsForOverlay());
   }
 
-  rebuildModelOverlay() {
+  rebuildModelOverlay(preferredSpec = null) {
     const ov = this.state.overlay;
     if (!ov || ov.type !== 'model') return;
     const before = pickerFilteredEntries(ov);
-    const prevSpec = before[Math.max(0, Math.min(before.length - 1, ov.index || 0))]?.spec || 'auto';
+    const prevSpec = preferredSpec || before[Math.max(0, Math.min(before.length - 1, ov.index || 0))]?.spec || 'auto';
     ov.entries = this.buildModelEntries();
     const after = pickerFilteredEntries(ov);
     let idx = after.findIndex((e) => e.spec === prevSpec);
@@ -1579,6 +1724,45 @@ export class TuiApp {
     }
     if (k === 'ctrl-r') {
       this._runAsync(this.refreshCatalogsForOverlay());
+      return;
+    }
+    if (k === 'ctrl-f') {
+      ov.freeOnly = !ov.freeOnly;
+      ov.index = 0;
+      this.requestRender();
+      return;
+    }
+    if (k === 'ctrl-b') {
+      const next = !ov.favoritesOnly;
+      if (next && !(ov.entries || []).some((e) => e.favorite)) {
+        this.toast('No favorites yet — press Ctrl+T on a model to pin it first.', 'info', 2400);
+        return;
+      }
+      ov.favoritesOnly = next;
+      ov.index = 0;
+      this.requestRender();
+      return;
+    }
+    if (k === 'ctrl-t') {
+      if (!filtered.length) return;
+      const e = filtered[sel];
+      if (e.kind === 'auto') {
+        this.toast('Auto is always available — pin a specific model with Ctrl+T.', 'info', 2200);
+        return;
+      }
+      const favs = new Set(Array.isArray(this.config.favorites) ? this.config.favorites : []);
+      const added = !favs.has(e.spec);
+      if (added) favs.add(e.spec);
+      else favs.delete(e.spec);
+      this.config.favorites = [...favs];
+      try {
+        saveConfig(this.config);
+      } catch (err) {
+        this.toast('Could not save favorites: ' + err.message, 'warn', 2800);
+      }
+      this.rebuildModelOverlay(e.spec);
+      this.toast(added ? `★ Pinned ${truncate(e.spec, 42)}` : `Unpinned ${truncate(e.spec, 42)}`, added ? 'success' : 'info', 2000);
+      this.requestRender();
       return;
     }
     if (k === 'up' || k === 'shift-tab' || k === 'wheel-up' || k === 'history-prev') {
@@ -1729,12 +1913,12 @@ export class TuiApp {
   // Agent turn
   // -------------------------------------------------------------------------
 
-  async startAgentTurn(promptText, { displayText = null } = {}) {
+  async startAgentTurn(promptText, { displayText = null, appendUserItem = true, appendSessionUser = true } = {}) {
     const st = this.state;
     if (st.running || st.compacting || this.disposed) return;
     if (!this.session) this.session = newSession({ cwd: this.cwd, model: st.modelSpec, mode: st.mode });
     this.session.cwd = this.cwd;
-    st.items.push({ type: 'user', text: displayText ?? promptText, at: Date.now() });
+    if (appendUserItem) st.items.push({ type: 'user', text: displayText ?? promptText, at: Date.now() });
     st.scroll = 0;
     st.running = true;
     st.activeSpec = null;
@@ -1744,7 +1928,8 @@ export class TuiApp {
     this.requestRender();
     try {
       const res = await runAgent({
-        prompt: promptText,
+        prompt: appendSessionUser ? promptText : null,
+        displayText: appendSessionUser ? displayText ?? promptText : null,
         session: this.session,
         store: this.store,
         config: this.config,

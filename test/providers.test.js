@@ -434,12 +434,21 @@ test('router: OpenRouter auto tries concrete free models before the router, resp
   assert.deepEqual(res.candidates.map((c) => c.spec), ['openrouter/c1', 'openrouter/c2', 'openrouter/c3', 'openrouter/c4', 'openrouter/c5', routerSpec]);
   assert.equal(new Set(res.candidates.map((c) => c.spec)).size, res.candidates.length, 'no duplicate candidates');
 
-  // Even if all concrete models are cooling down and the router itself is cooling
-  // down, the chain never dead-ends: explicit model then router, or router alone.
-  res = await resolveCandidates(config, { spec: 'openrouter/c1', catalog, avoid: { ...allConcrete, [routerSpec]: now + 60_000 } });
-  assert.deepEqual(res.candidates.map((c) => c.spec), ['openrouter/c1', routerSpec]);
+  // When the router is cooling down too, auto has no OpenRouter candidates left
+  // and (with no other providers configured) falls back to ignoring cooldowns
+  // rather than dead-ending: concrete models first, then router.
   res = await resolveCandidates(config, { spec: 'auto', catalog, avoid: { ...allConcrete, [routerSpec]: now + 60_000 } });
-  assert.deepEqual(res.candidates.map((c) => c.spec), [routerSpec]);
+  assert.deepEqual(res.candidates.map((c) => c.spec), ['openrouter/c1', 'openrouter/c2', 'openrouter/c3', 'openrouter/c4', routerSpec]);
+  // An explicit model is still tried first even when everything else is cooling down.
+  res = await resolveCandidates(config, { spec: 'openrouter/c1', catalog, avoid: { ...allConcrete, [routerSpec]: now + 60_000 } });
+  assert.deepEqual(res.candidates.map((c) => c.spec), ['openrouter/c1']);
+  // With another provider available, a cooling OpenRouter is skipped entirely in favour of it.
+  const groqProvider = { id: 'groq', name: 'Groq', requiresKey: false, tier: 'free-tier', local: false, invalid: false, dynamic: false };
+  catalog.providers.push(groqProvider);
+  catalog.byProvider.groq = { configured: true, source: 'live', models: [{ id: 'openai/gpt-oss-120b', name: 'GPT-OSS 120B', free: true, recommended: true, tags: [], context: 131072 }] };
+  config.autoOrder = ['openrouter', 'groq'];
+  res = await resolveCandidates(config, { spec: 'auto', catalog, avoid: { ...allConcrete, [routerSpec]: now + 60_000 } });
+  assert.deepEqual(res.candidates.map((c) => c.spec), ['groq/openai/gpt-oss-120b']);
 });
 
 test('catalog: OpenRouter free list parsing filters to free tool-capable chat models', async () => {

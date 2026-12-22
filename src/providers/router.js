@@ -120,12 +120,11 @@ export async function resolveCandidates(config, { spec, allowFallback = config.f
           const picks = fresh.slice(0, OPENROUTER_AUTO_CONCRETE);
           for (const m of picks) add(provider, m.id, m);
           const router = models.find((m) => m.id === 'openrouter/free');
-          if (router) {
-            // Keep the router as the last OpenRouter candidate unless it is
-            // cooling down and we already added fresh concrete candidates in
-            // this auto chain.
-            if (!isAvoided(`${provider.id}/${router.id}`, useAvoid) || picks.length === 0) add(provider, router.id, router);
-          }
+          // The router is the last OpenRouter candidate, skipped while it is
+          // cooling down so auto can move on to other providers. If every
+          // candidate ends up cooling down, resolveCandidates falls back to
+          // build(false) at the end, so auto never dead-ends.
+          if (router && !isAvoided(`${provider.id}/${router.id}`, useAvoid)) add(provider, router.id, router);
           continue;
         }
 

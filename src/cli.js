@@ -9,7 +9,7 @@ import { SessionError } from './session.js';
 import { AuthError } from './auth.js';
 import { MODES } from './permissions.js';
 
-const SUBCOMMANDS = new Set(['run', 'chat', 'tui', 'resume', 'models', 'providers', 'login', 'logout', 'config', 'sessions', 'doctor', 'help', 'version']);
+const SUBCOMMANDS = new Set(['run', 'chat', 'tui', 'resume', 'models', 'providers', 'login', 'logout', 'config', 'sessions', 'doctor', 'limits', 'help', 'version']);
 const VALUE_FLAGS = {
   model: 'model',
   mode: 'mode',
@@ -43,6 +43,10 @@ const BOOL_FLAGS = {
   'no-fallback': 'noFallback',
   'skip-validate': 'skipValidate',
   here: 'here',
+  oauth: 'oauth',
+  headless: 'headless',
+  free: 'free',
+  deep: 'deep',
 };
 const SHORT_FLAGS = { m: 'model', C: 'cwd', c: 'continue', h: 'help', V: 'version', v: 'verbose', q: 'quiet', p: 'print' };
 
@@ -118,13 +122,14 @@ function helpText(ui) {
   row(`${BIN_NAME}`, 'Start the interactive TUI in the current folder');
   row(`${BIN_NAME} "prompt..."`, 'One-shot answer with tools (print mode); reads piped stdin too');
   row(`${BIN_NAME} run [prompt...]`, 'Same as above; supports --json for NDJSON events');
-  row(`${BIN_NAME} models [--all]`, 'List models; live-refreshes free catalogs; --refresh forces');
+  row(`${BIN_NAME} models [--free] [--all]`, 'List models; --free shows only genuinely free models; refreshes live');
   row(`${BIN_NAME} providers`, 'Show providers, status, free notes and signup links');
   row(`${BIN_NAME} login [provider]`, 'Connect a provider (hidden key prompt; validates the key)');
   row(`${BIN_NAME} logout <provider>`, 'Remove a stored key');
   row(`${BIN_NAME} config [list|get|set|path]`, 'View or change settings (e.g. mode, model, autoOrder)');
   row(`${BIN_NAME} sessions [list|show|rm]`, 'List, inspect or delete saved sessions');
-  row(`${BIN_NAME} doctor`, 'Diagnose Node, config, permissions and provider keys');
+  row(`${BIN_NAME} doctor [--deep]`, 'Diagnose setup and keys; --deep sends a tiny live chat probe per provider');
+  row(`${BIN_NAME} limits`, 'Show live OpenRouter usage and free daily request quota');
   row(`${BIN_NAME} resume [id]`, 'Open the TUI with a saved session (latest if no id)');
   row(`${BIN_NAME} help`, 'Show this help');
 
@@ -208,6 +213,11 @@ async function dispatch(parsed, ui) {
     case 'doctor': {
       const { cmdDoctor } = await import('./commands/doctor.js');
       await cmdDoctor(parsed, ui);
+      return;
+    }
+    case 'limits': {
+      const { cmdLimits } = await import('./commands/limits.js');
+      await cmdLimits(parsed, ui);
       return;
     }
     case 'run': {

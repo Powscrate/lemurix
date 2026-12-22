@@ -1,0 +1,451 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+
+import { startMock, sendJson, sendSSE, textAnswer } from './helpers/mock-server.js';
+import { recordModelFailure, recordModelSuccess, modelHealth, healthCooldowns, healthSnapshot, clearModelHealth, healthFile } from '../src/health.js';
+import { errorFromResponse } from '../src/providers/errors.js';
+import { makePkce, buildOpenRouterAuthUrl, exchangeOpenRouterCode, openRouterOAuth } from '../src/providers/oauth.js';
+import { formatOpenRouterLimits, openRouterLimitsWarning } from '../src/commands/limits.js';
+import { fetchOpenRouterKeyInfo, streamChat } from '../src/providers/client.js';
+import { runChecks } from '../src/commands/doctor.js';
+
+function useTempEnv() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fuse-feat-'));
+  process.env.FUSE_CONFIG_DIR = path.join(dir, 'config');
+  process.env.FUSE_DATA_DIR = path.join(dir, 'data');
+  process.env.FUSE_CACHE_DIR = path.join(dir, 'cache');
+  return dir;
+}
+
+// ---------------------------------------------------------------------------
+// Model health cache
+// ---------------------------------------------------------------------------
+
+test('health: cooldowns are recorded, expire, succeed clears them, non-model errors ignored, corrupt file tolerated', () => {
+  useTempEnv();
+  const now = 1_700_000_000_000;
+  const glm = 'openrouter/z-ai/glm-5.3:free';
+
+  // Upstream 429 → 3 minute cooldown; account-level 429 → 5 minutes.
+  assert.equal(recordModelFailure(glm, { code: 'rate_limited', detail: 'z-ai/glm-5.3:free is temporarily rate-limited upstream.', message: 'OpenRouter is rate-limited' }, { now }), 3 * 60_000);
+  assert.equal(modelHealth(glm, { now: now + 1000 }).status, 'limited');
+  assert.equal(modelHealth(glm, { now: now + 1000 }).lastErrorCode, 'rate_limited');
+  assert.equal(modelHealth(glm, { now: now + 3 * 60_000 + 1 }).status, 'degraded');
+  assert.deepEqual(healthCooldowns({ now: now + 1000 }), { [glm]: now + 3 * 60_000 });
+  assert.deepEqual(healthCooldowns({ now: now + 3 * 60_000 + 1 }), {});
+  assert.equal(recordModelFailure('groq/openai/gpt-oss-120b', { code: 'rate_limited', message: 'Too many requests' }, { now }), 5 * 60_000);
+  assert.equal(recordModelFailure('mistral/mistral-5-flash', { code: 'tier_not_allowed', message: 'not available' }, { now }), 24 * 60 * 60_000);
+
+  // Provider-wide errors are not model health problems.
+  for (const code of ['auth_error', 'payment_required', 'network_error', 'server_error', 'aborted']) {
+    assert.equal(recordModelFailure('unknown/model', { code, message: 'nope' }, { now }), 0, `${code} must not be recorded`);
+  }
+  assert.equal(modelHealth('unknown/model', { now }).status, 'unknown');
+
+  // A success clears the cooldown and records latency + lastOkAt.
+  recordModelSuccess(glm, { latencyMs: 1234.4, now: now + 5000 });
+  const ok = modelHealth(glm, { now: now + 6000 });
+  assert.equal(ok.status, 'ok');
+  assert.equal(ok.lastLatencyMs, 1234);
+  assert.equal(ok.lastOkAt, now + 5000);
+  assert.equal(healthCooldowns({ now: now + 6000 })[glm], undefined);
+  const snap = healthSnapshot({ now: now + 6000 });
+  assert.equal(snap.statuses[glm].status, 'ok');
+  assert.equal(snap.statuses['groq/openai/gpt-oss-120b'].status, 'limited');
+
+  clearModelHealth(glm);
+  assert.equal(modelHealth(glm, { now }).status, 'unknown');
+  clearModelHealth();
+  assert.equal(modelHealth('groq/openai/gpt-120b', { now }).status, 'unknown');
+
+  // A corrupt cache file is ignored instead of crashing the agent.
+  fs.mkdirSync(path.dirname(healthFile()), { recursive: true });
+  fs.writeFileSync(healthFile(), 'not json');
+  assert.equal(modelHealth('anything', { now }).status, 'unknown');
+  recordModelSuccess('anything', { now: now + 1 });
+  assert.equal(modelHealth('anything', { now: now + 2 }).status, 'ok');
+});
+
+test('errors: OpenRouter upstream rate-limit details are surfaced and lead to a short cooldown', () => {
+  useTempEnv();
+  const body = JSON.stringify({
+    error: {
+      message: 'Provider returned error',
+      code: 429,
+      metadata: { raw: 'z-ai/glm-5.3:free is temporarily rate-limited upstream. Please retry shortly, or add your own provider key to use your own limits: https://openrouter.ai/workspaces/default/byok' },
+    },
+  });
+  const err = errorFromResponse({
+    status: 429,
+    bodyText: body,
+    headers: new Headers({ 'retry-after': '3' }),
+    provider: { id: 'openrouter', name: 'OpenRouter' },
+    model: 'z-ai/glm-5.3:free',
+  });
+  assert.equal(err.code, 'rate_limited');
+  assert.equal(err.retryAfter, 3);
+  assert.match(err.message, /temporarily rate-limited upstream/);
+  assert.match(err.message, /Retry in about 3s/);
+  assert.match(err.detail, /temporarily rate-limited upstream/);
+  const now = Date.now();
+  assert.equal(recordModelFailure('openrouter/z-ai/glm-5.3:free', err), 3 * 60_000);
+  assert.equal(modelHealth('openrouter/z-ai/glm-5.3:free', { now: now + 1000 }).status, 'limited');
+});
+
+// ---------------------------------------------------------------------------
+// OpenRouter OAuth PKCE
+// ---------------------------------------------------------------------------
+
+test('oauth: PKCE pair is valid and auth URLs include the right parameters', () => {
+  const { verifier, challenge } = makePkce();
+  assert.match(verifier, /^[A-Za-z0-9_-]{43,}$/);
+  assert.equal(challenge, crypto.createHash('sha256').update(verifier).digest('base64url'));
+  const url = new URL(buildOpenRouterAuthUrl({ challenge, callbackUrl: 'http://localhost:51234/callback', state: 'st-123', keyLabel: 'FuseCode Test' }));
+  assert.equal(url.origin + url.pathname, 'https://openrouter.ai/auth');
+  assert.equal(url.searchParams.get('callback_url'), 'http://localhost:51234/callback');
+  assert.equal(url.searchParams.get('code_challenge'), challenge);
+  assert.equal(url.searchParams.get('code_challenge_method'), 'S256');
+  assert.equal(url.searchParams.get('state'), 'st-123');
+  assert.equal(url.searchParams.get('key_label'), 'FuseCode Test');
+  const headless = new URL(buildOpenRouterAuthUrl({ challenge, keyLabel: 'FuseCode' }));
+  assert.equal(headless.searchParams.has('callback_url'), false);
+  assert.equal(headless.searchParams.get('code_challenge_method'), 'S256');
+  // A fresh pair is generated every time.
+  assert.notEqual(makePkce().verifier, verifier);
+});
+
+test('oauth: code exchange sends the verifier and reports success and failures clearly', async () => {
+  const mock = await startMock(async (req, res, body) => {
+    if (req.url === '/auth/keys') {
+      if (body.code === 'good-code' && body.code_challenge_method === 'S256' && typeof body.code_verifier === 'string' && body.code_verifier.length > 20) {
+        return sendJson(res, 200, { key: 'sk-or-v1-oauth-test' });
+      }
+      if (body.code === 'no-key') return sendJson(res, 200, {});
+      return sendJson(res, 403, { error: { message: 'Invalid code or code_verifier' } });
+    }
+    sendJson(res, 404, { error: { message: 'not found' } });
+  });
+  try {
+    const { verifier } = makePkce();
+    const exchangeUrl = `${mock.url.replace(/\/v1$/, '')}/auth/keys`;
+    const ok = await exchangeOpenRouterCode({ code: 'good-code', verifier, exchangeUrl });
+    assert.equal(ok.key, 'sk-or-v1-oauth-test');
+    const sent = mock.state.requests.find((r) => r.url === '/auth/keys');
+    assert.equal(sent.headers['content-type'], 'application/json');
+    assert.equal(sent.body.code, 'good-code');
+    assert.equal(sent.body.code_verifier, verifier);
+    assert.equal(sent.body.code_challenge_method, 'S256');
+
+    await assert.rejects(
+      () => exchangeOpenRouterCode({ code: 'bad-code', verifier, exchangeUrl }),
+      (err) => err.name === 'ProviderError' && err.code === 'oauth_exchange_failed' && /refused the authorization code \(HTTP 403\)/.test(err.message) && /start the login again/i.test(err.message),
+    );
+    await assert.rejects(
+      () => exchangeOpenRouterCode({ code: 'no-key', verifier, exchangeUrl }),
+      (err) => err.code === 'bad_response' && /did not return an API key/.test(err.message),
+    );
+    await assert.rejects(() => exchangeOpenRouterCode({ code: '', verifier, exchangeUrl }), (err) => err.code === 'oauth_invalid');
+  } finally {
+    await mock.close();
+  }
+});
+
+test('oauth: localhost callback flow returns a key and surfaces denial', async () => {
+  const mock = await startMock(async (req, res, body) => {
+    if (req.url === '/auth/keys' && body.code === 'flow-code') return sendJson(res, 200, { key: 'sk-or-v1-flow' });
+    sendJson(res, 403, { error: { message: 'Invalid code or code_verifier' } });
+  });
+  try {
+    const exchangeUrl = `${mock.url.replace(/\/v1$/, '')}/auth/keys`;
+    let seenState = null;
+    let seenCallback = null;
+    const res = await openRouterOAuth({
+      launchBrowser: false,
+      exchangeUrl,
+      timeoutMs: 5000,
+      keyLabel: 'FuseCode',
+      onUrl: (authUrl) => {
+        const u = new URL(authUrl);
+        seenState = u.searchParams.get('state');
+        seenCallback = u.searchParams.get('callback_url');
+        const cb = new URL(seenCallback);
+        cb.searchParams.set('code', 'flow-code');
+        cb.searchParams.set('state', seenState);
+        // Hit our local callback shortly after openRouterOAuth starts waiting.
+        setTimeout(() => {
+          fetch(cb).catch(() => {});
+        }, 20);
+      },
+    });
+    assert.equal(res.key, 'sk-or-v1-flow');
+    assert.match(seenCallback, /^http:\/\/localhost:\d+\/callback$/);
+    assert.ok(seenState && seenState.length >= 16);
+    const exchanged = mock.state.requests.find((r) => r.url === '/auth/keys');
+    assert.equal(exchanged.body.code, 'flow-code');
+    assert.equal(exchanged.body.code_challenge_method, 'S256');
+
+    // Wrong state is rejected without calling the exchange endpoint.
+    const before = mock.state.calls;
+    await assert.rejects(
+      () =>
+        openRouterOAuth({
+          launchBrowser: false,
+          exchangeUrl,
+          timeoutMs: 5000,
+          onUrl: (authUrl) => {
+            const cb = new URL(new URL(authUrl).searchParams.get('callback_url'));
+            cb.searchParams.set('code', 'flow-code');
+            cb.searchParams.set('state', 'wrong-state');
+            setTimeout(() => {
+              fetch(cb).catch(() => {});
+            }, 20);
+          },
+        }),
+      (err) => err.code === 'oauth_invalid',
+    );
+    assert.equal(mock.state.calls, before, 'invalid callback must not exchange anything');
+
+    // User denies access.
+    await assert.rejects(
+      () =>
+        openRouterOAuth({
+          launchBrowser: false,
+          exchangeUrl,
+          timeoutMs: 5000,
+          onUrl: (authUrl) => {
+            const cb = new URL(new URL(authUrl).searchParams.get('callback_url'));
+            cb.searchParams.set('error', 'access_denied');
+            cb.searchParams.set('state', new URL(authUrl).searchParams.get('state'));
+            setTimeout(() => {
+              fetch(cb).catch(() => {});
+            }, 20);
+          },
+        }),
+      (err) => err.code === 'oauth_denied',
+    );
+
+    // Abort cancels a pending browser flow.
+    const ac = new AbortController();
+    const pending = openRouterOAuth({ launchBrowser: false, exchangeUrl, timeoutMs: 5000, signal: ac.signal, onUrl: () => setTimeout(() => ac.abort(), 20) });
+    await assert.rejects(pending, (err) => err.name === 'AbortError' || err.code === 'aborted');
+  } finally {
+    await mock.close();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// OpenRouter limits
+// ---------------------------------------------------------------------------
+
+test('limits: formatting and warnings for quotas and spend', () => {
+  const base = { isFreeTier: true, usage: 0, usageDaily: 0, usageWeekly: 0, usageMonthly: 0, limit: null, limitRemaining: null, rateLimit: { requests: -1, interval: '10s', note: 'deprecated' } };
+  const exhausted = { ...base, freeDaily: { used: 52, limit: 50, remaining: 0 } };
+  let lines = formatOpenRouterLimits(exhausted);
+  assert.ok(lines.some((l) => /Free model requests: 52 \/ 50 used today · 0 remaining · LIMIT REACHED/.test(l)));
+  assert.ok(lines.some((l) => /Plan: Free tier/.test(l)));
+  assert.ok(lines.some((l) => /Key spending limit: none set/.test(l)));
+  assert.ok(!lines.some((l) => /Rate limit:/.test(l)), 'negative deprecated rate limit is hidden');
+  assert.match(openRouterLimitsWarning(exhausted), /cap is reached \(52\/50\)/);
+
+  const low = { ...base, isFreeTier: false, usage: 1.5, usageDaily: 0.2, usageWeekly: 0.7, usageMonthly: 1.5, limit: 10, limitRemaining: 8.5, freeDaily: { used: 47, limit: 1000, remaining: 3 }, rateLimit: { requests: 20, interval: '1m' } };
+  lines = formatOpenRouterLimits(low);
+  assert.ok(lines.some((l) => /Usage: \$1\.50 total · \$0\.20 today · \$0\.70 this week · \$1\.50 this month/.test(l)));
+  assert.ok(lines.some((l) => /Key spending limit: \$10\.00 · \$8\.50 remaining/.test(l)));
+  assert.ok(lines.some((l) => /Rate limit: 20 requests \/ 1m/.test(l)));
+  assert.match(openRouterLimitsWarning(low), /Only 3 OpenRouter free requests left today/);
+
+  const healthy = { ...base, freeDaily: { used: 5, limit: 50, remaining: 45 } };
+  assert.equal(openRouterLimitsWarning(healthy), '');
+  assert.equal(openRouterLimitsWarning({ ...base, freeDaily: null }), '');
+});
+
+test('limits: fetchOpenRouterKeyInfo normalizes /key and maps auth errors', async () => {
+  const mock = await startMock(async (req, res) => {
+    if (req.url === '/v1/key') {
+      if (req.headers.authorization !== 'Bearer good-key') return sendJson(res, 401, { error: { message: 'No auth credentials found' } });
+      return sendJson(res, 200, {
+        data: {
+          label: 'sk-or-v1-abc...xyz',
+          is_free_tier: true,
+          usage: 0,
+          usage_daily: 0,
+          usage_weekly: 0,
+          usage_monthly: 0,
+          limit: null,
+          limit_remaining: null,
+          free_model_daily_requests: { used: 12, limit: 50, remaining: 38 },
+          rate_limit: { requests: -1, interval: '10s', note: 'deprecated' },
+        },
+      });
+    }
+    sendJson(res, 404, { error: { message: 'not found' } });
+  });
+  try {
+    const info = await fetchOpenRouterKeyInfo({ key: 'good-key' }, { baseUrl: mock.url });
+    assert.equal(info.isFreeTier, true);
+    assert.deepEqual(info.freeDaily, { used: 12, limit: 50, remaining: 38 });
+    assert.equal(info.limit, null);
+    assert.equal(info.rateLimit.requests, -1);
+    await assert.rejects(
+      () => fetchOpenRouterKeyInfo({ key: 'bad-key' }, { baseUrl: mock.url }),
+      (err) => err.name === 'ProviderError' && err.code === 'auth_error' && err.status === 401,
+    );
+    await assert.rejects(() => fetchOpenRouterKeyInfo({ key: '' }, { baseUrl: mock.url }), (err) => err.code === 'auth_error' && /not connected/.test(err.message));
+  } finally {
+    await mock.close();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// doctor --deep
+// ---------------------------------------------------------------------------
+
+test('doctor --deep sends a tiny chat probe per connected provider and records health', async () => {
+  useTempEnv();
+  const mock = await startMock(async (req, res, body) => {
+    if (req.url === '/v1/models') return sendJson(res, 200, { data: [{ id: 'good-model', context_length: 32000 }, { id: 'bad-model', context_length: 32000 }] });
+    if (req.url === '/v1/chat/completions') {
+      if (body.model === 'bad-model') return sendJson(res, 402, { error: { message: 'You need a subscription to access this API.', type: 'billing_no_api_budget_configured' } });
+      return sendSSE(res, textAnswer(['ok']));
+    }
+    sendJson(res, 404, {});
+  });
+  try {
+    fs.mkdirSync(process.env.FUSE_CONFIG_DIR, { recursive: true });
+    fs.writeFileSync(
+      path.join(process.env.FUSE_CONFIG_DIR, 'config.json'),
+      JSON.stringify({
+        model: 'auto',
+        mode: 'ask',
+        autoOrder: ['good', 'bad'],
+        providers: {
+          good: { name: 'Good Mock', baseUrl: mock.url, requiresKey: false, tier: 'custom', local: false, models: [{ id: 'good-model', recommended: true, free: true }] },
+          bad: { name: 'Bad Mock', baseUrl: mock.url, requiresKey: false, tier: 'custom', local: false, models: [{ id: 'bad-model', recommended: true, free: true }] },
+        },
+      }),
+    );
+
+    // Shallow run: no chat completion is sent.
+    const shallow = await runChecks();
+    assert.equal(mock.state.requests.filter((r) => r.url === '/v1/chat/completions').length, 0);
+    assert.equal(shallow.checks.find((c) => c.name === 'Good Mock').status, 'ok');
+
+    const { checks, ok } = await runChecks({ deep: true });
+    const good = checks.find((c) => c.name === 'Good Mock');
+    const bad = checks.find((c) => c.name === 'Bad Mock');
+    assert.equal(good.status, 'ok');
+    assert.match(good.detail, /deep chat OK \(good-model, \d+ms\)/);
+    assert.equal(bad.status, 'warn');
+    assert.match(bad.detail, /deep chat failed \(bad-model\): .*HTTP 402/);
+    assert.match(bad.hint, /Add credits/);
+    assert.equal(ok, true, 'warnings do not make doctor fail');
+    const probes = mock.state.requests.filter((r) => r.url === '/v1/chat/completions');
+    assert.deepEqual(probes.map((r) => r.body.model).sort(), ['bad-model', 'good-model']);
+    assert.ok(probes.every((r) => r.body.stream === true && r.body.max_tokens === 16 && r.body.messages.length === 1));
+
+    // Health cache recorded the working probe; the 402 (billing) is provider-wide and not recorded.
+    const snap = healthSnapshot();
+    assert.equal(snap.statuses['good/good-model'].status, 'ok');
+    assert.equal(snap.statuses['bad/bad-model']?.status || 'unknown', 'unknown');
+  } finally {
+    await mock.close();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// CLI integration: models --free, limits --json
+// ---------------------------------------------------------------------------
+
+function runCli(args, env) {
+  const bin = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'bin', 'fuse.js');
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [bin, ...args], { env: { ...process.env, ...env }, cwd: path.dirname(bin) });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.setEncoding('utf8');
+    child.stderr.setEncoding('utf8');
+    child.stdout.on('data', (d) => (stdout += d));
+    child.stderr.on('data', (d) => (stderr += d));
+    child.on('error', reject);
+    child.on('close', (code) => resolve({ code, stdout, stderr }));
+  });
+}
+
+test('cli: models --free and limits --json work end-to-end with a custom OpenRouter base URL', async () => {
+  useTempEnv();
+  const mock = await startMock(async (req, res) => {
+    if (req.url === '/v1/models') {
+      return sendJson(res, 200, { data: [{ id: 'free-one', name: 'Free One', context_length: 64000 }, { id: 'paid-one', name: 'Paid One', context_length: 64000 }] });
+    }
+    if (req.url === '/v1/key') {
+      return sendJson(res, 200, { data: { is_free_tier: true, usage: 0, free_model_daily_requests: { used: 7, limit: 50, remaining: 43 }, rate_limit: { requests: -1, interval: '10s' } } });
+    }
+    sendJson(res, 404, { error: { message: 'not found' } });
+  });
+  try {
+    fs.mkdirSync(process.env.FUSE_CONFIG_DIR, { recursive: true });
+    fs.writeFileSync(
+      path.join(process.env.FUSE_CONFIG_DIR, 'config.json'),
+      JSON.stringify({
+        model: 'auto',
+        mode: 'ask',
+        autoOrder: ['mock'],
+        providers: {
+          mock: {
+            name: 'Mock AI',
+            baseUrl: mock.url,
+            requiresKey: false,
+            tier: 'custom',
+            local: false,
+            models: [
+              { id: 'free-one', name: 'Free One', recommended: true, free: true, context: 64000 },
+              { id: 'paid-one', name: 'Paid One', free: false, context: 64000 },
+            ],
+          },
+          openrouter: { baseUrl: mock.url },
+        },
+      }),
+    );
+    const env = {
+      FUSE_CONFIG_DIR: process.env.FUSE_CONFIG_DIR,
+      FUSE_DATA_DIR: process.env.FUSE_DATA_DIR,
+      FUSE_CACHE_DIR: process.env.FUSE_CACHE_DIR,
+      OPENROUTER_API_KEY: 'test-openrouter-key',
+    };
+
+    const models = await runCli(['models', '--free', '--provider', 'mock', '--json'], env);
+    assert.equal(models.code, 0, models.stderr);
+    const entries = JSON.parse(models.stdout);
+    assert.deepEqual(entries.map((e) => e.id), ['free-one'], 'paid models are filtered out by --free');
+    assert.equal(entries[0].free, true);
+    assert.equal(entries[0].provider, 'mock');
+
+    const all = await runCli(['models', '--provider', 'mock', '--json'], env);
+    assert.equal(all.code, 0, all.stderr);
+    assert.deepEqual(JSON.parse(all.stdout).map((e) => e.id).sort(), ['free-one', 'paid-one']);
+
+    const limits = await runCli(['limits', '--json'], env);
+    assert.equal(limits.code, 0, limits.stderr);
+    const info = JSON.parse(limits.stdout);
+    assert.equal(info.provider, 'openrouter');
+    assert.equal(info.isFreeTier, true);
+    assert.deepEqual(info.freeDaily, { used: 7, limit: 50, remaining: 43 });
+    assert.equal(mock.state.requests.some((r) => r.url === '/v1/key' && r.headers.authorization === 'Bearer test-openrouter-key'), true);
+
+    // Unknown flags are still rejected cleanly, and the new flags are accepted.
+    const bad = await runCli(['models', '--nope'], env);
+    assert.equal(bad.code, 2);
+    assert.match(bad.stderr, /Unknown option --nope/);
+  } finally {
+    await mock.close();
+  }
+});
+
+// Keep streamChat import referenced for future deep-probe tests.
+void streamChat;

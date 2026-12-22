@@ -5,7 +5,7 @@
 `fuse` is a zero-dependency AI coding CLI for your terminal. It fuses the free tiers of OpenRouter, Google Gemini, Groq, Cerebras, SambaNova, Cohere, NVIDIA NIM and Cloudflare Workers AI — plus local models through Ollama or LM Studio and any OpenAI-compatible endpoint — into **one coding agent** that reads, edits, searches, runs commands, verifies its work and fails over automatically when a free quota runs out. Mistral is a first-class provider too if you have API access.
 
 ```text
-$ fuse login openrouter        # or groq, gemini, ollama, mistral, ...
+$ fuse login openrouter        # browser sign-in (OAuth) — or paste a key with k
 $ fuse                         # interactive TUI in the current folder
 $ fuse "add tests for the auth middleware and run them"
 ```
@@ -14,12 +14,15 @@ $ fuse "add tests for the auth middleware and run them"
 
 ## Why FuseCode
 
-- **Free-first router with real failover.** The model picker lists free models first — **Free · top pick from each provider**, then **More free models** — before any plan-gated models. `auto` tries concrete free models (for OpenRouter, several concrete `:free` models before the generic `openrouter/free` router), skips models that recently failed via per-session cooldowns, and moves across providers on rate limits, auth errors, HTTP 402/403 plan restrictions, outages, missing models or unsupported features — even mid-conversation, between steps. Transient errors on the last remaining provider are retried.
-- **A real coding agent.** Seven tools cover reading, writing, exact edits, directory listing, globbing, grep and shell commands. It reads before editing, runs tests, iterates on failures and summarises what changed.
+- **Free-first router with real failover.** The model picker lists free models first — **Free · top pick from each provider**, then **More free models** — before any plan-gated models. `auto` tries concrete free models (for OpenRouter, several concrete `:free` models before the generic `openrouter/free` router), skips models that recently failed using cross-session health + per-session cooldowns, and moves across providers on rate limits, auth errors, HTTP 402/403 plan restrictions, outages, missing models or unsupported features — even mid-conversation, between steps. Transient errors on the last remaining provider are retried.
+- **Knows which free models are healthy and how much quota is left.** Every real request updates a local health cache (`~/.cache/fusecode/health.json`); the picker marks models as `rate-limited recently` / `failed recently` with a `!` marker, `fuse doctor --deep` sends a tiny live chat probe per connected provider, and `fuse limits` / `/limits` shows OpenRouter's live usage and free daily request quota.
+- **Favorites and free-only filtering.** Pin models with `Ctrl+T` in the picker (saved in `config.favorites`), toggle `Ctrl+F` free-only and `Ctrl+B` favorites-only, or run `fuse models --free`.
+- **Browser sign-in for OpenRouter.** `fuse login openrouter` uses OAuth PKCE with a temporary localhost callback (or prints a code for headless machines with `--oauth --headless`); no API key copy-paste needed. The TUI offers the same flow with `Ctrl+O` on the OpenRouter login screen.
+- **A real coding agent.** Seven tools cover reading, writing, exact edits, directory listing, globbing, grep and shell commands. It reads before editing, runs tests, iterates on failures and summarises what changed. `/retry` re-runs the last prompt after an error or cancellation.
 - **A TUI you will actually enjoy.** Truecolor ember theme, live Markdown with syntax-highlighted code blocks and tables, streaming reasoning, compact tool cards, searchable model picker, diff previews before edits, approval modal, provider setup inside the app, slash commands and saved sessions.
 - **Explicit permissions, safe defaults.** Three modes — **Plan**, **Ask**, **Auto**. Risky commands (`sudo`, `rm -r`, `git push --force`, `curl | sh`, publishes, …) always ask; catastrophic commands (`rm -rf /`, `mkfs`, disk overwrites, fork bombs, shutdown) are blocked outright. Files outside the workspace and credential-like files (`.env`, private keys, `auth.json`) need approval even in Auto mode.
 - **Multi-provider, one protocol.** Every provider speaks OpenAI-compatible Chat Completions, so one small client covers all of them. Live `/models` catalogs are refreshed and cached for 12 hours; OpenRouter's free, tool-capable list is fetched live.
-- **Zero runtime dependencies.** Plain Node.js ESM (20+). No build step, no SDK bloat, fast startup. MIT licensed.
+- **Zero runtime dependencies.** Plain Node.js ESM (20+). No build step, no SDK bloat, fast startup. Proprietary source, free to use through official builds.
 - **Yours locally.** Keys live in `~/.config/fusecode/auth.json` (`0600`), sessions in `~/.local/share/fusecode/sessions`. Nothing is sent anywhere except the provider you choose.
 
 | Chat, tools & Markdown | Permission previews |
@@ -50,13 +53,14 @@ fuse
 Or connect a hosted free tier (in the TUI you can just type `/login`):
 
 ```bash
-fuse login openrouter    # one key, many free :free tool-capable models
+fuse login openrouter    # browser sign-in (OAuth PKCE); choose k to paste a key instead
 fuse login groq          # free tier: gpt-oss-120b, gpt-oss-20b, qwen3.8-27b
 fuse login gemini        # free tier; daily quotas are small on Flash models
 fuse login mistral       # supported; API usage needs a paid plan/credits (see below)
+fuse limits              # OpenRouter live usage + free daily request quota
 ```
 
-`fuse login` hides your key while you type, validates it against the provider, and stores it locally with `0600` permissions. You can also skip stored keys and use environment variables (see [Providers](#providers)).
+`fuse login` hides your key while you type (OpenRouter opens the browser instead), validates it against the provider, and stores it locally with `0600` permissions. For SSH/remote boxes: `fuse login openrouter --oauth --headless` prints a URL and asks you to paste the authorization code. You can also skip stored keys and use environment variables (see [Providers](#providers)).
 
 ## Providers (as of December 2026)
 
@@ -109,7 +113,8 @@ Click-free approval modal: **←/→** choose, **Enter** confirm, **1/2/3** quic
 | `↑` / `↓` | Scroll the transcript by 3 lines when the prompt is empty and the conversation overflows; while typing (or browsing history) they browse prompt history; in overlays they move the selection |
 | `Ctrl+P` / `Ctrl+N` | Prompt history from anywhere in the prompt (even when the prompt is empty or scrolled) |
 | `Home` / `End` | Jump to the top / latest of the transcript when the prompt is empty; otherwise move within the input line |
-| `Ctrl+O` | Expand/collapse tool output and diffs |
+| In model picker: `Ctrl+F` / `Ctrl+B` / `Ctrl+T` | Toggle free-only filter · toggle favorites-only filter · pin/unpin the selected model (`★`) |
+| `Ctrl+O` | Expand/collapse tool output and diffs — or start browser sign-in on the OpenRouter login screen |
 | `Ctrl+T` | Expand/collapse model reasoning |
 | `Ctrl+L` | Force a full redraw |
 | `Ctrl+R` | Refresh live catalogs inside the model picker |
@@ -122,7 +127,9 @@ Bracketed paste is supported, including multi-line pastes into the composer. Whe
 | Command | What it does |
 | --- | --- |
 | `/help` | Scrollable help: keys, commands, modes, internals |
-| `/model [spec]` | Open the searchable model picker, or set e.g. `/model groq/openai/gpt-oss-120b`, `/model auto`, `/model mistral/mistral-small-latest` |
+| `/model [spec]` | Open the searchable model picker (free-only `Ctrl+F`, favorites `Ctrl+B`, pin `Ctrl+T`), or set e.g. `/model groq/openai/gpt-oss-120b`, `/model auto`, `/model mistral/mistral-small-latest` |
+| `/retry` | Retry the last prompt after an error, rate limit or cancellation |
+| `/limits` | Live OpenRouter usage + free daily request quota (with a warning when nearly/fully used) |
 | `/login [provider]` | Connect a provider inside the TUI (hidden input, live key validation, optional Account ID step) |
 | `/logout [provider]` | Remove a stored key (environment variables are not touched) |
 | `/mode [ask\|auto\|plan]` | Change mode; no argument cycles |
@@ -140,8 +147,8 @@ Bracketed paste is supported, including multi-line pastes into the composer. Whe
 
 ### Overlays
 
-- **Model picker** — `auto` first, then **Free · top pick from each provider** (one best free model per provider; connected ones are ready to use, unconnected ones are marked `needs key`), then **More free models** across all providers, then **Connected · may need credits / plan** (for example Mistral and NVIDIA) and **Not connected · other models**. Type to filter by provider, model name, tag, `free`, or `needs key`; selecting an unconnected model takes you straight to its login modal and then activates it. On OpenRouter, concrete `:free` models are ranked above the generic `openrouter/free` fallback router, which sits at the end of the free list with a `fallback router` label.
-- **Login** — pick a provider or go directly to its key screen, paste the hidden key, optional Account ID for Cloudflare, validate, save, refresh that provider's catalog.
+- **Model picker** — `auto` first, then pinned **★ Favorites** (if any), **Free · top pick from each provider** (one best free model per provider; connected ones are ready to use, unconnected ones are marked `needs key`), **More free models** across all providers, **Connected · may need credits / plan** (for example Mistral and NVIDIA) and **Not connected · other models**. Recently failed models carry a yellow `!` gutter marker and `rate-limited recently` / `failed recently` in their description (from the shared health cache). Type to filter by provider, model name, tag, `free`, `ready`, `limited`, or `needs key`; `Ctrl+F` toggles free-only, `Ctrl+B` toggles favorites-only, `Ctrl+T` pins/unpins, `Ctrl+R` refreshes. Selecting an unconnected model takes you straight to its login modal and then activates it. On OpenRouter, concrete `:free` models are ranked above the generic `openrouter/free` fallback router, which sits at the end of the free list with a `fallback router` label.
+- **Login** — pick a provider or go directly to its key screen, paste the hidden key, optional Account ID for Cloudflare, validate, save, refresh that provider's catalog. For OpenRouter, `Ctrl+O` starts browser sign-in (OAuth PKCE with a localhost callback) and shows a waiting spinner until the browser redirects back.
 - **Approval** — title, target and metadata, unified diff or command preview, risk warning, reason, and three actions. Diffs show hunk headers, context, additions and deletions; new files show `+` lines.
 - **Sessions** — scrollable list of this folder's saved sessions with relative time, message count and model.
 - **Help** — scrollable reference.
@@ -193,13 +200,14 @@ fuse -m mistral/mistral-small-latest "review my error handling"
 | --- | --- |
 | `fuse` | Interactive TUI in the current folder |
 | `fuse "prompt..."` / `fuse run [...]` | One-shot answer with tools (`--json` for NDJSON) |
-| `fuse models [--all] [--provider id] [--limit n] [--refresh] [--json]` | Model listing; live-refreshes catalogs; `--limit 0` shows everything |
+| `fuse models [--free] [--all] [--provider id] [--limit n] [--refresh] [--json]` | Model listing; `--free` shows only genuinely free/local models; live-refreshes catalogs; `--limit 0` shows everything |
 | `fuse providers [--refresh] [--json]` | Provider states, credential sources, free notes, signup links |
-| `fuse login [provider] [--key key] [--account-id id] [--skip-validate]` | Connect a provider; interactive picker when run in a TTY with no argument |
+| `fuse login [provider] [--key key] [--oauth] [--headless] [--account-id id] [--skip-validate]` | Connect a provider; OpenRouter supports browser OAuth (or `--headless` code paste); interactive picker when run in a TTY with no argument |
 | `fuse logout <provider>` | Remove a stored key |
-| `fuse config [list\|get <key>\|set <key> <value>\|path]` | Inspect or change configuration |
+| `fuse config [list\|get <key>\|set <key> <value>\|path]` | Inspect or change configuration (including `favorites`, e.g. `fuse config set favorites "openrouter/z-ai/glm-5.3:free,groq/openai/gpt-oss-120b"`) |
 | `fuse sessions [list\|show <id>\|rm <id>] [--here] [--json]` | Manage saved sessions |
-| `fuse doctor [--json]` | Check Node, folders, permissions, shell/git/PATH and every provider/key |
+| `fuse doctor [--deep] [--json]` | Check Node, folders, permissions, shell/git/PATH and every provider/key; `--deep` sends a tiny live chat probe per connected provider and updates the health cache |
+| `fuse limits [--json]` | Live OpenRouter usage, spending limit and free daily request quota (`/api/v1/key`) |
 | `fuse resume [id]` | Open the TUI with a session (latest in this folder if omitted) |
 | `fuse help` / `fuse --version` | Help / version |
 
@@ -216,7 +224,8 @@ Common options: `-m, --model <spec>`, `--mode <ask|auto|plan>`, `--auto`, `--ask
 ```
 
 - **`auto`** builds a chain from `autoOrder` (custom providers not listed are appended) and skips anything not connected. For **OpenRouter** it tries up to four concrete free models first (recommended/top-ranked first), then the generic `openrouter/free` router as that provider's safety net — so one upstream rate-limited `:free` model no longer forces the router. For other providers it takes the recommended model (locally best-looking coding model for Ollama/LM Studio; otherwise the first curated/live recommended model). It tries candidates in order until one succeeds; the successful model stays first for the next step of the same turn.
-- **Session cooldowns:** models that fail with a model-specific error — upstream/account 429 (3–5 minutes), `tier_not_allowed`, `model_not_found` or unsupported tools (24 hours) — are skipped by the auto chain on later turns in that session. Cooldowns are ignored if they would leave no candidates, so auto never dead-ends. An explicit `provider/model` is always tried first even if it is cooling down.
+- **Session cooldowns + global health:** models that fail with a model-specific error — upstream/account 429 (3–5 minutes), `tier_not_allowed`, `model_not_found` or unsupported tools (24 hours) — are skipped by the auto chain on later turns. Cooldowns live both in the session and in a shared `~/.cache/fusecode/health.json` cache (updated by real requests and `fuse doctor --deep`), so a free model that just failed upstream is skipped in every session and marked with `!` in the picker. If cooldowns would leave no candidates, auto ignores them rather than dead-ending. An explicit `provider/model` is always tried first even if it is cooling down. Because a cooling OpenRouter is skipped in favour of other providers, `auto` moves quickly to Groq/Gemini/etc. when OpenRouter's free daily cap is exhausted.
+- **Quotas & limits:** `fuse limits` (or `/limits` in the TUI) reads OpenRouter's live `/key` endpoint and shows spend, spending cap and the **free model daily request counter** (`used / limit / remaining`), with a warning when the cap is reached or nearly reached. OpenRouter's upstream 429 detail (e.g. `temporarily rate-limited upstream`) is surfaced verbatim in notices and used to apply the shorter 3-minute cooldown.
 - **Explicit `provider/model`** starts with that model, then (unless `"fallback": false` or `--no-fallback`) continues through the auto chain — for OpenRouter that includes other fresh free models and the router, then other providers. If the explicit provider isn't connected, FuseCode tells you and falls back if it can; with fallback disabled it returns an actionable error (`fuse login …`).
 - **Routed models are visible:** when a router answers through another upstream model (e.g. `openrouter/free → nvidia/nemotron-3.5-lightning:free`), the response header and stored message show the actual model that answered.
 - **Retries:** when no other candidate remains, HTTP 429 / 5xx errors are retried up to two times (honouring small `Retry-After` values) if nothing has streamed yet.
@@ -233,7 +242,8 @@ Everything lives under XDG paths (override with `FUSE_CONFIG_DIR`, `FUSE_DATA_DI
 | --- | --- |
 | `~/.config/fusecode/config.json` | Settings (created with `0600`) |
 | `~/.config/fusecode/auth.json` | Stored provider keys (`0600`, folder `0700`) |
-| `~/.cache/fusecode/models.json` | 12-hour model catalog cache |
+| `~/.cache/fusecode/models.json` | Model catalog cache (refreshed after 12 hours or on `--refresh` / `Ctrl+R`) |
+| `~/.cache/fusecode/health.json` | Cross-session model health: last success/failure, latency, short cooldowns |
 | `~/.local/share/fusecode/sessions/<id>.json` | Session transcripts, summaries and usage |
 
 ```jsonc
@@ -244,6 +254,7 @@ Everything lives under XDG paths (override with `FUSE_CONFIG_DIR`, `FUSE_DATA_DI
   "maxSteps": 40,
   "temperature": 0.2,
   "autoOrder": ["openrouter", "groq", "ollama"],
+  "favorites": ["openrouter/nvidia/nemotron-3-ultra-550b-a55b:free", "groq/openai/gpt-oss-120b"],
   "ui": { "ascii": false, "showReasoning": false, "animations": true, "mouse": true },
   "permissions": { "allowOutsideWorkspace": false },
   "additionalDirs": ["~/shared-libs"], // allowed roots for every session
@@ -271,33 +282,35 @@ Everything lives under XDG paths (override with `FUSE_CONFIG_DIR`, `FUSE_DATA_DI
 - `baseUrl` may contain `{account_id}`; Cloudflare uses this with `needsAccountId`/`accountIdEnv`.
 - Custom providers are queried for `/models` live; their `models` list is used as curated metadata/fallback. Built-in provider overrides with `models` prepend extra models.
 - Set `"enabled": false` on a provider to hide it.
-- Config keys can be changed with `fuse config set`, e.g. `fuse config set mode auto`, `fuse config set autoOrder openrouter,groq,ollama`, `fuse config set ui.ascii true`.
+- Config keys can be changed with `fuse config set`, e.g. `fuse config set mode auto`, `fuse config set autoOrder openrouter,groq,ollama`, `fuse config set favorites "openrouter/z-ai/glm-5.3:free,groq/openai/gpt-oss-120b"`, `fuse config set ui.ascii true`. In the TUI model picker, `Ctrl+T` pins/unpins models directly into `favorites`.
 
 Model spec format is always `provider/model-id` at the **first** slash; model IDs may contain slashes themselves (e.g. `groq/openai/gpt-oss-120b`, `openrouter/z-ai/glm-5.3:free`).
 
 ## Development
 
 ```bash
-node --test test/*.test.js     # 75 unit/integration tests (no network, no keys)
+node --test test/*.test.js     # 86 unit/integration tests (no network, no keys)
 npm run check                  # syntax-check every JS file
 node bin/fuse.js --help
 ```
 
-Tests use local mock OpenAI-compatible servers to exercise real HTTP streaming, fragmented tool calls, retries, failover, approvals, cancellation, context trimming, tools, CLI parsing, keyboard parsing and rendered TUI frames. No test needs an API key or touches your real config.
+Tests use local mock OpenAI-compatible servers to exercise real HTTP streaming, fragmented tool calls, retries, failover, approvals, cancellation, context trimming, tools, CLI parsing, keyboard parsing, model health, OpenRouter OAuth/limits, `doctor --deep`, rendered TUI frames and the `models --free` / `limits --json` CLI paths. No test needs an API key or touches your real config.
 
 ```
 bin/fuse.js              CLI entry point
 src/cli.js               argument parsing, help, dispatch
-src/config.js, auth.js   config & credential storage (0600), env fallback, redaction helpers
+src/config.js, auth.js   config & credential storage (0600), env fallback, redaction helpers, favorites
+src/health.js            cross-session model health cache + cooldowns (~/.cache/fusecode/health.json)
 src/paths.js             XDG config/data/cache/session paths
 src/providers/
-  registry.js            providers, tiers, curated fallback models, env keys
-  client.js              OpenAI-compatible client: SSE streaming, /models, credential validation
-  catalog.js             live catalogs, OpenRouter free filter, 12h cache, merge/sort
-  router.js              explicit/auto candidate chains & notes
-  errors.js              error classification (rate limit, auth, 402, context, network…)
+  registry.js            providers, tiers, curated fallback models, env keys, isFreeModel()
+  client.js              OpenAI-compatible client: SSE streaming, /models, validation, /key limits
+  catalog.js             live catalogs, strict free filter, alias dedupe, 12h cache, merge/sort
+  oauth.js               OpenRouter OAuth PKCE: browser + localhost callback, headless exchange
+  router.js              explicit/auto candidate chains, cooldown avoidance & notes
+  errors.js              error classification (rate limit, auth, 402, context, upstream raw detail…)
 src/agent/
-  loop.js                agent loop, tool dispatch, failover, retries, cancellation, usage
+  loop.js                agent loop, tool dispatch, failover, retries, health, cancellation, usage
   context.js             wire format, token estimation, trimming, reasoning passthrough
   prompt.js              system prompt, FUSE.md/AGENTS.md loading, git branch
 src/tools/
@@ -309,7 +322,8 @@ src/tools/
   index.js               tool schemas, summaries, execution through permissions
 src/permissions.js       Plan/Ask/Auto policy, session approvals
 src/session.js           session store, titles, Markdown export
-src/commands/            login, models, providers, config, sessions, doctor, run (print mode)
+src/commands/            login (incl. OAuth), models (--free), providers, config, sessions,
+                         doctor (--deep), limits, run (print mode)
 src/ui/                  theme, logo, Markdown renderer, highlighter, TUI (keyboard, editor, render, app)
 docs/                    screenshots, provider guide, architecture notes
 ```
@@ -322,13 +336,18 @@ Honest limits of this first release:
 
 - No MCP servers, image/screenshot input, subagents or LSP diagnostics yet.
 - No OS-level sandbox or container isolation — approvals are the guardrail (see [Safety model](#safety-model)).
-- No browser OAuth flows yet (OpenRouter PKCE, Qwen device code, etc.); API keys and env vars only. Some providers with free OAuth-only quotas therefore need an API-key/credit path.
-- Free tiers are moving targets; curated fallback lists can lag until the live catalog refreshes. Mistral API usage may need paid credits.
+- **OAuth:** OpenRouter browser sign-in is supported (PKCE, localhost callback, headless code paste, TUI `Ctrl+O`). Other OAuth-only providers (Qwen device code, GitHub Copilot, …) are not implemented yet and need an API-key path.
+- Free tiers are moving targets; curated fallback lists can lag until the live catalog refreshes. Mistral API usage needs paid credits/plan (no free API chat models). SambaNova keys can be valid while the account still requires a payment method (HTTP 402, "A payment method is required").
+- Live quota introspection exists only for OpenRouter (`fuse limits` / `/limits`); other providers' usage must be checked in their dashboards.
 - Token counts are estimated for providers that don't return usage; context meters are approximate.
 - Windows is supported in the command layer (`cmd /c`) but is not a primary test target; Linux/macOS/WSL are the happy paths.
 
-Planned next: MCP client + tools, OpenRouter OAuth, more free-tier providers, plugin/skills system, LSP diagnostics, image attachments, per-project config, a subagent tool, richer session search and Windows ConPTY testing.
+Planned next: MCP client + tools, more free-tier providers and OAuth flows, plugin/skills system, LSP diagnostics, image attachments, per-project config, a subagent tool, richer session search and Windows ConPTY testing.
 
 ## License
 
-MIT — see [LICENSE](LICENSE). Free to use, modify, fork and ship.
+**Proprietary — All Rights Reserved.** FuseCode is not open source. The source code may not be copied, modified, distributed, sublicensed, sold or used to create derivative works without prior written permission from the copyright holder. Official builds may be used under the terms supplied with those builds. See [LICENSE](LICENSE).
+
+If you later want a public license for parts of the project (SDK, provider registry, plugins), you can license those parts separately while keeping the core proprietary. Have a lawyer review the final EULA/terms before distributing publicly.
+
+FuseCode is an independent codebase: it is **not** a fork of OpenCode or any other agent, so their licenses do not apply to it. OpenCode itself is MIT-licensed (Copyright (c) 2025 opencode) — the MIT license lets anyone use, modify, merge, publish, distribute, sublicense and sell copies, provided the copyright notice and permission notice are kept in copied/substantial portions. If you ever copy OpenCode code, those copied parts stay MIT; inspiration and independently written code do not trigger that.

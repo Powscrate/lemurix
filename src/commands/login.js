@@ -67,6 +67,56 @@ export async function cmdLogin(parsed, ui) {
     }
   }
 
+  // OpenRouter browser sign-in (OAuth PKCE) — no key copying needed.
+  if (provider.id === 'openrouter' && !parsed.flags.key) {
+    let useOAuth = Boolean(parsed.flags.oauth);
+    if (!useOAuth && process.stdin.isTTY) {
+      const answer = await promptLine(
+        P.fg(THEME.accent, `${ui.glyphs.pointer} `) + P.fg(THEME.text, 'Sign in with your browser?') + P.fg(THEME.textDim, ' [B]rowser (recommended) / [k]ey paste [B]: '),
+      );
+      useOAuth = !/^k(ey)?$/i.test(answer.trim());
+    }
+    if (useOAuth) {
+      const { makePkce, buildOpenRouterAuthUrl, exchangeOpenRouterCode, openRouterOAuth } = await import('../providers/oauth.js');
+      const canUseBrowser = Boolean(process.env.DISPLAY || process.env.WAYLAND_DISPLAY || process.platform === 'darwin' || process.platform === 'win32');
+      const headless = Boolean(parsed.flags.headless) || !canUseBrowser;
+      let key;
+      try {
+        if (headless) {
+          const { verifier, challenge } = makePkce();
+          const url = buildOpenRouterAuthUrl({ challenge, keyLabel: 'FuseCode' });
+          ui.out('');
+          ui.out('  ' + P.fg(THEME.text, 'Open this URL in a browser (on any device):'));
+          ui.out('    ' + P.fg(THEME.blue, url));
+          ui.out('');
+          if (!process.stdin.isTTY) throw new CliError('Headless OAuth needs a terminal to paste the authorization code. Use --key <key> or run in a TTY.', 2);
+          const code = await promptLine(P.fg(THEME.accent, `${ui.glyphs.pointer} `) + P.fg(THEME.textDim, 'Paste the authorization code: '));
+          if (!code) throw new CliError('No authorization code provided.');
+          ({ key } = await exchangeOpenRouterCode({ code, verifier }));
+        } else {
+          ui.out('  ' + P.fg(THEME.textDim, 'Opening your browser to sign in to OpenRouter…'));
+          ui.out('  ' + P.fg(THEME.textFaint, 'If it does not open, visit:'));
+          ({ key } = await openRouterOAuth({ keyLabel: 'FuseCode', launchBrowser: true, onUrl: (url) => ui.out('    ' + P.fg(THEME.blue, url)) }));
+        }
+      } catch (err) {
+        if (err instanceof CliError) throw err;
+        throw new CliError(`OpenRouter browser sign-in failed: ${err.message}`);
+      }
+      setStoredCredential(provider.id, { key });
+      const validation = await withSpinner(ui, 'Checking your OpenRouter key', () => validateCredential(provider, { key, accountId: '' }));
+      ui.out('');
+      ui.out(P.fg(THEME.green, `  ${ui.glyphs.check} Signed in to OpenRouter`) + P.fg(THEME.textDim, ' — key stored locally with 0600 permissions.'));
+      if (!validation.ok) ui.out(P.fg(THEME.yellow, `  ! Saved, but verification failed: ${validation.error}`));
+      else ui.out(P.fg(THEME.textDim, `    Verified · ${validation.modelCount || 0} models visible · ${Math.round(validation.latencyMs || 0)}ms.`));
+      ui.out('');
+      ui.out(P.fg(THEME.text, '  Next steps'));
+      ui.out('    ' + P.fg(THEME.accent, 'fuse') + P.fg(THEME.textDim, '                         start the TUI (auto picks a concrete free model)'));
+      ui.out('    ' + P.fg(THEME.accent, 'fuse limits') + P.fg(THEME.textDim, '                  check free daily request quotas'));
+      ui.out('');
+      return;
+    }
+  }
+
   let key = typeof parsed.flags.key === 'string' ? parsed.flags.key.trim() : '';
   let accountId = typeof parsed.flags.accountId === 'string' ? parsed.flags.accountId.trim() : '';
 

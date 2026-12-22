@@ -114,13 +114,13 @@ test('keyboard: parses arrows, split sequences, controls, UTF-8, wheel and paste
 test('keyboard: Ctrl+P/N are history keys and legacy X10 mouse wheel reports are parsed', () => {
   const keys = [];
   const ks = new KeyStream({ onKey: (k) => keys.push(k), escDelayMs: 10 });
-  ks.feed('\x10\x0e');
+  ks.feed('\x10\x0e\x02\x06');
   ks.feed('\x1b[M`!!'); // legacy X10 wheel-up (button 64 + 32), x=1, y=1
   ks.feed('\x1b[Ma!!'); // legacy X10 wheel-down (button 65 + 32)
   // Ordinary Up/Down remain plain arrows; history is no longer bound to them.
   ks.feed('\x1b[A\x1b[B');
   ks.destroy();
-  assert.deepEqual(keys.map((k) => k.name), ['history-prev', 'history-next', 'wheel-up', 'wheel-down', 'up', 'down']);
+  assert.deepEqual(keys.map((k) => k.name), ['history-prev', 'history-next', 'ctrl-b', 'ctrl-f', 'wheel-up', 'wheel-down', 'up', 'down']);
 });
 
 test('keyboard: unknown CSI sequences are ignored without eating following keys', () => {
@@ -234,7 +234,7 @@ test('render: header shows mode and active model; footer shows toasts and overla
   assert.match(f, /Esc deny/);
 
   const picker = baseState({ overlay: { type: 'model', entries: [], query: '', index: 0 } });
-  assert.match(stripAnsi(renderFooter(picker, 110, P, THEME, glyphs)), /to search/);
+  assert.match(stripAnsi(renderFooter(picker, 110, P, THEME, glyphs)), /Ctrl\+F/);
 });
 
 test('render: home adapts to narrow and short terminals without overflowing', () => {
@@ -326,7 +326,7 @@ test('render: slash command menu appears only for a bare slash query and selects
   assert.match(f.text, /\/help/);
   assert.match(f.text, /\/model/);
   // selected row follows slashIndex; selecting a command far down scrolls it into view
-  const stLast = baseState({ input: { value: '/', cursor: 1, history: [], historyIndex: -1, draft: '' }, slashIndex: 16 });
+  const stLast = baseState({ input: { value: '/', cursor: 1, history: [], historyIndex: -1, draft: '' }, slashIndex: 18 });
   assert.match(frameLines(stLast, { height: 44 }).text, /❯ \/quit/);
   const st2 = baseState({ input: { value: '/m', cursor: 2, history: [], historyIndex: -1, draft: '' }, slashIndex: 1 });
   const comp = computeComposer(st2, 90, createPainter(0), THEME, getGlyphs(st2.config));
@@ -365,7 +365,7 @@ test('render: model picker filters, groups and highlights entries', () => {
   assert.match(f.text, /Not connected/);
   assert.match(f.text, /❯ groq\/openai\/gpt-oss-120b/);
   assert.match(f.text, /needs key/);
-  assert.match(f.plain.at(-1), /to search/);
+  assert.match(f.plain.at(-1), /Enter select/);
   // Search query appears in the modal title and hides non-matches.
   overlay.query = 'glm';
   overlay.index = 0;
@@ -426,6 +426,75 @@ test('render: model picker puts free models from every provider before paid/plan
   assert.ok(f.text.indexOf('openrouter/openrouter/free') < f.text.indexOf('mistral/mistral-small-latest'));
   assert.match(f.text, /fallback router/);
   assert.match(f.text, /❯ openrouter\/openrouter\/free/);
+});
+
+test('render: picker favorites, free-only filter and recent-health markers', () => {
+  const orp = provider({ id: 'openrouter', name: 'OpenRouter', tier: 'free', tierLabel: 'Free models' });
+  const mis = provider({ id: 'mistral', name: 'Mistral AI', tier: 'freemium', envKeys: ['MISTRAL_API_KEY'] });
+  const gem = provider({ id: 'gemini', name: 'Google Gemini', tier: 'free-tier', envKeys: ['GEMINI_API_KEY'] });
+  const groq = provider({ id: 'groq', name: 'Groq', tier: 'free-tier', envKeys: ['GROQ_API_KEY'] });
+  const entries = [
+    { kind: 'auto', spec: 'auto', configured: true, favorite: false, health: { status: 'unknown' } },
+    { kind: 'model', spec: 'mistral/mistral-small-latest', provider: mis, model: model('mistral-small-latest', { name: 'Mistral Small', free: false }), configured: true, free: false, favorite: true, health: { status: 'limited' }, group: 'favorites' },
+    { kind: 'model', spec: 'openrouter/nemotron:free', provider: orp, model: model('nemotron:free', { name: 'Nemotron (free)', recommended: true }), configured: true, free: true, favorite: false, health: { status: 'limited' }, group: 'free_top' },
+    { kind: 'model', spec: 'gemini/gemini-3.8-flash', provider: gem, model: model('gemini-3.8-flash', { name: 'Gemini 3.8 Flash', recommended: true }), configured: false, free: true, favorite: false, health: { status: 'unknown' }, group: 'free_top' },
+    { kind: 'model', spec: 'groq/openai/gpt-oss-120b', provider: groq, model: model('openai/gpt-oss-120b', { name: 'GPT-OSS 120B', recommended: true }), configured: false, free: true, favorite: false, health: { status: 'unknown' }, group: 'free_more' },
+  ];
+  const overlay = { type: 'model', entries, query: '', index: 0, freeOnly: false, favoritesOnly: false, refreshing: false, error: null };
+  const built = buildPickerRows(overlay);
+  assert.equal(built.rows[1].text, '★ Favorites');
+  assert.equal(built.rows[2].entry.spec, 'mistral/mistral-small-latest');
+
+  overlay.freeOnly = true;
+  assert.deepEqual(pickerFilteredEntries(overlay).map((e) => (e.kind === 'auto' ? 'auto' : e.spec)), ['auto', 'openrouter/nemotron:free', 'gemini/gemini-3.8-flash', 'groq/openai/gpt-oss-120b']);
+  overlay.freeOnly = false;
+  overlay.favoritesOnly = true;
+  assert.deepEqual(pickerFilteredEntries(overlay).map((e) => e.spec), ['mistral/mistral-small-latest']);
+  overlay.freeOnly = true;
+  assert.deepEqual(pickerFilteredEntries(overlay), []);
+  overlay.freeOnly = false;
+  overlay.favoritesOnly = false;
+  overlay.query = 'limited';
+  assert.deepEqual(pickerFilteredEntries(overlay).map((e) => e.spec), ['mistral/mistral-small-latest', 'openrouter/nemotron:free']);
+  overlay.query = '';
+
+  const f = frameLines(baseState({ overlay }), { height: 32 });
+  assert.match(f.text, /★ Favorites/);
+  assert.match(f.text, /rate-limited recently/);
+  assert.match(f.text, /★ mistral\/mistral-small-latest/);
+  assert.match(f.text, /! openrouter\/nemotron:free/);
+  assert.match(f.text, /needs key · Gemini 3\.8/);
+
+  // Active filters are visible in the title; empty states explain what to do.
+  overlay.freeOnly = true;
+  overlay.favoritesOnly = true;
+  let f2 = frameLines(baseState({ overlay }), { height: 28 });
+  assert.match(f2.text, /\[free \+ ★ only\]/);
+  assert.match(f2.text, /No models match/);
+  overlay.favoritesOnly = false;
+  overlay.freeOnly = true;
+  overlay.query = 'zzzz';
+  f2 = frameLines(baseState({ overlay }), { height: 28 });
+  assert.match(f2.text, /with the current filters/);
+  overlay.query = '';
+  overlay.freeOnly = false;
+  overlay.favoritesOnly = true;
+  const noFavs = entries.map((e) => ({ ...e, favorite: false }));
+  f2 = frameLines(baseState({ overlay: { ...overlay, entries: noFavs } }), { height: 28 });
+  assert.match(f2.text, /No favorite models yet/);
+});
+
+test('render: OpenRouter login offers browser sign-in and shows the waiting state', () => {
+  const or = { ...provider({ id: 'openrouter', name: 'OpenRouter', tier: 'free', tierLabel: 'Free models' }), requiresKey: true, freeNote: 'Free models.', keysUrl: 'https://openrouter.ai/settings/keys' };
+  const st = baseState({ overlay: { type: 'login', stage: 'key', provider: or, inputs: { key: '', accountId: '' }, busy: false, error: null, afterLogin: null } });
+  let f = frameLines(st, { height: 28 });
+  assert.match(f.text, /Browser sign-in: press Ctrl\+O/);
+  assert.match(f.text, /Ctrl\+O browser sign-in · Enter verify & save · Esc back/);
+  st.overlay.busy = true;
+  st.overlay.oauth = true;
+  f = frameLines(st, { height: 28 });
+  assert.match(f.text, /Waiting for OpenRouter authorization in your browser/);
+  assert.match(f.text, /Esc cancel browser sign-in/);
 });
 
 test('render: assistant header shows the upstream model behind a router', () => {
@@ -692,6 +761,23 @@ test('cli: parseArgv handles implicit run, commands, flags, resume and errors', 
   p = parseArgv(['resume', 'ses_abc']);
   assert.equal(p.command, 'resume');
   assert.deepEqual(p.positionals, ['ses_abc']);
+
+  p = parseArgv(['doctor', '--deep']);
+  assert.equal(p.command, 'doctor');
+  assert.equal(p.flags.deep, true);
+
+  p = parseArgv(['models', '--free']);
+  assert.equal(p.command, 'models');
+  assert.equal(p.flags.free, true);
+
+  p = parseArgv(['login', 'openrouter', '--oauth', '--headless']);
+  assert.equal(p.command, 'login');
+  assert.equal(p.flags.oauth, true);
+  assert.equal(p.flags.headless, true);
+
+  p = parseArgv(['limits', '--json']);
+  assert.equal(p.command, 'limits');
+  assert.equal(p.flags.json, true);
 
   assert.throws(() => parseArgv(['--nope']), (err) => err.name === 'CliError' && err.exitCode === 2 && /Unknown option --nope/.test(err.message));
   assert.throws(() => parseArgv(['--model']), (err) => err.name === 'CliError' && /needs a value/.test(err.message));

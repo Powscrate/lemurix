@@ -6,6 +6,7 @@ import { buildSystemPrompt } from './prompt.js';
 import { toApiMessages, trimMessages } from './context.js';
 import { getToolSchemas, executeTool, summarizeToolCall, TOOLS } from '../tools/index.js';
 import { makeTitle, emptyUsage } from '../session.js';
+import { recordModelSuccess, recordModelFailure, healthCooldowns } from '../health.js';
 import { estimateTokens, sleep, truncate } from '../util/misc.js';
 
 function addUsage(target, u) {
@@ -135,6 +136,7 @@ function pickOrderedCandidates(baseCandidates, activeSpec, session) {
  */
 export async function runAgent({
   prompt = null,
+  displayText = null,
   session,
   store = null,
   config,
@@ -156,7 +158,10 @@ export async function runAgent({
 
   if (typeof prompt === 'string' && prompt.length) {
     if (!session.title || session.title === 'New session') session.title = makeTitle(prompt);
-    session.messages.push({ role: 'user', content: prompt, at: Date.now() });
+    const userMsg = { role: 'user', content: prompt, at: Date.now() };
+    // Hidden prompts (e.g. /init) keep a short display label for transcript replay/retry.
+    if (displayText && displayText !== prompt) userMsg.displayText = displayText;
+    session.messages.push(userMsg);
     session.model = requestedSpec;
     store?.save(session);
   }
@@ -187,11 +192,13 @@ export async function runAgent({
 
   let resolved;
   try {
+    // Session cooldowns override the cross-session health cache.
+    const avoid = { ...healthCooldowns(), ...(session.modelCooldowns && typeof session.modelCooldowns === 'object' ? session.modelCooldowns : {}) };
     resolved = await resolveCandidates(config, {
       spec: requestedSpec,
       catalog: cat,
       signal,
-      avoid: session.modelCooldowns && typeof session.modelCooldowns === 'object' ? session.modelCooldowns : null,
+      avoid: Object.keys(avoid).length ? avoid : null,
     });
   } catch (err) {
     const message = `Could not resolve a model: ${err?.message || err}`;
@@ -298,6 +305,7 @@ export async function runAgent({
             : new ProviderError(err?.message || String(err), { provider: cand.provider.id, model: cand.model, code: 'internal_error', fallback: true });
         pe.durationMs = durationMs;
         recordCooldown(session, cand, pe);
+        recordModelFailure(cand.spec, pe);
         const hasMore = ci < ordered.length - 1;
         if (hasMore && pe.fallback !== false) {
           const next = ordered[ci + 1];
@@ -354,6 +362,7 @@ export async function runAgent({
     // Routers such as openrouter/free report which upstream model answered.
     const routedModel = res.resolvedModel && res.resolvedModel !== cand.model ? res.resolvedModel : null;
     const durationMs = Date.now() - started;
+    recordModelSuccess(cand.spec, { latencyMs: durationMs });
     const estimated = !res.usage;
     const promptTokens = res.usage?.promptTokens ?? estimateTokens(apiMessages) + estimateTokens(toolSchemas);
     const completionTokens =
