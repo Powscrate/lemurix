@@ -8,7 +8,7 @@ import { startMock, sendJson, sendSSE, textChunk, finishChunk, sampleUsage, text
 import { getProviders, getProvider, BUILTIN_PROVIDERS } from '../src/providers/registry.js';
 import { fetchOpenRouterFreeModels as fetchOR } from '../src/providers/catalog.js';
 import { streamChat, listModels, validateCredential } from '../src/providers/client.js';
-import { ProviderError } from '../src/providers/errors.js';
+import { ProviderError, errorFromResponse } from '../src/providers/errors.js';
 import { modelsForProvider, getCatalog } from '../src/providers/catalog.js';
 import { resolveCandidates } from '../src/providers/router.js';
 
@@ -196,6 +196,49 @@ test('client: errors are classified (429, 401, network, aborted)', async () => {
     () => streamChat({ provider: provider({ baseUrl: mock.url }), credential: {}, model: 'm', messages: [{ role: 'user', content: 'x' }] }),
     (err) => err instanceof ProviderError && err.code === 'network_error' && /Is the server running|Connection/.test(err.message),
   );
+});
+
+test('errors: HTTP 403 tier_not_allowed from Mistral is not misreported as a bad API key', () => {
+  const mistral = provider({ id: 'mistral', name: 'Mistral AI', tier: 'freemium' });
+  const h = new Headers();
+  const tier = errorFromResponse({
+    status: 403,
+    headers: h,
+    provider: mistral,
+    model: 'mistral-5-flash',
+    bodyText: JSON.stringify({ object: 'error', message: 'This model is not available in your subscription tier', type: 'tier_not_allowed', param: null, code: '1910', raw_status_code: 403 }),
+  });
+  assert.equal(tier.code, 'tier_not_allowed');
+  assert.equal(tier.status, 403);
+  assert.equal(tier.fallback, true);
+  assert.equal(tier.errorType, 'tier_not_allowed');
+  assert.equal(tier.providerCode, '1910');
+  assert.match(tier.message, /doesn't include model "mistral-5-flash" in your current plan/);
+  assert.match(tier.message, /not available in your subscription tier/);
+  assert.match(tier.message, /Mistral Free mode does not include API usage/);
+  assert.doesNotMatch(tier.message, /rejected the API key/);
+
+  const pay = errorFromResponse({
+    status: 402,
+    headers: h,
+    provider: mistral,
+    model: 'mistral-small-latest',
+    bodyText: JSON.stringify({ object: 'error', message: 'You need a subscription to access this API.', type: 'billing_no_api_budget_configured', code: '2314', raw_status_code: 402 }),
+  });
+  assert.equal(pay.code, 'payment_required');
+  assert.match(pay.message, /needs API credits or a plan with API access/);
+  assert.match(pay.message, /You need a subscription to access this API/);
+  assert.match(pay.message, /Mistral Free mode does not include API usage/);
+
+  // A 403 with no tier/auth information is a generic refusal, not a bad key.
+  const forbidden = errorFromResponse({ status: 403, headers: h, provider: mistral, model: 'm', bodyText: '<html><body>Forbidden</body></html>' });
+  assert.equal(forbidden.code, 'forbidden');
+  assert.doesNotMatch(forbidden.message, /rejected the API key/);
+
+  // A 403 that explicitly points at the key/credentials is still an auth error.
+  const auth = errorFromResponse({ status: 403, headers: h, provider: mistral, model: 'm', bodyText: JSON.stringify({ error: { message: 'Invalid API key' } }) });
+  assert.equal(auth.code, 'auth_error');
+  assert.match(auth.message, /rejected the API key/);
 });
 
 test('client: listModels normalizes context fields; validateCredential checks OpenRouter /key', async () => {

@@ -81,7 +81,8 @@ export async function runChecks() {
         const v = await validateCredential(provider, credential, { timeoutMs: 10_000 });
         const src = credential.source === 'stored' ? 'stored key' : credential.envVar ? `env ${credential.envVar}` : 'no key';
         if (v.ok) {
-          return { ...base, status: 'ok', detail: `connected via ${src} · ${v.modelCount} model${v.modelCount === 1 ? '' : 's'} · ${Math.round(v.latencyMs)}ms` };
+          const apiNote = provider.id === 'mistral' ? ' · API usage needs credits/plan' : '';
+          return { ...base, status: 'ok', detail: `connected via ${src} · ${v.modelCount} model${v.modelCount === 1 ? '' : 's'} · ${Math.round(v.latencyMs)}ms${apiNote}` };
         }
         if (v.code === 'auth_error' || v.code === 'config_error') {
           return { ...base, status: 'fail', detail: `${src}: ${v.error}`, hint: `Update the key with \`fuse login ${provider.id}\`${provider.keysUrl ? ' (' + provider.keysUrl + ')' : ''}.` };

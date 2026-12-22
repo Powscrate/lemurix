@@ -339,6 +339,31 @@ test('agent: single rate-limited provider is retried twice, then errors clearly'
   }
 });
 
+test('agent: a 403 tier_not_allowed error surfaces the plan hint instead of asking for the key again', async () => {
+  const { ws } = setup();
+  const mock = await startMock(async (req, res) => {
+    if (req.url === '/v1/models') return sendJson(res, 200, { data: [{ id: 'mock-model' }] });
+    sendJson(res, 403, { object: 'error', message: 'This model is not available in your subscription tier', type: 'tier_not_allowed', code: '1910', raw_status_code: 403 });
+  });
+  try {
+    const config = makeConfig({ mock: mockDef(mock.url) }, ['mock']);
+    const session = newSession({ cwd: ws });
+    const events = [];
+    const res = await runAgent({ prompt: 'hi', session, config, permissions: new PermissionManager({ cwd: ws, mode: 'auto', extraRoots: [] }), workspace: ws, emit: (e) => events.push(e) });
+    assert.equal(res.ok, false);
+    assert.equal(res.finishReason, 'error');
+    assert.equal(mock.state.requests.filter((r) => r.url === '/v1/chat/completions').length, 1, 'tier errors are not retried');
+    const err = events.find((e) => e.type === 'error');
+    assert.equal(err.code, 'tier_not_allowed');
+    assert.match(err.message, /not available in your subscription tier/);
+    assert.match(err.message, /does not include this model/);
+    assert.match(err.message, /Hint: your plan does not include this model/);
+    assert.doesNotMatch(err.message, /update the key/);
+  } finally {
+    await mock.close();
+  }
+});
+
 test('agent: cancelling mid-stream stops cleanly without saving a partial assistant turn', async () => {
   const { ws, store } = setup();
   const mock = await startMock(async (req, res) => {

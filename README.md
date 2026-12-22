@@ -14,7 +14,7 @@ $ fuse "add tests for the auth middleware and run them"
 
 ## Why FuseCode
 
-- **Free-first router with real failover.** `auto` mode picks each connected provider's recommended model in your `autoOrder`. On a rate limit, auth error, HTTP 402, outage, missing model or unsupported feature it moves to the next provider — even mid-conversation, between steps. Transient errors on the last remaining provider are retried.
+- **Free-first router with real failover.** `auto` mode picks each connected provider's recommended model in your `autoOrder`. On a rate limit, auth error, HTTP 402/403 plan restrictions, outage, missing model or unsupported feature it moves to the next provider — even mid-conversation, between steps. Transient errors on the last remaining provider are retried.
 - **A real coding agent.** Seven tools cover reading, writing, exact edits, directory listing, globbing, grep and shell commands. It reads before editing, runs tests, iterates on failures and summarises what changed.
 - **A TUI you will actually enjoy.** Truecolor ember theme, live Markdown with syntax-highlighted code blocks and tables, streaming reasoning, compact tool cards, searchable model picker, diff previews before edits, approval modal, provider setup inside the app, slash commands and saved sessions.
 - **Explicit permissions, safe defaults.** Three modes — **Plan**, **Ask**, **Auto**. Risky commands (`sudo`, `rm -r`, `git push --force`, `curl | sh`, publishes, …) always ask; catastrophic commands (`rm -rf /`, `mkfs`, disk overwrites, fork bombs, shutdown) are blocked outright. Files outside the workspace and credential-like files (`.env`, private keys, `auth.json`) need approval even in Auto mode.
@@ -69,7 +69,7 @@ Free tiers change constantly. FuseCode refreshes live catalogs at runtime and la
 | **Groq** | Free tier | `GROQ_API_KEY` | <https://console.groq.com/keys> | Very fast. Free plan covers `openai/gpt-oss-120b`, `openai/gpt-oss-20b` and `qwen/qwen3.8-27b` with daily token limits (~200K tokens/day, 1,000 requests/day). |
 | **Cerebras** | Free tier / trial | `CEREBRAS_API_KEY` | <https://cloud.cerebras.ai/> | Extremely fast inference, generous daily token limits with tight per-minute caps; account terms vary. |
 | **SambaNova** | Free tier | `SAMBANOVA_API_KEY` | <https://cloud.sambanova.ai/apis> | Fast open-weight models, small developer free tier (~20 requests/day per model). Good failover. |
-| **Mistral AI** | Free mode / paid API | `MISTRAL_API_KEY` | <https://console.mistral.ai/api-keys> | **Fully supported**, including Mistral 5 Flash/Nano. Mistral's Free mode covers its own apps; API requests may require a paid plan or credits (Mistral documents HTTP 402 on Free mode as of Dec 2026). Auto mode puts free-API providers first. |
+| **Mistral AI** | Free mode / paid API | `MISTRAL_API_KEY` | <https://console.mistral.ai/api-keys> | **Fully supported**, including Mistral 5 Flash/Nano when your plan includes them. Mistral's Free mode covers its own apps; API requests require a plan with API usage or credits. A valid key can still list models while chat calls return **HTTP 402** (no API budget) or **HTTP 403 `tier_not_allowed`** (model not in your plan's catalog). Auto mode puts free-API providers first. |
 | **Cohere** | Free trial key | `COHERE_API_KEY`, `CO_API_KEY` | <https://dashboard.cohere.com/api-keys> | Trial keys are free but rate-limited with a monthly call cap. Command models are good at tool use. |
 | **NVIDIA NIM** | Free developer credits | `NVIDIA_API_KEY`, `NGC_API_KEY` | <https://build.nvidia.com/> | Hosted open models with free developer credits; large, changing catalog (refreshed live). |
 | **Cloudflare Workers AI** | Free daily allocation | `CLOUDFLARE_API_TOKEN` + `CLOUDFLARE_ACCOUNT_ID` | <https://dash.cloudflare.com/profile/api-tokens> | Token needs Workers AI access. `fuse login cloudflare` asks for the token and Account ID (or use env vars / `--account-id`). |
@@ -77,7 +77,7 @@ Free tiers change constantly. FuseCode refreshes live catalogs at runtime and la
 | **LM Studio** | Local · unlimited · private | none | <https://lmstudio.ai> | Start the local server on port 1234 and load a tool-capable model. |
 | **Anything OpenAI-compatible** | Custom | your choice | — | Add a custom provider in `config.json` (see below). |
 
-Mistral-specific note: your Mistral key stays valid and usable the moment you have API credits or a plan that includes API usage. FuseCode saves a Mistral key even when validation returns HTTP 402 and warns you clearly instead of pretending the free tier exists.
+Mistral-specific note: your Mistral key can be perfectly valid while chat calls still fail — `/models` only proves the key is recognised. A Mistral account in Free mode gets **HTTP 402 `billing_no_api_budget_configured`** ("You need a subscription to access this API.") on chat completions, and a model that is not in your subscription tier (for example a preview model) gets **HTTP 403 `tier_not_allowed`**. FuseCode distinguishes both from a bad key, keeps the key saved, never auto-selects a model missing from your account's live catalog after login, and explains what to do. Add credits / a plan with API usage to use Mistral, or use a free-API provider in the meantime.
 
 ## Using the TUI
 
@@ -274,7 +274,7 @@ Model spec format is always `provider/model-id` at the **first** slash; model ID
 ## Development
 
 ```bash
-node --test test/*.test.js     # 62 unit/integration tests (no network, no keys)
+node --test test/*.test.js     # 64 unit/integration tests (no network, no keys)
 npm run check                  # syntax-check every JS file
 node bin/fuse.js --help
 ```

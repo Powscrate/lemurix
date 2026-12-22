@@ -1121,19 +1121,46 @@ export class TuiApp {
         this.requestRender();
         return;
       }
-      await this.refreshProviderModels(provider, { refresh: v.ok });
+      const refreshed = await this.refreshProviderModels(provider, { refresh: v.ok });
       if (this.disposed) return;
       const after = ov.afterLogin;
       const live = getProviders(this.config).find((p) => p.id === provider.id) || provider;
+      const res = refreshed || this.state.catalog?.byProvider[provider.id];
+      const liveModels = res?.models || [];
+      const liveKnown = res && (res.source === 'live' || res.source === 'cache') && liveModels.length > 0;
+      let chosenSpec = after?.spec || null;
+      let replacedFrom = null;
+      if (chosenSpec) {
+        const wanted = parseModelSpec(chosenSpec);
+        // A curated preview model may not exist in this account's live catalog
+        // (e.g. Mistral 5 Flash on a tier without preview access). Never save
+        // an unavailable model as the selected model after connecting.
+        if (wanted.provider === provider.id && liveKnown && !liveModels.some((m) => m.id === wanted.model)) {
+          const pick = liveModels.find((m) => m.recommended) || liveModels[0];
+          if (pick) {
+            replacedFrom = wanted.model;
+            chosenSpec = `${provider.id}/${pick.id}`;
+          }
+        }
+      }
       this.state.overlay = null;
       this._loginReturn = null;
-      if (after?.spec) {
-        this.applyModel(after.spec);
-        if (v.ok) this.toast(`Connected to ${provider.name} · using ${truncate(after.spec, 36)}`, 'success', 3200);
-        else this.toast(`Saved ${provider.name} key (${v.code === 'payment_required' ? 'API needs credits' : 'not verified yet'}) · model set to ${truncate(after.spec, 28)}`, 'warn', 4200);
+      const mistralNote = provider.id === 'mistral' ? ' · API calls need a Mistral plan with API usage' : '';
+      if (chosenSpec) {
+        this.applyModel(chosenSpec);
+        if (v.ok) {
+          if (replacedFrom) {
+            this.toast(`Connected to ${provider.name} · "${truncate(replacedFrom, 26)}" isn't in your plan's catalog — selected ${truncate(chosenSpec, 34)} instead${mistralNote}`, 'warn', 5600);
+          } else {
+            this.toast(`Connected to ${provider.name} · using ${truncate(chosenSpec, 36)}${mistralNote}`, provider.id === 'mistral' ? 'warn' : 'success', mistralNote ? 5200 : 3200);
+          }
+        } else {
+          this.toast(`Saved ${provider.name} key (${v.code === 'payment_required' ? 'API needs credits' : 'not verified yet'}) · model set to ${truncate(chosenSpec, 28)}`, 'warn', 4200);
+        }
       } else if (v.ok) {
-        const count = v.modelCount || this.state.catalog?.byProvider[provider.id]?.models?.length || 0;
-        this.toast(`Connected to ${live.name} · ${count} model${count === 1 ? '' : 's'} ready`, 'success', 3000);
+        const count = liveKnown ? liveModels.length : v.modelCount || 0;
+        if (provider.id === 'mistral') this.toast(`Connected to ${live.name} · ${count} models listed · API calls need a Mistral plan with API usage`, 'warn', 5200);
+        else this.toast(`Connected to ${live.name} · ${count} model${count === 1 ? '' : 's'} ready`, 'success', 3000);
       } else if (v.code === 'payment_required') {
         this.toast(`Saved ${live.name} key — the API needs credits (HTTP 402). Mistral Free mode may not include API usage.`, 'warn', 4800);
       } else {
@@ -1178,6 +1205,17 @@ export class TuiApp {
     if (parsed.provider) {
       const provider = this.state.catalog?.providers.find((p) => p.id === parsed.provider) || getProvider(parsed.provider, this.config);
       if (provider && providerConfigured(provider) && (!provider.needsAccountId || getCredential(provider).accountId)) {
+        const res = this.state.catalog?.byProvider[parsed.provider];
+        const liveKnown = res && (res.source === 'live' || res.source === 'cache') && res.models?.length > 0;
+        // OpenRouter's catalog is deliberately filtered to free models, so an
+        // explicit paid/other model id there is still allowed. For other
+        // providers, refuse a model that is not in the account's live catalog
+        // (e.g. a curated preview model that is not in the current tier).
+        if (provider.id !== 'openrouter' && liveKnown && !res.models.some((m) => m.id === parsed.model)) {
+          const pick = res.models.find((m) => m.recommended) || res.models[0];
+          this.toast(`"${truncate(parsed.model, 32)}" isn't in ${provider.name}'s catalog for this account — try /model${pick ? ` (e.g. ${provider.id}/${truncate(pick.id, 28)})` : ''}`, 'warn', 4400);
+          return;
+        }
         this.applyModel(a);
         this.toast(`Model set to ${a}`, 'success', 2600);
         return;

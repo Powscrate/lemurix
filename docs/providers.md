@@ -65,10 +65,15 @@ fuse providers         # states, credential source, free notes, signup links
 - Keys: <https://console.mistral.ai/api-keys> · env `MISTRAL_API_KEY`
 - Base URL: `https://api.mistral.ai/v1`
 - Curated models: `mistral-5-flash`, `mistral-5-nano` (public preview, 1M context), `mistral-large-latest`, `mistral-medium-latest`, `mistral-small-latest`; the live catalog supplies the current IDs/aliases.
-- **Billing reality (Dec 2026):** Mistral's Free mode includes usage of Mistral's own apps (Vibe/Studio) but not API calls. API keys created in Free mode receive HTTP 402 until you add prepaid credits or move to a plan with API usage. FuseCode handles 402 explicitly:
-  - `fuse doctor` reports "key works, but the account needs API credits (HTTP 402)" as a warning.
-  - `fuse login` / the TUI login saves the key anyway and shows a clear warning.
-  - In `auto` mode, FuseCode moves on to free-API providers; if Mistral is your only provider, the error hint suggests adding credits or switching models.
+- **Billing reality (Dec 2026):** Mistral's Free mode includes usage of Mistral's own apps (Vibe/Studio) but not API calls. A valid key can still call `GET /models` successfully, so "connected" does not guarantee chat access. Two distinct errors matter:
+  - **HTTP 403 `tier_not_allowed`** (`code: "1910"`, "This model is not available in your subscription tier") — the model exists in the catalog your key can list, but your plan does not include it. `mistral-5-flash` and `mistral-5-nano` (preview) commonly return this on accounts without preview access. It is **not** a bad-key error; FuseCode reports it as a plan/tier restriction and moves on.
+  - **HTTP 402 `billing_no_api_budget_configured`** (`code: "2314"`, "You need a subscription to access this API.") — chat completions are blocked because Free mode has no API budget. Models such as `mistral-medium-latest` and `mistral-small-latest` appear in `/models` yet return this on chat.
+  - FuseCode handles both explicitly:
+    - `fuse doctor` lists the key as connected but adds "API usage needs credits/plan" for Mistral.
+    - `fuse login` / TUI login saves the key with a clear warning instead of pretending the free tier exists.
+    - After login from the model picker, if the preview model you clicked is not in your account's live catalog (e.g. `mistral-5-flash`), FuseCode selects a model that is actually listed instead and tells you.
+    - In `auto` mode, FuseCode moves on to free-API providers; if Mistral is your only provider, the error hint explains that the account/plan does not include the model or API usage.
+  - To use Mistral for chat, add prepaid credits / a plan with API usage. Otherwise keep the key saved for later and connect a provider with a free API tier.
 - Mistral is placed after the free-API providers in the default `autoOrder`. Use `fuse -m mistral/mistral-5-flash "…"` or `/model mistral/...` to select it directly when you have API access.
 
 ### Cohere — trial key
@@ -140,8 +145,9 @@ Add a provider in `config.json`:
 
 | Symptom | Likely cause | Fix |
 | --- | --- | --- |
-| `HTTP 401/403` | Wrong/revoked key | `fuse login <provider>`, or `fuse logout <provider>` if a stale stored key shadows an env var |
-| `HTTP 402` | No API credits / plan excludes API | Add credits, or pick a provider with a free API tier; expected on Mistral Free mode |
+| `HTTP 401` | Wrong/revoked key | `fuse login <provider>`, or `fuse logout <provider>` if a stale stored key shadows an env var |
+| `HTTP 403` "doesn't include model …" (`tier_not_allowed`) | Key is valid; the model is not in your plan's catalog | Pick another model with `/model` or `/model auto`; after login FuseCode avoids models missing from your live catalog |
+| `HTTP 402` | No API credits / plan excludes API (Mistral Free mode) | Add credits, or pick a provider with a free API tier; expected on Mistral Free mode |
 | `HTTP 429` / "rate-limited" | Free quota exhausted | Add another provider so failover has somewhere to go; wait, or pick a different model with `/model` |
 | "not reachable" for Ollama/LM Studio | Local server not running | `ollama serve`, or start the LM Studio server |
 | "needs your Account ID" | Cloudflare without account id | `fuse login cloudflare` or set `CLOUDFLARE_ACCOUNT_ID` |

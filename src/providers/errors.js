@@ -48,6 +48,21 @@ export function extractErrorMessage(bodyText) {
   return plain.slice(0, 400);
 }
 
+/** Extract machine-readable error type/code from a provider error body (e.g. Mistral's tier_not_allowed). */
+export function extractErrorInfo(bodyText) {
+  let type = '';
+  let code = '';
+  try {
+    const j = JSON.parse(String(bodyText || ''));
+    const e = j && typeof j.error === 'object' && j.error ? j.error : j || {};
+    type = e.type !== undefined && e.type !== null ? String(e.type) : '';
+    code = e.code !== undefined && e.code !== null ? String(e.code) : '';
+  } catch {
+    /* not JSON */
+  }
+  return { type, code };
+}
+
 export function formatProviderName(provider) {
   if (!provider) return 'provider';
   return provider.name || provider.id || 'provider';
@@ -58,8 +73,11 @@ export function formatProviderName(provider) {
  */
 export function errorFromResponse({ status, bodyText, headers, provider, model }) {
   const providerName = formatProviderName(provider);
+  const isMistral = provider?.id === 'mistral';
   const detail = redactSecrets(extractErrorMessage(bodyText) || (bodyText ? String(bodyText) : ''));
-  const lower = (detail + ' ' + String(bodyText || '')).toLowerCase();
+  const errInfo = extractErrorInfo(bodyText);
+  const lower = `${detail} ${errInfo.type} ${errInfo.code} ${String(bodyText || '')}`.toLowerCase();
+  const rawLower = String(bodyText || '').toLowerCase();
   const retryAfter = parseRetryAfter(headers?.get?.('retry-after'));
 
   let code = 'http_error';
@@ -67,12 +85,29 @@ export function errorFromResponse({ status, bodyText, headers, provider, model }
   let fallback = true;
   let message;
 
-  if (status === 401 || status === 403) {
+  if (status === 401) {
     code = 'auth_error';
-    message = `${providerName} rejected the API key (HTTP ${status}). Check it with \`fuse login ${provider?.id || '<provider>'}\`.`;
+    message = `${providerName} rejected the API key (HTTP 401). Check it with \`fuse login ${provider?.id || '<provider>'}\`.`;
+  } else if (status === 403) {
+    // 403 is not always an auth failure: Mistral returns tier_not_allowed when a
+    // model exists but your plan does not include it, and other providers use
+    // 403 for quota/access restrictions. Only call it an auth error when the
+    // response actually points at the key/credentials.
+    const tierLike = /tier_not_allowed|model_not_allowed|not available in your (subscription|plan)|subscription tier|upgrade your (plan|subscription)/.test(rawLower) || /tier_not_allowed|model_not_allowed/.test(errInfo.type);
+    const authLike = /invalid.*(api )?key|api key.*(invalid|incorrect|expired|revoked)|unauthori[sz]ed|authentication|invalid.*credential|credentials?.*(invalid|missing)/.test(lower);
+    if (tierLike) {
+      code = 'tier_not_allowed';
+      message = `${providerName} doesn't include ${model ? `model "${model}"` : 'this model'} in your current plan${isMistral ? ' / subscription tier' : ''} (HTTP 403).${detail ? ` ${truncate(detail, 180)}` : ''}${isMistral ? ' Mistral Free mode does not include API usage.' : ''}`;
+    } else if (authLike) {
+      code = 'auth_error';
+      message = `${providerName} rejected the API key (HTTP 403). Check it with \`fuse login ${provider?.id || '<provider>'}\`.`;
+    } else {
+      code = 'forbidden';
+      message = `${providerName} refused the request (HTTP 403).${detail ? ` ${truncate(detail, 200)}` : ''}`;
+    }
   } else if (status === 402) {
     code = 'payment_required';
-    message = `${providerName} needs API credits for this model (HTTP 402).${provider?.id === 'mistral' ? ' Mistral Free mode does not include API usage.' : ''} Add credits or let Fuse use another provider.`;
+    message = `${providerName} needs API credits or a plan with API access (HTTP 402).${detail ? ` ${truncate(detail, 160)}` : ''}${isMistral ? ' Mistral Free mode does not include API usage.' : ''} Add billing or let Fuse use another provider.`;
   } else if (status === 429) {
     code = 'rate_limited';
     retryable = true;
@@ -114,6 +149,8 @@ export function errorFromResponse({ status, bodyText, headers, provider, model }
     body: redactSecrets(String(bodyText || '')),
   });
   err.detail = detail;
+  err.errorType = errInfo.type;
+  err.providerCode = errInfo.code;
   return err;
 }
 
