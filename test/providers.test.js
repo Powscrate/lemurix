@@ -133,6 +133,23 @@ test('client: streamChat retries without unsupported stream_options and temperat
   }
 });
 
+test('client: streamChat reports the resolved upstream model from router providers', async () => {
+  const mock = await startMock(async (req, res) => {
+    await sendSSE(res, [
+      { model: 'nvidia/nemotron-3.5-lightning:free', choices: [{ index: 0, delta: { content: 'ok' }, finish_reason: null }] },
+      { model: 'nvidia/nemotron-3.5-lightning:free', choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] },
+      '[DONE]',
+    ]);
+  });
+  try {
+    const result = await streamChat({ provider: provider({ baseUrl: mock.url }), credential: {}, model: 'openrouter/free', messages: [{ role: 'user', content: 'hi' }] });
+    assert.equal(result.content, 'ok');
+    assert.equal(result.resolvedModel, 'nvidia/nemotron-3.5-lightning:free');
+  } finally {
+    await mock.close();
+  }
+});
+
 test('client: streamChat also accepts non-streaming JSON and tool_calls in a message', async () => {
   const mock = await startMock(async (req, res) => {
     res.writeHead(200, { 'content-type': 'application/json' });
@@ -381,6 +398,50 @@ test('router: auto chain follows autoOrder, skips unconfigured, handles explicit
   }
 });
 
+test('router: OpenRouter auto tries concrete free models before the router, respects cooldowns, and keeps fallbacks', async () => {
+  const orProvider = { id: 'openrouter', name: 'OpenRouter', requiresKey: false, tier: 'free', dynamic: 'openrouter-free', local: false, invalid: false };
+  const mk = (id, recommended) => ({ id, name: id, free: true, recommended, tags: [], context: 100000 });
+  const models = [
+    mk('c1', true),
+    mk('c2', true),
+    mk('c3', true),
+    mk('c4', true),
+    mk('c5', false),
+    mk('c6', false),
+    { id: 'openrouter/free', name: 'Free Models Router', free: true, recommended: false, tags: ['fallback'], context: 200000 },
+  ];
+  const catalog = { providers: [orProvider], byProvider: { openrouter: { configured: true, source: 'live', models } } };
+  const config = { model: 'auto', autoOrder: ['openrouter'], fallback: true };
+  const routerSpec = 'openrouter/openrouter/free';
+
+  // Auto: concrete free models first (max 4), router last.
+  let res = await resolveCandidates(config, { spec: 'auto', catalog });
+  assert.deepEqual(res.candidates.map((c) => c.spec), ['openrouter/c1', 'openrouter/c2', 'openrouter/c3', 'openrouter/c4', routerSpec]);
+
+  // Cooldowns skip recently failed models within this session.
+  const now = Date.now();
+  res = await resolveCandidates(config, { spec: 'auto', catalog, avoid: { 'openrouter/c1': now + 60_000, 'openrouter/c2': now + 60_000 } });
+  assert.deepEqual(res.candidates.map((c) => c.spec), ['openrouter/c3', 'openrouter/c4', 'openrouter/c5', 'openrouter/c6', routerSpec]);
+
+  // If every concrete model is cooling down, the generic router is still tried.
+  const allConcrete = { 'openrouter/c1': now + 60_000, 'openrouter/c2': now + 60_000, 'openrouter/c3': now + 60_000, 'openrouter/c4': now + 60_000, 'openrouter/c5': now + 60_000, 'openrouter/c6': now + 60_000 };
+  res = await resolveCandidates(config, { spec: 'auto', catalog, avoid: allConcrete });
+  assert.deepEqual(res.candidates.map((c) => c.spec), [routerSpec]);
+
+  // An explicit free model is still tried first even if it failed recently, then
+  // the other fresh free models and the router are fallbacks (no duplicates).
+  res = await resolveCandidates(config, { spec: 'openrouter/c1', catalog, avoid: { 'openrouter/c1': now + 60_000 } });
+  assert.deepEqual(res.candidates.map((c) => c.spec), ['openrouter/c1', 'openrouter/c2', 'openrouter/c3', 'openrouter/c4', 'openrouter/c5', routerSpec]);
+  assert.equal(new Set(res.candidates.map((c) => c.spec)).size, res.candidates.length, 'no duplicate candidates');
+
+  // Even if all concrete models are cooling down and the router itself is cooling
+  // down, the chain never dead-ends: explicit model then router, or router alone.
+  res = await resolveCandidates(config, { spec: 'openrouter/c1', catalog, avoid: { ...allConcrete, [routerSpec]: now + 60_000 } });
+  assert.deepEqual(res.candidates.map((c) => c.spec), ['openrouter/c1', routerSpec]);
+  res = await resolveCandidates(config, { spec: 'auto', catalog, avoid: { ...allConcrete, [routerSpec]: now + 60_000 } });
+  assert.deepEqual(res.candidates.map((c) => c.spec), [routerSpec]);
+});
+
 test('catalog: OpenRouter free list parsing filters to free tool-capable chat models', async () => {
   const originalFetch = globalThis.fetch;
   globalThis.fetch = async () =>
@@ -389,6 +450,9 @@ test('catalog: OpenRouter free list parsing filters to free tool-capable chat mo
         data: [
           { id: 'openrouter/free', name: 'Free Models Router', context_length: 200000, supported_parameters: ['tools'], pricing: { prompt: '0', completion: '0' }, architecture: { output_modalities: ['text'] } },
           { id: 'z-ai/glm-5.3:free', name: 'GLM 5.3 (free)', context_length: 1000000, supported_parameters: ['tools', 'reasoning'], description: 'A strong coding model. More text.', pricing: { prompt: '0', completion: '0' }, architecture: { output_modalities: ['text'] } },
+          { id: 'nvidia/nemotron-3-ultra-550b-a55b:free', name: 'Nemotron 3 Ultra (free)', context_length: 1000000, supported_parameters: ['tools'], pricing: { prompt: '0', completion: '0' }, architecture: { output_modalities: ['text'] } },
+          { id: 'google/gemma-4-31b-it:free', name: 'Gemma 4 31B (free)', context_length: 262144, supported_parameters: ['tools'], pricing: { prompt: '0', completion: '0' }, architecture: { output_modalities: ['text'] } },
+          { id: 'scaledown/toolcall:free', name: 'ScaleDown: Toolcall (free)', context_length: 1000000, supported_parameters: ['tools'], pricing: { prompt: '0', completion: '0' }, architecture: { output_modalities: ['text'] } },
           { id: 'paid/model', name: 'Paid', context_length: 100000, supported_parameters: ['tools'], pricing: { prompt: '0.000001', completion: '0.000002' } },
           { id: 'free/no-tools:free', name: 'No Tools', context_length: 100000, supported_parameters: ['temperature'], pricing: { prompt: '0', completion: '0' } },
           { id: 'google/lyria-4', name: 'Lyria', context_length: 100000, supported_parameters: ['tools'], pricing: { prompt: '0', completion: '0' }, architecture: { output_modalities: ['audio'] } },
@@ -399,10 +463,21 @@ test('catalog: OpenRouter free list parsing filters to free tool-capable chat mo
     );
   try {
     const models = await fetchOR();
-    assert.ok(models.length >= 2);
-    assert.equal(models[0].id, 'openrouter/free');
-    assert.ok(models.some((m) => m.id === 'z-ai/glm-5.3:free' && m.free === true && m.note === 'A strong coding model.'));
-    assert.ok(!models.some((m) => m.id === 'paid/model' || m.id === 'free/no-tools:free' || m.id === 'google/lyria-4'));
+    const ids = models.map((m) => m.id);
+    // Concrete free models come first, strongest first; the generic router is the final fallback.
+    assert.equal(ids[0], 'nvidia/nemotron-3-ultra-550b-a55b:free');
+    assert.equal(ids.at(-1), 'openrouter/free');
+    assert.ok(ids.indexOf('z-ai/glm-5.3:free') < ids.indexOf('tiny/lfm-3-1.7b:free'));
+    const glm = models.find((m) => m.id === 'z-ai/glm-5.3:free');
+    assert.equal(glm.free, true);
+    assert.equal(glm.recommended, true);
+    assert.equal(glm.note, 'A strong coding model.');
+    const router = models.at(-1);
+    assert.equal(router.recommended, false, 'the router is never marked recommended');
+    assert.equal(router.free, true);
+    assert.match(router.note, /Fallback router/);
+    // ScaleDown toolcall-only models, paid models, non-tool models and audio models are excluded.
+    assert.ok(!ids.some((id) => /^scaledown\/toolcall/.test(id) || id === 'paid/model' || id === 'free/no-tools:free' || id === 'google/lyria-4'));
   } finally {
     globalThis.fetch = originalFetch;
   }

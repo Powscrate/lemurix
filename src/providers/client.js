@@ -283,6 +283,8 @@ export async function streamChat({
     finishReason: null,
     usage: null,
     sawData: false,
+    // Some routers (OpenRouter) report which upstream model actually answered.
+    resolvedModel: null,
   };
 
   const applyToolCallDelta = (tc, fallbackIndex = 0) => {
@@ -365,6 +367,7 @@ export async function streamChat({
       const json = safeJsonParse(text, null);
       if (!json) throw new ProviderError(`${provider.name} returned an unreadable response.`, { provider: provider.id, model, code: 'bad_response' });
       state.sawData = true;
+      if (typeof json.model === 'string' && json.model) state.resolvedModel = json.model;
       const choice = json.choices?.[0];
       if (choice) {
         applyFinish(choice);
@@ -379,6 +382,7 @@ export async function streamChat({
         const json = safeJsonParse(data, undefined);
         if (json === undefined) continue; // tolerate keep-alives/non-JSON noise
         state.sawData = true;
+        if (typeof json.model === 'string' && json.model) state.resolvedModel = json.model;
         if (json.error) {
           const status = Number(json.error.code);
           const httpStatus = Number.isFinite(status) && status >= 400 && status < 600 ? status : json.error.type === 'rate_limit_exceeded' ? 429 : 502;
@@ -419,6 +423,7 @@ export async function streamChat({
     toolCalls,
     finishReason: state.finishReason || (toolCalls.length ? 'tool_calls' : 'stop'),
     usage: state.usage,
+    resolvedModel: state.resolvedModel || null,
     empty: !state.content && !toolCalls.length,
   };
 }

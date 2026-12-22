@@ -111,6 +111,18 @@ test('keyboard: parses arrows, split sequences, controls, UTF-8, wheel and paste
   ks.destroy();
 });
 
+test('keyboard: Ctrl+P/N are history keys and legacy X10 mouse wheel reports are parsed', () => {
+  const keys = [];
+  const ks = new KeyStream({ onKey: (k) => keys.push(k), escDelayMs: 10 });
+  ks.feed('\x10\x0e');
+  ks.feed('\x1b[M`!!'); // legacy X10 wheel-up (button 64 + 32), x=1, y=1
+  ks.feed('\x1b[Ma!!'); // legacy X10 wheel-down (button 65 + 32)
+  // Ordinary Up/Down remain plain arrows; history is no longer bound to them.
+  ks.feed('\x1b[A\x1b[B');
+  ks.destroy();
+  assert.deepEqual(keys.map((k) => k.name), ['history-prev', 'history-next', 'wheel-up', 'wheel-down', 'up', 'down']);
+});
+
 test('keyboard: unknown CSI sequences are ignored without eating following keys', () => {
   const keys = [];
   const ks = new KeyStream({ onKey: (k) => keys.push(k), escDelayMs: 10 });
@@ -351,6 +363,98 @@ test('render: model picker filters, groups and highlights entries', () => {
   overlay.query = 'zzzz';
   f = frameLines(baseState({ overlay }), { height: 28 });
   assert.match(f.text, /No models match/);
+});
+
+test('render: model picker puts free models from every provider before paid/plan-gated models', () => {
+  const orp = provider({ id: 'openrouter', name: 'OpenRouter', tier: 'free', tierLabel: 'Free models' });
+  const gem = provider({ id: 'gemini', name: 'Google Gemini', tier: 'free-tier', envKeys: ['GEMINI_API_KEY'] });
+  const mis = provider({ id: 'mistral', name: 'Mistral AI', tier: 'freemium', envKeys: ['MISTRAL_API_KEY'] });
+  const entries = [
+    { kind: 'auto', spec: 'auto', configured: true },
+    { kind: 'model', spec: 'openrouter/nemotron:free', provider: orp, model: model('nemotron:free', { name: 'Nemotron (free)', recommended: true }), configured: true, free: true, group: 'free_top' },
+    { kind: 'model', spec: 'gemini/gemini-3.8-flash', provider: gem, model: model('gemini-3.8-flash', { name: 'Gemini 3.8 Flash', recommended: true }), configured: false, free: true, group: 'free_top' },
+    { kind: 'model', spec: 'openrouter/glm-5.3:free', provider: orp, model: model('glm-5.3:free', { name: 'GLM 5.3 (free)' }), configured: true, free: true, group: 'free_more' },
+    { kind: 'model', spec: 'openrouter/openrouter/free', provider: orp, model: model('openrouter/free', { name: 'Free Models Router' }), configured: true, free: true, group: 'free_more' },
+    { kind: 'model', spec: 'mistral/mistral-small-latest', provider: mis, model: model('mistral-small-latest', { name: 'Mistral Small', free: false }), configured: true, free: false, group: 'other_connected' },
+  ];
+  const overlay = { type: 'model', entries, query: '', index: 0, refreshing: false, error: null };
+  const built = buildPickerRows(overlay);
+  const headers = built.rows.filter((r) => r.kind === 'header').map((r) => r.text);
+  assert.deepEqual(headers, ['Free · top pick from each provider', 'More free models', 'Connected · may need credits / plan']);
+  const order = built.rows.map((r) => (r.kind === 'entry' ? r.entry.spec : `#${r.text}`));
+  assert.deepEqual(order, [
+    'auto',
+    '#Free · top pick from each provider',
+    'openrouter/nemotron:free',
+    'gemini/gemini-3.8-flash',
+    '#More free models',
+    'openrouter/glm-5.3:free',
+    'openrouter/openrouter/free',
+    '#Connected · may need credits / plan',
+    'mistral/mistral-small-latest',
+  ]);
+
+  // Searching "free" excludes plan-gated Mistral models but keeps free previews.
+  overlay.query = 'free';
+  const freeOnly = pickerFilteredEntries(overlay).map((e) => e.kind === 'auto' ? 'auto' : e.spec);
+  assert.deepEqual(freeOnly, ['auto', 'openrouter/nemotron:free', 'gemini/gemini-3.8-flash', 'openrouter/glm-5.3:free', 'openrouter/openrouter/free']);
+  overlay.query = 'needs key';
+  assert.deepEqual(pickerFilteredEntries(overlay).map((e) => e.spec), ['gemini/gemini-3.8-flash']);
+
+  overlay.query = '';
+  overlay.index = 4; // openrouter/openrouter/free (after auto, two top picks and glm)
+  const f = frameLines(baseState({ overlay }), { height: 32 });
+  assert.match(f.text, /Free · top pick from each provider/);
+  assert.match(f.text, /More free models/);
+  assert.match(f.text, /Connected · may need credits \/ plan/);
+  assert.ok(f.text.indexOf('openrouter/nemotron:free') < f.text.indexOf('openrouter/glm-5.3:free'));
+  assert.ok(f.text.indexOf('gemini/gemini-3.8-flash') < f.text.indexOf('openrouter/glm-5.3:free'));
+  assert.ok(f.text.indexOf('openrouter/openrouter/free') < f.text.indexOf('mistral/mistral-small-latest'));
+  assert.match(f.text, /fallback router/);
+  assert.match(f.text, /❯ openrouter\/openrouter\/free/);
+});
+
+test('render: assistant header shows the upstream model behind a router', () => {
+  const item = {
+    type: 'assistant',
+    id: 'a',
+    text: 'hi',
+    streaming: false,
+    model: 'openrouter/openrouter/free',
+    routedModel: 'nvidia/nemotron-3.5-lightning:free',
+    durationMs: 1200,
+    usage: { completionTokens: 10, totalTokens: 20 },
+    hasToolCalls: false,
+  };
+  let f = frameLines(baseState({ items: [item] }), { height: 24 });
+  assert.match(f.text, /openrouter\/openrouter\/free → nvidia\/nemotron-3\.5-lightning:free/);
+  // A direct (non-router) model must not show a redundant arrow even if a stale
+  // routedModel with the bare upstream id is attached.
+  const direct = { ...item, model: 'openrouter/nvidia/nemotron-3.5-lightning:free', routedModel: 'nvidia/nemotron-3.5-lightning:free' };
+  f = frameLines(baseState({ items: [direct] }), { height: 24 });
+  assert.match(f.text, /openrouter\/nvidia\/nemotron-3\.5-lightning:free/);
+  assert.ok(!f.text.includes(' → '), 'direct models do not show a routed arrow');
+});
+
+test('render: transcript scroll state is tracked and the footer explains how to follow again', () => {
+  const items = [];
+  for (let i = 0; i < 20; i++) items.push({ type: 'user', text: `message number ${i} with enough text to take a line` });
+  const st = baseState({ items, scroll: 0 });
+  let f = frameLines(st, { height: 24 });
+  assert.ok(st.maxScroll > 0, 'long transcript reports scrollback');
+  assert.ok(f.text.includes('message number 19'));
+  st.scroll = st.maxScroll;
+  f = frameLines(st, { height: 24 });
+  assert.ok(f.text.includes('message number 0'), 'scrolling to the top reveals the first message');
+  assert.ok(!f.text.includes('message number 19'));
+  assert.match(f.plain.at(-1), /↑ \d+ lines · PgDn\/End to follow/);
+  // Home screens are not scrollable and reset the scrollback info.
+  st.items = [];
+  st.maxScroll = 99;
+  frameLines(st, { height: 24 });
+  assert.equal(st.maxScroll, 0);
+  // Default footer now advertises scrolling.
+  assert.match(stripAnsi(renderFooter(baseState(), 110, createPainter(0), THEME, getGlyphs(baseState().config))), /↑↓\/PgUp scroll/);
 });
 
 test('render: login overlay hides keys, shows errors and account step', () => {

@@ -35,6 +35,7 @@ export const DEFAULT_CONFIG = {
     ascii: false,
     showReasoning: false,
     animations: true,
+    mouse: true,
   },
   permissions: {
     allowOutsideWorkspace: false,

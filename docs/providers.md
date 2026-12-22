@@ -28,9 +28,11 @@ fuse providers         # states, credential source, free notes, signup links
 
 - Keys: <https://openrouter.ai/settings/keys> · env `OPENROUTER_API_KEY`
 - Base URL: `https://openrouter.ai/api/v1`
-- Models: fetched live from the public `/models` endpoint, filtered to IDs ending in `:free` (or zero-priced) that support the `tools` parameter and output text. `openrouter/free` (the Free Models Router) is always kept first.
-- Why it is first in `autoOrder`: one key unlocks many free tool-capable models (GLM 5.3, Nemotron 3, Gemma 4, INTELLECT-4, … at time of writing).
-- Rate limits depend on your account; free models rotate. If `openrouter/free` routes to something busy, FuseCode falls through to your next provider.
+- Models: fetched live from the public `/models` endpoint, filtered to IDs ending in `:free` (or zero-priced) that support the `tools` parameter and output text. ScaleDown `toolcall*` models are excluded because they are tool-choice-only, not general coding models.
+- **Ordering:** concrete free models are ranked strongest-first (Nemotron 3 Ultra, GLM 5.3, Gemma 4 31B, INTELLECT-4, …) and the first four are marked recommended. `openrouter/free` (the Free Models Router) is kept only as the **last fallback** with a `fallback router` label — it is no longer auto-selected ahead of concrete models.
+- **Reality of upstream limits:** individual `:free` models are frequently rate-limited upstream (`429 temporarily rate-limited upstream`) while others work. FuseCode's `auto` tries up to four concrete OpenRouter free models first, then `openrouter/free` (which reroutes to an available free model), then other providers. Failed models get a short session cooldown (3 minutes for upstream 429s, 5 minutes for account 429s) so later turns skip them and go straight to what worked. When `openrouter/free` is used, the response header shows the actual upstream model (e.g. `openrouter/free → nvidia/nemotron-3.5-lightning:free`).
+- In the model picker, free models across **all** providers come first: **Free · top pick from each provider** (OpenRouter, Gemini, Groq, Cerebras, SambaNova, Cohere, Cloudflare, local models), then **More free models**. OpenRouter's generic router appears at the end of the free list.
+- Why it is first in `autoOrder`: one key unlocks many free tool-capable models. Rate limits and catalog membership depend on your OpenRouter account; FuseCode refreshes the live list and fails over automatically.
 - Key validation uses `GET /key` (because `/models` is public).
 
 ### Google Gemini — free tier
@@ -73,8 +75,9 @@ fuse providers         # states, credential source, free notes, signup links
     - `fuse login` / TUI login saves the key with a clear warning instead of pretending the free tier exists.
     - After login from the model picker, if the preview model you clicked is not in your account's live catalog (e.g. `mistral-5-flash`), FuseCode selects a model that is actually listed instead and tells you.
     - In `auto` mode, FuseCode moves on to free-API providers; if Mistral is your only provider, the error hint explains that the account/plan does not include the model or API usage.
-  - To use Mistral for chat, add prepaid credits / a plan with API usage. Otherwise keep the key saved for later and connect a provider with a free API tier.
-- Mistral is placed after the free-API providers in the default `autoOrder`. Use `fuse -m mistral/mistral-5-flash "…"` or `/model mistral/...` to select it directly when you have API access.
+  - **No free API chat models:** checking every chat family listed for a Free-mode key (Mistral Medium, Mistral Small, Magistral, Codestral, Ministral, Mistral Vibe CLI, Voxtral) returns HTTP 402. Free mode covers only Mistral's own apps (Vibe/Studio), so FuseCode never puts Mistral models in its free sections — they appear under **Connected · may need credits / plan** with a `FREEMIUM` badge.
+  - To use Mistral for chat, add prepaid credits / a plan with API usage. Otherwise keep the key saved for later and connect a provider with a free API tier (OpenRouter, Groq, Gemini, Cerebras, …).
+- Mistral is placed after the free-API providers in the default `autoOrder`. Use `fuse -m mistral/mistral-small-latest "…"` or `/model mistral/...` to select it directly when you have API access.
 
 ### Cohere — trial key
 

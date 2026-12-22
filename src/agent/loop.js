@@ -88,6 +88,44 @@ function moveFirst(list, spec) {
   return [list[idx], ...list.slice(0, idx), ...list.slice(idx + 1)];
 }
 
+// Short cooldowns so `auto` / fallback learns from failures within a session.
+// Only model-specific failures are recorded; provider-wide problems (auth,
+// billing, outages) are not, since switching models on that provider won't help.
+const COOLDOWN_MS = {
+  rate_limited: 5 * 60_000,
+  tier_not_allowed: 24 * 60 * 60_000,
+  model_not_found: 24 * 60 * 60_000,
+  tools_unsupported: 24 * 60 * 60_000,
+};
+
+function recordCooldown(session, candidate, err) {
+  const ms = COOLDOWN_MS[err?.code];
+  if (!ms || !candidate?.spec) return;
+  const now = Date.now();
+  if (!session.modelCooldowns || typeof session.modelCooldowns !== 'object') session.modelCooldowns = {};
+  for (const [spec, until] of Object.entries(session.modelCooldowns)) {
+    if (typeof until !== 'number' || until <= now) delete session.modelCooldowns[spec];
+  }
+  // OpenRouter upstream 429s are per-model; give them a shorter cooldown.
+  const upstream = /rate[- ]?limited upstream|temporarily rate-limit/i.test(err?.detail || err?.message || '');
+  session.modelCooldowns[candidate.spec] = now + (err.code === 'rate_limited' && upstream ? Math.min(ms, 3 * 60_000) : ms);
+}
+
+function clearCooldown(session, spec) {
+  if (session.modelCooldowns && spec) delete session.modelCooldowns[spec];
+}
+
+function isCooling(session, spec) {
+  const until = session.modelCooldowns?.[spec];
+  return typeof until === 'number' && until > Date.now();
+}
+
+function pickOrderedCandidates(baseCandidates, activeSpec, session) {
+  let pool = baseCandidates.filter((c) => c.spec === activeSpec || !isCooling(session, c.spec));
+  if (!pool.length) pool = baseCandidates.slice();
+  return activeSpec ? moveFirst(pool, activeSpec) : pool;
+}
+
 /**
  * Run one user turn of the coding agent.
  *
@@ -149,7 +187,12 @@ export async function runAgent({
 
   let resolved;
   try {
-    resolved = await resolveCandidates(config, { spec: requestedSpec, catalog: cat, signal });
+    resolved = await resolveCandidates(config, {
+      spec: requestedSpec,
+      catalog: cat,
+      signal,
+      avoid: session.modelCooldowns && typeof session.modelCooldowns === 'object' ? session.modelCooldowns : null,
+    });
   } catch (err) {
     const message = `Could not resolve a model: ${err?.message || err}`;
     emit({ type: 'error', message, code: 'router_error' });
@@ -183,7 +226,7 @@ export async function runAgent({
       break;
     }
 
-    const ordered = activeSpec ? moveFirst(baseCandidates, activeSpec) : baseCandidates.slice();
+    const ordered = pickOrderedCandidates(baseCandidates, activeSpec, session);
     let success = null;
     let stepFailed = null;
     let cancelled = false;
@@ -254,6 +297,7 @@ export async function runAgent({
             ? err
             : new ProviderError(err?.message || String(err), { provider: cand.provider.id, model: cand.model, code: 'internal_error', fallback: true });
         pe.durationMs = durationMs;
+        recordCooldown(session, cand, pe);
         const hasMore = ci < ordered.length - 1;
         if (hasMore && pe.fallback !== false) {
           const next = ordered[ci + 1];
@@ -306,6 +350,9 @@ export async function runAgent({
 
     const { cand, res, apiMessages, started } = success;
     activeSpec = cand.spec;
+    clearCooldown(session, cand.spec);
+    // Routers such as openrouter/free report which upstream model answered.
+    const routedModel = res.resolvedModel && res.resolvedModel !== cand.model ? res.resolvedModel : null;
     const durationMs = Date.now() - started;
     const estimated = !res.usage;
     const promptTokens = res.usage?.promptTokens ?? estimateTokens(apiMessages) + estimateTokens(toolSchemas);
@@ -334,6 +381,7 @@ export async function runAgent({
     };
     if (res.reasoning) assistantMsg.reasoning = truncate(res.reasoning, 30_000);
     if (Array.isArray(res.reasoningDetails) && res.reasoningDetails.length) assistantMsg.reasoning_details = res.reasoningDetails;
+    if (routedModel) assistantMsg.routedModel = routedModel;
     if (res.toolCalls.length) assistantMsg.tool_calls = res.toolCalls;
 
     session.messages.push(assistantMsg);
@@ -350,6 +398,8 @@ export async function runAgent({
       finishReason: res.finishReason,
       durationMs,
       estimated,
+      // Only set when a router actually answered through a different model.
+      resolvedModel: routedModel,
     });
     emit({ type: 'assistant_done', message: assistantMsg });
 

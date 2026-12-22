@@ -36,11 +36,12 @@ export const BUILTIN_PROVIDERS = [
     },
     dynamic: 'openrouter-free',
     staticModels: [
-      { id: 'openrouter/free', name: 'Free Models Router', context: 200000, free: true, recommended: true, tags: ['auto-router'], note: 'OpenRouter picks an available free model for each request' },
-      { id: 'z-ai/glm-5.3:free', name: 'GLM 5.3 (free)', context: 1048576, free: true, recommended: true, tags: ['coding', 'agentic'] },
+      // Concrete free models first; the generic router is only a last-resort fallback.
       { id: 'nvidia/nemotron-3-ultra-550b-a55b:free', name: 'Nemotron 3 Ultra (free)', context: 1000000, free: true, recommended: true, tags: ['reasoning', 'agentic'] },
+      { id: 'z-ai/glm-5.3:free', name: 'GLM 5.3 (free)', context: 1048576, free: true, recommended: true, tags: ['coding', 'agentic'] },
       { id: 'google/gemma-4-31b-it:free', name: 'Gemma 4 31B (free)', context: 262144, free: true, recommended: true, tags: ['coding'] },
       { id: 'prime-intellect/intellect-4:free', name: 'INTELLECT-4 (free)', context: 1048576, free: true, recommended: true, tags: ['reasoning'] },
+      { id: 'openrouter/free', name: 'Free Models Router', context: 200000, free: true, recommended: false, tags: ['fallback'], note: 'Fallback router — Fuse tries concrete free models first, then lets OpenRouter route' },
     ],
   },
   {
@@ -123,7 +124,7 @@ export const BUILTIN_PROVIDERS = [
     keysUrl: 'https://console.mistral.ai/api-keys',
     homepage: 'https://mistral.ai',
     tier: 'freemium',
-    tierLabel: 'Free mode · API may be paid',
+    tierLabel: 'Free mode (apps only) · API needs plan/credits',
     requiresKey: true,
     freeNote:
       "Mistral's Free mode covers its own apps, while API calls may require a paid plan or credits (Mistral documents HTTP 402 for API requests on Free mode as of Dec 2026). Fuse supports Mistral fully when you have API access; auto mode prefers providers with free API tiers first.",
@@ -231,6 +232,18 @@ const BUILTIN_BY_ID = new Map(BUILTIN_PROVIDERS.map((p) => [p.id, p]));
 
 export function isLocalUrl(url) {
   return /^https?:\/\/(localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\])(:|\/|$)/i.test(String(url || ''));
+}
+
+/**
+ * Strict "can this be used for free?" check. Only models explicitly marked
+ * free, or local models, qualify. Tiers like Mistral's freemium and NVIDIA's
+ * credits are deliberately excluded so paid/plan-gated models never appear in
+ * the free sections of pickers.
+ */
+export function isFreeModel(provider, model) {
+  if (model && model.free === true) return true;
+  if (model && model.free === false) return false;
+  return provider?.tier === 'local';
 }
 
 export function normalizeModel(m, provider) {

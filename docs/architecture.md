@@ -39,8 +39,8 @@ FuseCode is plain Node.js ESM with **no runtime dependencies** and no build step
    - Orders candidates: the model that succeeded last step first (if any), then the original chain.
    - For each candidate, computes a per-model context budget, trims raw history (`src/agent/context.js`), and converts it to wire format (`toApiMessages`). The system prompt is rebuilt per turn from `src/agent/prompt.js` (workspace, git branch, date, mode, `FUSE.md`/`AGENTS.md`, compacted summary).
    - Calls `streamChat()`. Text/reasoning deltas are emitted live.
-   - On a fallback-able error (rate limit, auth, 402, 5xx, network, 404/model, context, unsupported tools/request), emits `request_reset` + a `notice` and tries the next candidate. If the failed candidate was the last one, retryable errors (429/5xx) are retried up to twice with abortable backoff (honouring small `Retry-After`) provided nothing streamed yet.
-   - On success, appends the assistant message (content, tool calls, reasoning, usage, spec, duration), updates usage counters and saves.
+   - On a fallback-able error (rate limit, auth, 402, 5xx, network, 404/model, 403 plan/tier restriction, context, unsupported tools/request), emits `request_reset` + a `notice` and tries the next candidate. Model-specific failures record a cooldown in `session.modelCooldowns` (429: 3–5 min, model-not-found/tier/tools: 24 h) that later auto chains skip. If the failed candidate was the last one, retryable errors (429/5xx) are retried up to twice with abortable backoff (honouring small `Retry-After`) provided nothing streamed yet.
+   - On success, clears that model's cooldown, appends the assistant message (content, tool calls, reasoning, usage, spec, routed upstream model if different, duration), updates usage counters and saves.
    - Executes tool calls **sequentially** through `executeTool()` so approvals and mutations are deterministic and history order matches call order. Each tool result is appended and saved immediately.
    - On cancellation during tools, synthetic "Cancelled by user" tool results are added for skipped calls so the stored transcript remains a valid chat history. During a cancelled stream, `request_reset` removes the partial bubble.
 4. Emits `done` with the reason (`complete`, `cancelled`, `max_steps`, `error`) and turn usage.
@@ -54,8 +54,8 @@ FuseCode is plain Node.js ESM with **no runtime dependencies** and no build step
 | `request_reset` | `reason` | discards in-progress text for the failed candidate |
 | `reasoning_delta` | `delta`, `spec` | streaming reasoning |
 | `text_delta` | `delta`, `spec` | streaming Markdown |
-| `request_end` | `spec`, `usage`, `finishReason`, `durationMs`, `estimated` | finalises streaming item metadata |
-| `assistant_done` | `message` (persisted assistant message) | replaces streaming item, updates context meter |
+| `request_end` | `spec`, `usage`, `finishReason`, `durationMs`, `estimated`, `resolvedModel` | finalises streaming item metadata; records actual upstream model for routers |
+| `assistant_done` | `message` (persisted assistant message, optional `routedModel`) | replaces streaming item, updates context meter |
 | `tool_start` | `id`, `name`, `args`, `summary`, `parseError` | adds a running tool card |
 | `tool_output` | `id`, `stream` (`stdout`/`stderr`), `text` | live tail on running command cards |
 | `tool_end` | `id`, `name`, `ok`, `isError`, `denied`, `content`, `meta`, `durationMs` | finalises tool card; errors expand automatically |
@@ -92,7 +92,7 @@ FuseCode is plain Node.js ESM with **no runtime dependencies** and no build step
 - `client.js` — `streamChat()` (SSE parser in `src/util/sse.js`), `listModels()`, `validateCredential()`. Handles fragmented tool-call deltas, legacy `function_call`, reasoning fields, non-streaming JSON replies, empty usage, `stream_options`/`temperature` 400 retries, and connect timeouts. Cancellation uses `AbortSignal`; timeouts are separate from user aborts.
 - `errors.js` — maps HTTP/network failures to `ProviderError` with `code`, `retryable`, `fallback`, `retryAfter`, redacted detail, and parsed `errorType`/`providerCode`. HTTP 401 is `auth_error`, but 403 is only an auth error when the body actually mentions the key/credentials; plan restrictions such as Mistral's `tier_not_allowed` become `tier_not_allowed`, other refusals become `forbidden`, and 402 becomes `payment_required`. Auth/payment/tier/rate-limit/context/tools/model-not-found/network codes drive loop behaviour and hints.
 - `catalog.js` — `modelsForProvider()` returns `{models, source: live|cache|static|offline, configured, error}`. Live lists are merged with curated metadata (recommended models first; retired static models dropped while a live list is available). Non-chat model IDs (whisper, TTS, embeddings, rerank, moderation, image, …) are filtered. OpenRouter uses its public catalog filtered to free, tool-capable text models. Cache lives at `~/.cache/fusecode/models.json` for 12 hours.
-- `router.js` — explicit candidate first, then auto chain; skips unconfigured providers and avoids adding another model from a provider that already has an explicit candidate. Returns `notes` describing why an explicit request was skipped.
+- `router.js` — explicit candidate first, then the auto chain; skips unconfigured providers. For OpenRouter it adds up to four concrete free models (recommended first, cooldown-aware) followed by `openrouter/free` as a safety net; for other providers it adds one model per provider and avoids duplicating an explicit candidate's provider. `avoid` (per-session model cooldowns) skips recently failed models in the auto chain, falling back to ignoring cooldowns if that would leave zero candidates, so it never dead-ends. Returns `notes` describing why an explicit request was skipped. Cache format version lives in `catalog.js` (`CACHE_VERSION`) and is bumped when model ordering/flags change so stale caches refresh automatically.
 
 ### Adding a built-in provider
 
@@ -114,7 +114,7 @@ No network code is needed for a standard OpenAI-compatible provider: `/models`, 
 
 The TUI is a small hand-written renderer rather than a React/Ink app, keeping startup instant and dependencies at zero.
 
-- **`keyboard.js`** — `KeyStream` converts raw stdin chunks into semantic keys. Handles arrows, Home/End, PgUp/PgDn, Shift+Tab, Alt+Enter, word movement, SGR mouse wheel (64/65), UTF-8, control keys, lone Esc timers, and bracketed paste (including split end markers). Unknown CSI sequences are swallowed gracefully.
+- **`keyboard.js`** — `KeyStream` converts raw stdin chunks into semantic keys. Handles arrows, Home/End, PgUp/PgDn, Shift+Tab, Alt+Enter, word movement, Ctrl+P/Ctrl+N as dedicated history keys, SGR and legacy X10 mouse wheel reports (64/65), UTF-8, control keys, lone Esc timers, and bracketed paste (including split end markers). Unknown CSI sequences are swallowed gracefully. The app enables SGR mouse reporting (`?1000h` + `?1006h`) so the wheel scrolls the transcript rather than arriving as Up/Down arrow keys; it is disabled on exit (set `ui.mouse: false` to opt out).
 - **`editor.js`** — pure editing helpers (surrogate-pair aware) and `layoutInput()` which wraps text to visual rows with offsets back to the string, tracks the cursor across newlines/hard wraps, and windows rows.
 - **`render.js`** — pure frame rendering:
   - `renderHeader` (brand, workspace, mode pill, model chip, optional context chip) and `renderFooter` (contextual hints, context meter, scroll state, toasts).
@@ -122,7 +122,9 @@ The TUI is a small hand-written renderer rather than a React/Ink app, keeping st
   - Overlays: model picker, login, approval, help, sessions; plus the slash-command menu and composer.
   - `renderFrame()` always returns exactly `height` rows of `width` visible cells. Background home content is hidden behind modals; transcript stays visible around them.
   - Every untrusted string (model output, files, command output, previews, titles, paths) passes through `sanitizeTerminal()`; with `NO_COLOR` the output contains no escape sequences at all. Tests assert this.
-- **`tui.js`** — `TuiApp` owns state, terminal lifecycle (alternate screen, raw mode, bracketed paste, hidden cursor, synchronized output `?2026`, SIGWINCH, SIGTERM/SIGHUP cleanup), a 16 ms throttled full redraw, a 90 ms ticker for spinners/toasts, background catalog/session loading, key routing, overlays, agent events, compaction and slash commands.
+- **`tui.js`** — `TuiApp` owns state, terminal lifecycle (alternate screen, raw mode, bracketed paste, mouse reporting, hidden cursor, synchronized output `?2026`, SIGWINCH, SIGTERM/SIGHUP cleanup), a 16 ms throttled full redraw, a 90 ms ticker for spinners/toasts, background catalog/session loading, key routing, overlays, agent events, compaction and slash commands.
+  - **Scrolling model:** `renderFrame()` records `state.maxScroll` (rendered transcript height minus viewport). `state.scroll` counts lines up from the bottom (0 = follow live). Mouse wheel, PgUp/PgDn, Up/Down on an empty prompt, and Home/End on an empty prompt move scrolling; Ctrl+P/Ctrl+N and Up/Down while typing or browsing history handle prompt history. Esc (empty prompt) or End jumps back to live. Overlay lists also accept the wheel and Ctrl+P/N.
+  - **Model picker grouping:** `buildModelEntries()` labels each model with an explicit strict free flag (`model.free === true` or local provider) and a group: `free_top` (best free model per provider, providers in registry order), `free_more` (all remaining free models), `other_connected` (e.g. Mistral FREEMIUM, NVIDIA credits) and `other_locked` (unconnected, non-free). `buildPickerRows()` inserts the section headers around those groups. Mistral/NVIDIA never enter the free groups.
 - **State shape** (also mirrored in tests): `items[]` is the display transcript (`user`, `assistant`, `tool`, `notice`), `overlay` is the single active modal, `running`/`compacting` gate submissions, `input` is the composer plus history, and `context` feeds the header/footer meter.
 
 ### Rendering invariants

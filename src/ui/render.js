@@ -91,13 +91,14 @@ export function renderFooter(state, width, P, theme, glyphs) {
   let left;
   if (state.compacting) left = '  ' + key('Esc') + txt(' cancel compaction');
   else if (state.running) left = '  ' + key('Esc') + txt(' cancel') + dot + key('Ctrl+O') + txt(' tools') + dot + key('PgUp/PgDn') + txt(' scroll');
-  else if (width < 76) left = '  ' + key('/') + txt(' commands') + dot + key('Shift+Tab') + txt(' mode') + dot + key('Esc') + txt(' cancel');
-  else left = '  ' + key('Enter') + txt(' send') + dot + key('Ctrl+J') + txt(' newline') + dot + key('Shift+Tab') + txt(' mode') + dot + key('/') + txt(' commands') + dot + key('Ctrl+O') + txt(' tools');
+  else if (state.scroll > 0) left = '  ' + key('Esc/End') + txt(' jump to latest') + dot + key('↑↓/PgUp') + txt(' scroll');
+  else if (width < 76) left = '  ' + key('/') + txt(' commands') + dot + key('Shift+Tab') + txt(' mode') + dot + key('↑↓') + txt(' scroll');
+  else left = '  ' + key('Enter') + txt(' send') + dot + key('Ctrl+J') + txt(' newline') + dot + key('/') + txt(' commands') + dot + key('Shift+Tab') + txt(' mode') + dot + key('↑↓/PgUp') + txt(' scroll');
 
   let right = '';
   if (width >= 60) {
     if (state.scroll > 0) {
-      right = P.fg(theme.accent, `↑ ${state.scroll} lines · PgDn to follow `);
+      right = P.fg(theme.accent, `↑ ${state.scroll} lines · PgDn/End to follow `);
     } else if (state.context?.tokens) {
       const pct = Math.min(100, Math.round((state.context.tokens / state.context.limit) * 100));
       const c = pct >= 85 ? theme.red : pct >= 65 ? theme.yellow : theme.textFaint;
@@ -134,7 +135,12 @@ function renderAssistantItem(item, W, P, theme, glyphs, state, now) {
   const out = [];
   const streaming = Boolean(item.streaming);
   const spin = streaming ? P.fg(theme.accent, spinnerGlyph(glyphs, now)) : P.fg(theme.accent, glyphs.brand);
-  let meta = sanitizeTerminal(item.model || '');
+  const baseModel = sanitizeTerminal(item.model || '');
+  const sep = baseModel.indexOf('/');
+  const baseModelId = sep === -1 ? baseModel : baseModel.slice(sep + 1);
+  // Show "requested → upstream" only when a router answered through a different model.
+  const routed = item.routedModel && item.routedModel !== item.model && item.routedModel !== baseModelId ? sanitizeTerminal(item.routedModel) : '';
+  let meta = baseModel + (routed ? ` → ${routed}` : '');
   if (!streaming && item.durationMs) meta += `${meta ? ' · ' : ''}${formatDuration(item.durationMs)}`;
   if (!streaming && item.usage) {
     const toks = item.usage.completionTokens || item.usage.totalTokens || 0;
@@ -623,16 +629,23 @@ export function computeComposer(state, contentW, P, theme, glyphs) {
 // Overlays
 // ===========================================================================
 
+export const PICKER_GROUP_HEADERS = {
+  free_top: 'Free · top pick from each provider',
+  free_more: 'More free models',
+  free_ready: 'Free · ready to use',
+  free_locked: 'Free · connect a provider to use',
+  other_connected: 'Connected · may need credits / plan',
+  other_locked: 'Not connected · other models',
+};
+
 export function pickerFilteredEntries(overlay) {
   const entries = overlay.entries || [];
   const q = String(overlay.query || '').trim().toLowerCase();
   if (!q) return entries;
   const tokens = q.split(/\s+/).filter(Boolean);
   return entries.filter((e) => {
-    const hay =
-      e.kind === 'auto'
-        ? 'auto best available free model automatic failover'
-        : `${e.spec} ${e.provider?.name || ''} ${e.provider?.id || ''} ${e.model?.name || ''} ${(e.model?.tags || []).join(' ')} ${e.configured ? 'connected' : 'needs key not connected'}`.toLowerCase();
+    if (e.kind === 'auto') return tokens.every((t) => 'auto best available free model automatic failover'.includes(t));
+    const hay = `${e.spec} ${e.provider?.name || ''} ${e.provider?.id || ''} ${e.model?.name || ''} ${(e.model?.tags || []).join(' ')} ${e.free ? 'free' : ''} ${e.configured ? 'connected' : 'needs key not connected'}`.toLowerCase();
     return tokens.every((t) => hay.includes(t));
   });
 }
@@ -647,9 +660,11 @@ export function buildPickerRows(overlay) {
       lastGroup = null;
       return;
     }
-    const group = entry.configured ? 'connected' : 'unconfigured';
+    // Entries built by TuiApp carry a group; fall back to free/configured
+    // flags for hand-built entries (tests, future callers).
+    const group = entry.group || (entry.free ? (entry.configured ? 'free_ready' : 'free_locked') : entry.configured ? 'other_connected' : 'other_locked');
     if (group !== lastGroup) {
-      rows.push({ kind: 'header', text: group === 'connected' ? 'Connected' : 'Not connected · Enter to set up' });
+      rows.push({ kind: 'header', text: PICKER_GROUP_HEADERS[group] || (entry.configured ? 'Connected' : 'Not connected · Enter to set up') });
       lastGroup = group;
     }
     rows.push({ kind: 'entry', entry, entryIndex: idx });
@@ -691,8 +706,9 @@ function renderModelOverlay(state, overlay, { width, height, P, theme, glyphs, n
     const ctx = isAuto ? 'best' : e.model?.context ? formatTokens(e.model.context) : '—';
     const configured = isAuto ? true : Boolean(e.configured);
     let desc = isAuto ? 'best available free model · automatic failover' : sanitizeTerminal(e.model?.name || '');
-    // Put "needs key" first so it survives truncation on narrow modals.
+    // Put "needs key" / "fallback" first so they survive truncation on narrow modals.
     if (!isAuto && !configured) desc = 'needs key · ' + desc;
+    else if (!isAuto && e.provider?.id === 'openrouter' && e.model?.id === 'openrouter/free') desc = 'fallback router · ' + desc;
     else if (!isAuto && e.model?.recommended) desc = '★ ' + desc;
     const showCtx = innerW >= 66;
     const badgeW = 9;
@@ -875,12 +891,14 @@ function renderHelpOverlay(state, overlay, { width, height, P, theme, glyphs }) 
   row('Enter', 'Send message');
   row('Ctrl+J / Alt+Enter', 'Insert a new line');
   row('Shift+Tab', 'Cycle mode: Plan → Ask → Auto');
-  row('Esc', 'Cancel a run · close overlay · clear input');
+  row('Esc', 'Cancel a run · close overlay · clear input · jump to latest');
   row('Ctrl+C', 'Cancel a run, or press twice to quit');
-  row('PgUp / PgDn · wheel', 'Scroll the transcript');
+  row('↑ / ↓ · wheel', 'Scroll the transcript (↑/↓ when the prompt is empty; wheel anywhere)');
+  row('PgUp / PgDn', 'Scroll the transcript a page at a time');
+  row('Home / End', 'Jump to top / latest (when the prompt is empty)');
+  row('Ctrl+P / Ctrl+N', 'Browse prompt history from anywhere in the prompt');
   row('Ctrl+O', 'Expand or collapse tool output');
   row('Ctrl+T', 'Expand or collapse model reasoning');
-  row('Up / Down', 'Browse prompt history');
   row('Ctrl+L', 'Redraw the screen');
 
   sec('Slash commands');
@@ -983,6 +1001,7 @@ export function renderFrame(state, { width, height, P, theme = THEME, glyphs = g
 
   // Base body.
   let base = [];
+  state.maxScroll = 0;
   const hasItems = (state.items && state.items.length > 0) || state.compacting;
   if (!hasItems) {
     if (!state.overlay) {
@@ -993,6 +1012,7 @@ export function renderFrame(state, { width, height, P, theme = THEME, glyphs = g
     const all = renderTranscript(state, contentW, { P, theme, glyphs, now });
     let start;
     const maxScroll = Math.max(0, all.length - bodyH);
+    state.maxScroll = maxScroll;
     state.scroll = Math.max(0, Math.min(maxScroll, state.scroll || 0));
     if (all.length <= bodyH) start = 0;
     else start = Math.max(0, all.length - bodyH - state.scroll);

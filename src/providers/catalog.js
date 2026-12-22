@@ -8,6 +8,8 @@ import { sleep, truncate } from '../util/misc.js';
 import { isAbort } from './errors.js';
 
 const CACHE_TTL_MS = 12 * 60 * 60 * 1000;
+// Bump when cached model ordering/flags change so stale catalog caches refresh.
+const CACHE_VERSION = 2;
 const NON_CHAT_RE =
   /(whisper|tts|text-to-speech|speech|transcribe|audio|realtime|embed|embedding|rerank|moderation|guard|safeguard|orpheus|lyria|imagen|dall-?e|sora|veo|aqa|ocr|vision-encoder|reranker|classifier|reward|codex-mini|computer-use)/i;
 
@@ -20,11 +22,11 @@ export function isChatModelId(id, name = '') {
 function readCache() {
   try {
     const j = JSON.parse(fs.readFileSync(modelsCacheFile(), 'utf8'));
-    if (j && typeof j === 'object' && j.providers) return j;
+    if (j && typeof j === 'object' && j.version === CACHE_VERSION && j.providers) return j;
   } catch {
     /* no cache */
   }
-  return { version: 1, providers: {} };
+  return { version: CACHE_VERSION, providers: {} };
 }
 
 function writeCache(cache) {
@@ -32,7 +34,7 @@ function writeCache(cache) {
     ensureDir(cacheDir(), 0o700);
     const file = modelsCacheFile();
     const tmp = path.join(cacheDir(), `.models.${process.pid}.tmp`);
-    fs.writeFileSync(tmp, JSON.stringify(cache), { mode: 0o600 });
+    fs.writeFileSync(tmp, JSON.stringify({ version: CACHE_VERSION, providers: cache.providers || {} }), { mode: 0o600 });
     fs.renameSync(tmp, file);
   } catch {
     /* caching is best-effort */
@@ -47,7 +49,7 @@ function cacheEntry(providerId, entry) {
 
 export function clearModelsCache(providerId = null) {
   if (!providerId) {
-    writeCache({ version: 1, providers: {} });
+    writeCache({ providers: {} });
     return;
   }
   const cache = readCache();
@@ -72,17 +74,25 @@ function firstSentence(text, max = 160) {
   return truncate(m ? m[0].trim() : s, max);
 }
 
+export const OPENROUTER_FREE_RECOMMENDED = 4;
+
 function scoreFreeModel(m) {
-  if (m.id === 'openrouter/free') return 1e9;
+  // openrouter/free is a router, not a concrete model. Keep it as the last fallback.
+  if (m.id === 'openrouter/free') return -1e9;
   const id = m.id.toLowerCase();
-  let s = Math.min(25, Math.log10(Math.max(1000, m.context || 1000)) * 4);
-  if (/glm[-_]?5(\.\d+)?/.test(id)) s += 110;
-  if (/nemotron[-_]?3[-_.]?ultra|intellect[-_]?4|gemma[-_]?4[-_.]?31b/.test(id)) s += 100;
-  if (/qwen.*coder|qwen3?\.?\d*[-_]?(max|plus)|deepseek|kimi|minimax|gpt-oss/.test(id)) s += 90;
-  if (/nemotron[-_]?3\.5[-_]?super/.test(id)) s += 60;
-  if (/nemotron[-_]?3\.5[-_]?lightning/.test(id)) s += 45;
-  if (/gemma[-_]?4/.test(id)) s += 40;
-  if (/(lfm|toolcall|guard|safety|1\.7b|tiny|mini|small)/.test(id)) s -= 50;
+  let s = Math.min(20, Math.log10(Math.max(1000, m.context || 1000)) * 4);
+  if (/nemotron[-_]?3[-_.]?ultra/.test(id)) s += 160;
+  if (/glm[-_]?5(\.\d+)?/.test(id)) s += 150;
+  if (/intellect[-_]?4/.test(id)) s += 130;
+  if (/gemma[-_]?4[-_.]?31b/.test(id)) s += 120;
+  if (/gemma[-_]?4/.test(id)) s += 30;
+  if (/qwen.*coder|deepseek|kimi|minimax|gpt-oss/.test(id)) s += 110;
+  if (/nemotron[-_]?3\.5[-_]?super/.test(id)) s += 80;
+  if (/nemotron[-_]?3\.5[-_]?lightning/.test(id)) s += 60;
+  if (/nemotron[-_]?3[-_.]?nano/.test(id)) s += 50;
+  if (/flint/.test(id)) s += 45;
+  if (/(lfm|toolcall|guard|safety|1\.7b|tiny|mini|small)/.test(id)) s -= 70;
+  if (/([-_.]vl\b|vision)/.test(id)) s -= 10;
   return s;
 }
 
@@ -96,9 +106,13 @@ export async function fetchOpenRouterFreeModels({ signal } = {}) {
   const json = await res.json();
   const raw = Array.isArray(json?.data) ? json.data : [];
   const models = [];
+  const routers = [];
   for (const m of raw) {
     const id = String(m.id || '');
     if (!id) continue;
+    // ScaleDown's toolcall models can only emit a tool choice when a tools
+    // array is provided; they are not general coding models.
+    if (/^scaledown\/toolcall/i.test(id)) continue;
     const isFree = id === 'openrouter/free' || id.endsWith(':free') || (Number(m.pricing?.prompt) === 0 && Number(m.pricing?.completion) === 0 && Number.isFinite(Number(m.pricing?.prompt)));
     if (!isFree) continue;
     const params = Array.isArray(m.supported_parameters) ? m.supported_parameters : [];
@@ -106,20 +120,25 @@ export async function fetchOpenRouterFreeModels({ signal } = {}) {
     const outMods = m.architecture?.output_modalities;
     if (Array.isArray(outMods) && outMods.length && !outMods.includes('text')) continue;
     if (NON_CHAT_RE.test(id) && id !== 'openrouter/free') continue;
+    const isRouter = id === 'openrouter/free';
     const entry = {
       id,
       name: m.name || prettyModelName(id, { id: 'openrouter' }),
       context: Number(m.context_length) || null,
       free: true,
-      recommended: id === 'openrouter/free',
-      tags: id === 'openrouter/free' ? ['auto-router'] : inferTags(id),
-      note: id === 'openrouter/free' ? 'OpenRouter picks an available free model for each request' : firstSentence(m.description || ''),
+      recommended: false,
+      tags: isRouter ? ['fallback'] : inferTags(id),
+      note: isRouter ? 'Fallback router — Fuse tries concrete free models first, then lets OpenRouter route' : firstSentence(m.description || ''),
       created: m.created || 0,
     };
-    models.push(entry);
+    (isRouter ? routers : models).push(entry);
   }
   models.sort((a, b) => scoreFreeModel(b) - scoreFreeModel(a) || (b.context || 0) - (a.context || 0));
-  return models;
+  models.slice(0, OPENROUTER_FREE_RECOMMENDED).forEach((m) => {
+    m.recommended = true;
+  });
+  // Concrete free models first; the generic router is the final fallback.
+  return [...models, ...routers];
 }
 
 /**
@@ -214,9 +233,10 @@ function mergeLiveWithStatic(provider, live) {
           name: meta?.name || m.name || prettyModelName(m.id, provider),
           context: m.context || meta?.context || null,
           free: true,
-          recommended: m.id === 'openrouter/free' || Boolean(meta?.recommended),
-          tags: meta?.tags?.length ? meta.tags : m.tags || [],
-          note: meta?.note || m.note || '',
+          // Trust the live ranking; the generic router is never "recommended".
+          recommended: m.id !== 'openrouter/free' && (m.recommended !== undefined ? Boolean(m.recommended) : Boolean(meta?.recommended)),
+          tags: m.tags?.length ? m.tags : meta?.tags?.length ? meta.tags : [],
+          note: m.id === 'openrouter/free' ? m.note || meta?.note || '' : m.note || meta?.note || '',
         },
         provider,
       );
@@ -224,7 +244,7 @@ function mergeLiveWithStatic(provider, live) {
       seen.add(m.id);
     }
     if (!seen.has('openrouter/free')) {
-      out.unshift(normalizeModel({ id: 'openrouter/free', name: 'Free Models Router', context: 200000, free: true, recommended: true, tags: ['auto-router'] }, provider));
+      out.push(normalizeModel({ id: 'openrouter/free', name: 'Free Models Router', context: 200000, free: true, recommended: false, tags: ['fallback'], note: 'Fallback router — used when concrete free models are unavailable' }, provider));
     }
     return out;
   }

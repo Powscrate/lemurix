@@ -149,7 +149,7 @@ function helpText(ui) {
     `${BIN_NAME} --auto "fix the failing tests in this repo"`,
     `${BIN_NAME} --plan "map out how authentication works here"`,
     `${BIN_NAME} run --json --auto "summarize README.md" > events.ndl`,
-    `${BIN_NAME} -m mistral/mistral-5-flash "review my error handling"`,
+    `${BIN_NAME} -m mistral/mistral-small-latest "review my error handling"`,
   ]) {
     lines.push('    ' + P.fg(THEME.textFaint, '$ ') + P.fg(THEME.text, ex));
   }

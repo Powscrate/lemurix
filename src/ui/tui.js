@@ -85,6 +85,7 @@ function hydrateItems(session) {
         reasoning: m.reasoning || '',
         streaming: false,
         model: m.model || '',
+        routedModel: m.routedModel || null,
         durationMs: m.durationMs,
         usage: m.usage,
         hasToolCalls: tcs.length > 0,
@@ -172,6 +173,7 @@ export class TuiApp {
     const useAscii = Boolean(this.flags.ascii || config.ui?.ascii);
     this.ascii = useAscii;
     this.glyphs = getGlyphs({ ui: { ascii: useAscii } });
+    this.mouseEnabled = config.ui?.mouse !== false;
     this.store = new SessionStore();
     this.disposed = false;
     this._cleaned = false;
@@ -273,7 +275,9 @@ export class TuiApp {
   setupTerminal() {
     const inp = process.stdin;
     const out = process.stdout;
-    out.write('\x1b[?1049h\x1b[?25l\x1b[?2004h\x1b[2J\x1b[H');
+    // Enable SGR mouse reporting so the mouse wheel scrolls the transcript
+    // instead of being translated to Up/Down arrow keys by the terminal.
+    out.write('\x1b[?1049h\x1b[?25l\x1b[?2004h' + (this.mouseEnabled ? '\x1b[?1000h\x1b[?1006h' : '') + '\x1b[2J\x1b[H');
     inp.setRawMode(true);
     inp.resume();
     inp.setEncoding('utf8');
@@ -339,7 +343,7 @@ export class TuiApp {
       /* ignore */
     }
     try {
-      out.write('\x1b[?2004l\x1b[0m\x1b[?25h\x1b[?1049l');
+      out.write('\x1b[?2004l' + (this.mouseEnabled ? '\x1b[?1006l\x1b[?1000l' : '') + '\x1b[0m\x1b[?25h\x1b[?1049l');
     } catch {
       /* ignore */
     }
@@ -584,20 +588,42 @@ export class TuiApp {
     if (k === 'right') return this._applyCursor(Ed.moveRight(st.input.value, st.input.cursor));
     if (k === 'word-left') return this._applyCursor(Ed.wordLeft(st.input.value, st.input.cursor));
     if (k === 'word-right') return this._applyCursor(Ed.wordRight(st.input.value, st.input.cursor));
-    if (k === 'home') return this._applyCursor({ value: st.input.value, cursor: Ed.lineStart(st.input.value, st.input.cursor) });
-    if (k === 'end') return this._applyCursor({ value: st.input.value, cursor: Ed.lineEnd(st.input.value, st.input.cursor) });
-    if (k === 'up') {
-      if (matches) {
-        st.slashIndex = (this._clampSlash(matches) - 1 + matches.length) % matches.length;
+    if (k === 'home' || k === 'end') {
+      // With an empty prompt and scrollback available, Home/End jump through
+      // the transcript; otherwise they move within the current input line.
+      if (!st.input.value && (st.maxScroll || 0) > 0) {
+        st.scroll = k === 'home' ? st.maxScroll : 0;
         this.requestRender();
-      } else this.historyPrev();
+        return;
+      }
+      return this._applyCursor({
+        value: st.input.value,
+        cursor: k === 'home' ? Ed.lineStart(st.input.value, st.input.cursor) : Ed.lineEnd(st.input.value, st.input.cursor),
+      });
+    }
+    if (k === 'history-prev' || k === 'history-next') {
+      if (matches) {
+        st.slashIndex = (this._clampSlash(matches) + (k === 'history-prev' ? -1 : 1) + matches.length) % matches.length;
+        this.requestRender();
+      } else if (k === 'history-prev') this.historyPrev();
+      else this.historyNext();
       return;
     }
-    if (k === 'down') {
+    if (k === 'up' || k === 'down') {
       if (matches) {
-        st.slashIndex = (this._clampSlash(matches) + 1) % matches.length;
+        st.slashIndex = (this._clampSlash(matches) + (k === 'up' ? -1 : 1) + matches.length) % matches.length;
         this.requestRender();
-      } else this.historyNext();
+        return;
+      }
+      const typingOrHistory = st.input.value.length > 0 || st.input.historyIndex !== -1;
+      if (!typingOrHistory && (st.maxScroll || 0) > 0) {
+        // Empty prompt: Up/Down scroll the conversation instead of flipping
+        // through recent prompts/commands. Ctrl+P / Ctrl+N always do history.
+        this.scrollBy(k === 'up' ? 3 : -3);
+        return;
+      }
+      if (k === 'up') this.historyPrev();
+      else this.historyNext();
       return;
     }
     if (k === 'escape') {
@@ -702,7 +728,8 @@ export class TuiApp {
   }
 
   scrollBy(delta) {
-    this.state.scroll = Math.max(0, (this.state.scroll || 0) + delta);
+    const max = Math.max(0, this.state.maxScroll || 0);
+    this.state.scroll = Math.max(0, Math.min(max, (this.state.scroll || 0) + delta));
     this.requestRender();
   }
 
@@ -999,10 +1026,10 @@ export class TuiApp {
         return;
       }
       const sel = Math.max(0, Math.min(list.length - 1, ov.index || 0));
-      if (k === 'up' || k === 'shift-tab') {
+      if (k === 'up' || k === 'shift-tab' || k === 'wheel-up' || k === 'history-prev') {
         ov.index = (sel - 1 + list.length) % list.length;
         this.requestRender();
-      } else if (k === 'down' || k === 'tab') {
+      } else if (k === 'down' || k === 'tab' || k === 'wheel-down' || k === 'history-next') {
         ov.index = (sel + 1) % list.length;
         this.requestRender();
       } else if (k === 'enter') {
@@ -1388,8 +1415,8 @@ export class TuiApp {
       this.requestRender();
       return;
     }
-    if (k === 'up' || k === 'wheel-up') ov.scroll = Math.max(0, (ov.scroll || 0) - 1);
-    else if (k === 'down' || k === 'wheel-down') ov.scroll = (ov.scroll || 0) + 1;
+    if (k === 'up' || k === 'wheel-up' || k === 'history-prev') ov.scroll = Math.max(0, (ov.scroll || 0) - 1);
+    else if (k === 'down' || k === 'wheel-down' || k === 'history-next') ov.scroll = (ov.scroll || 0) + 1;
     else if (k === 'pageup') ov.scroll = Math.max(0, (ov.scroll || 0) - 12);
     else if (k === 'pagedown') ov.scroll = (ov.scroll || 0) + 12;
     else if (k === 'home') ov.scroll = 0;
@@ -1415,10 +1442,10 @@ export class TuiApp {
     }
     if (!list.length) return;
     const sel = Math.max(0, Math.min(list.length - 1, ov.index || 0));
-    if (k === 'up' || k === 'shift-tab') {
+    if (k === 'up' || k === 'shift-tab' || k === 'wheel-up' || k === 'history-prev') {
       ov.index = (sel - 1 + list.length) % list.length;
       this.requestRender();
-    } else if (k === 'down' || k === 'tab') {
+    } else if (k === 'down' || k === 'tab' || k === 'wheel-down' || k === 'history-next') {
       ov.index = (sel + 1) % list.length;
       this.requestRender();
     } else if (k === 'enter') {
@@ -1434,18 +1461,48 @@ export class TuiApp {
     const entries = [{ kind: 'auto', id: 'auto', spec: 'auto', configured: true }];
     const cat = this.state.catalog;
     if (!cat) return entries;
-    const connected = [];
-    const unconfigured = [];
+    const freeByProvider = new Map();
+    const otherReady = [];
+    const otherLocked = [];
+    const isRouter = (e) => e.provider.id === 'openrouter' && e.model.id === 'openrouter/free';
     for (const p of cat.providers) {
       const res = cat.byProvider[p.id];
-      if (!res || !res.models?.length) continue;
-      const isConn = Boolean(res.configured) && res.source !== 'offline';
+      if (!res || !res.models?.length || res.source === 'offline') continue;
+      const isConn = Boolean(res.configured);
       for (const m of res.models) {
-        const entry = { kind: 'model', spec: `${p.id}/${m.id}`, provider: p, model: m, configured: isConn };
-        (isConn ? connected : unconfigured).push(entry);
+        // Strict free check: explicit free flag or local models only. Mistral
+        // (freemium / API plan required), NVIDIA credits and other paid models
+        // are never listed in the free sections.
+        const free = m.free === true || p.tier === 'local';
+        const entry = { kind: 'model', spec: `${p.id}/${m.id}`, provider: p, model: m, configured: isConn, free };
+        if (free) {
+          if (!freeByProvider.has(p.id)) freeByProvider.set(p.id, []);
+          freeByProvider.get(p.id).push(entry);
+        } else {
+          (isConn ? otherReady : otherLocked).push(entry);
+        }
       }
     }
-    return [...entries, ...connected, ...unconfigured];
+    // Section 1: the best free model from every provider (connected or not).
+    // Section 2: every remaining free model, provider by provider.
+    const top = [];
+    const more = [];
+    for (const list of freeByProvider.values()) {
+      let topIdx = list.findIndex((e) => !isRouter(e) && e.model.recommended);
+      if (topIdx === -1) topIdx = list.findIndex((e) => !isRouter(e));
+      if (topIdx === -1) topIdx = 0;
+      top.push({ ...list[topIdx], group: 'free_top' });
+      list.forEach((e, i) => {
+        if (i !== topIdx) more.push({ ...e, group: 'free_more' });
+      });
+    }
+    return [
+      ...entries,
+      ...top,
+      ...more,
+      ...otherReady.map((e) => ({ ...e, group: 'other_connected' })),
+      ...otherLocked.map((e) => ({ ...e, group: 'other_locked' })),
+    ];
   }
 
   openModelPicker() {
@@ -1508,12 +1565,12 @@ export class TuiApp {
       this._runAsync(this.refreshCatalogsForOverlay());
       return;
     }
-    if (k === 'up' || k === 'shift-tab') {
+    if (k === 'up' || k === 'shift-tab' || k === 'wheel-up' || k === 'history-prev') {
       if (filtered.length) ov.index = (sel - 1 + filtered.length) % filtered.length;
       this.requestRender();
       return;
     }
-    if (k === 'down' || k === 'tab') {
+    if (k === 'down' || k === 'tab' || k === 'wheel-down' || k === 'history-next') {
       if (filtered.length) ov.index = (sel + 1) % filtered.length;
       this.requestRender();
       return;
@@ -1618,12 +1675,12 @@ export class TuiApp {
     const n = opts.length;
     const sel = Math.max(0, Math.min(n - 1, ov.selected || 0));
     const k = key.name;
-    if (k === 'left' || k === 'up' || k === 'shift-tab') {
+    if (k === 'left' || k === 'up' || k === 'shift-tab' || k === 'wheel-up' || k === 'history-prev') {
       ov.selected = (sel - 1 + n) % n;
       this.requestRender();
       return;
     }
-    if (k === 'right' || k === 'down' || k === 'tab') {
+    if (k === 'right' || k === 'down' || k === 'tab' || k === 'wheel-down' || k === 'history-next') {
       ov.selected = (sel + 1) % n;
       this.requestRender();
       return;
@@ -1760,6 +1817,7 @@ export class TuiApp {
         if (it) {
           it.durationMs = ev.durationMs;
           it.usage = ev.usage;
+          it.routedModel = ev.resolvedModel || null;
         }
         this.requestRender();
         break;
@@ -1775,6 +1833,7 @@ export class TuiApp {
         it.reasoning = msg.reasoning || '';
         it.streaming = false;
         it.model = msg.model || it.model;
+        it.routedModel = msg.routedModel || null;
         it.durationMs = msg.durationMs || it.durationMs;
         it.usage = msg.usage || it.usage;
         it.hasToolCalls = Boolean(msg.tool_calls?.length);

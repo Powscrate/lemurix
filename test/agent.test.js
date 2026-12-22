@@ -364,6 +364,69 @@ test('agent: a 403 tier_not_allowed error surfaces the plan hint instead of aski
   }
 });
 
+test('agent: a cooling-down model is skipped on the next turn in favour of another model on the same provider', async () => {
+  const { ws, store } = setup();
+  const mock = await startMock(async (req, res, body) => {
+    if (req.url === '/v1/models') return sendJson(res, 200, { data: [{ id: 'm1', context_length: 32000 }, { id: 'm2', context_length: 32000 }] });
+    if (body.model === 'm1') return sendJson(res, 429, { error: { message: 'Too many requests' } }, { 'retry-after': '0' });
+    return sendSSE(res, textAnswer(['m2 works']));
+  });
+  try {
+    const config = makeConfig(
+      {
+        mock: {
+          name: 'Mock',
+          baseUrl: mock.url,
+          requiresKey: false,
+          tier: 'custom',
+          headers: {},
+          models: [{ id: 'm1', name: 'M1', recommended: true, free: true, context: 32000 }, { id: 'm2', name: 'M2', free: true, context: 32000 }],
+        },
+      },
+      ['mock'],
+    );
+    const session = newSession({ cwd: ws });
+    const permissions = new PermissionManager({ cwd: ws, mode: 'auto', extraRoots: [] });
+    const first = await runAgent({ prompt: 'hi', session, store, config, permissions, workspace: ws });
+    assert.equal(first.ok, false);
+    assert.equal(first.finishReason, 'error');
+    assert.ok(session.modelCooldowns && session.modelCooldowns['mock/m1'] > Date.now(), 'failed model is put on cooldown');
+    const second = await runAgent({ prompt: 'try again', session, store, config, permissions, workspace: ws });
+    assert.equal(second.ok, true);
+    assert.equal(second.spec, 'mock/m2');
+    assert.equal(session.messages.at(-1).model, 'mock/m2');
+    assert.equal(session.messages.at(-1).content, 'm2 works');
+    assert.equal(store.load(session.id).modelCooldowns['mock/m1'] > Date.now(), true, 'cooldown persists with the session');
+  } finally {
+    await mock.close();
+  }
+});
+
+test('agent: records the upstream model when a router answers through another model', async () => {
+  const { ws } = setup();
+  const mock = await startMock(async (req, res) => {
+    if (req.url === '/v1/models') return sendJson(res, 200, { data: [{ id: 'openrouter/free', context_length: 32000 }] });
+    await sendSSE(res, [
+      { model: 'nvidia/nemotron-3.5-lightning:free', choices: [{ index: 0, delta: { content: 'routed answer' }, finish_reason: null }] },
+      { model: 'nvidia/nemotron-3.5-lightning:free', choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] },
+      '[DONE]',
+    ]);
+  });
+  try {
+    const config = makeConfig({ mock: mockDef(mock.url, { id: 'openrouter/free', name: 'Router' }) }, ['mock']);
+    const session = newSession({ cwd: ws });
+    const events = [];
+    const res = await runAgent({ prompt: 'hi', session, config, permissions: new PermissionManager({ cwd: ws, mode: 'auto', extraRoots: [] }), workspace: ws, emit: (e) => events.push(e) });
+    assert.equal(res.ok, true);
+    assert.equal(session.messages.at(-1).routedModel, 'nvidia/nemotron-3.5-lightning:free');
+    assert.equal(events.find((e) => e.type === 'request_end').resolvedModel, 'nvidia/nemotron-3.5-lightning:free');
+    const done = events.find((e) => e.type === 'assistant_done');
+    assert.equal(done.message.routedModel, 'nvidia/nemotron-3.5-lightning:free');
+  } finally {
+    await mock.close();
+  }
+});
+
 test('agent: cancelling mid-stream stops cleanly without saving a partial assistant turn', async () => {
   const { ws, store } = setup();
   const mock = await startMock(async (req, res) => {

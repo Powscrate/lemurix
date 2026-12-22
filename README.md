@@ -14,7 +14,7 @@ $ fuse "add tests for the auth middleware and run them"
 
 ## Why FuseCode
 
-- **Free-first router with real failover.** `auto` mode picks each connected provider's recommended model in your `autoOrder`. On a rate limit, auth error, HTTP 402/403 plan restrictions, outage, missing model or unsupported feature it moves to the next provider — even mid-conversation, between steps. Transient errors on the last remaining provider are retried.
+- **Free-first router with real failover.** The model picker lists free models first — **Free · top pick from each provider**, then **More free models** — before any plan-gated models. `auto` tries concrete free models (for OpenRouter, several concrete `:free` models before the generic `openrouter/free` router), skips models that recently failed via per-session cooldowns, and moves across providers on rate limits, auth errors, HTTP 402/403 plan restrictions, outages, missing models or unsupported features — even mid-conversation, between steps. Transient errors on the last remaining provider are retried.
 - **A real coding agent.** Seven tools cover reading, writing, exact edits, directory listing, globbing, grep and shell commands. It reads before editing, runs tests, iterates on failures and summarises what changed.
 - **A TUI you will actually enjoy.** Truecolor ember theme, live Markdown with syntax-highlighted code blocks and tables, streaming reasoning, compact tool cards, searchable model picker, diff previews before edits, approval modal, provider setup inside the app, slash commands and saved sessions.
 - **Explicit permissions, safe defaults.** Three modes — **Plan**, **Ask**, **Auto**. Risky commands (`sudo`, `rm -r`, `git push --force`, `curl | sh`, publishes, …) always ask; catastrophic commands (`rm -rf /`, `mkfs`, disk overwrites, fork bombs, shutdown) are blocked outright. Files outside the workspace and credential-like files (`.env`, private keys, `auth.json`) need approval even in Auto mode.
@@ -77,7 +77,7 @@ Free tiers change constantly. FuseCode refreshes live catalogs at runtime and la
 | **LM Studio** | Local · unlimited · private | none | <https://lmstudio.ai> | Start the local server on port 1234 and load a tool-capable model. |
 | **Anything OpenAI-compatible** | Custom | your choice | — | Add a custom provider in `config.json` (see below). |
 
-Mistral-specific note: your Mistral key can be perfectly valid while chat calls still fail — `/models` only proves the key is recognised. A Mistral account in Free mode gets **HTTP 402 `billing_no_api_budget_configured`** ("You need a subscription to access this API.") on chat completions, and a model that is not in your subscription tier (for example a preview model) gets **HTTP 403 `tier_not_allowed`**. FuseCode distinguishes both from a bad key, keeps the key saved, never auto-selects a model missing from your account's live catalog after login, and explains what to do. Add credits / a plan with API usage to use Mistral, or use a free-API provider in the meantime.
+Mistral-specific note: your Mistral key can be perfectly valid while chat calls still fail — `/models` only proves the key is recognised. A Mistral account in Free mode gets **HTTP 402 `billing_no_api_budget_configured`** ("You need a subscription to access this API.") on chat completions, and a model that is not in your subscription tier (for example a preview model) gets **HTTP 403 `tier_not_allowed`**. FuseCode tested every chat family listed for a Free-mode key (Medium, Small, Magistral, Codestral, Ministral, Vibe CLI, Voxtral) and all returned HTTP 402: **Mistral has no free API chat models as of December 2026** — its Free mode covers only Mistral's own apps. FuseCode therefore never lists Mistral models in its free sections; they appear under **Connected · may need credits / plan** with a FREEMIUM badge. Keys stay saved, models missing from your live catalog are never auto-selected, and errors explain what to do. Add credits / a plan with API usage to use Mistral, or use a free-API provider in the meantime.
 
 ## Using the TUI
 
@@ -103,24 +103,26 @@ Click-free approval modal: **←/→** choose, **Enter** confirm, **1/2/3** quic
 | `Ctrl+J` or `Alt+Enter` | Insert a newline (multi-line prompts, pasted code) |
 | `Shift+Tab` | Cycle mode: Plan → Ask → Auto |
 | `Tab` | Complete the highlighted slash command (otherwise inserts spaces) |
-| `Esc` | Cancel a running agent · close overlay · clear input · jump to bottom of transcript |
+| `Esc` | Cancel a running agent · close overlay · clear input · jump to the latest transcript line when scrolled up |
 | `Ctrl+C` | Cancel a run; clears non-empty input; press twice (or `Ctrl+D` on empty input) to quit |
-| `PgUp` / `PgDn`, mouse wheel | Scroll the transcript |
-| `↑` / `↓` | Prompt history (or move through menus) |
+| `PgUp` / `PgDn`, mouse wheel | Scroll the transcript (mouse capture is on so the wheel scrolls content instead of triggering prompt history; hold **Shift** while dragging to select/copy text) |
+| `↑` / `↓` | Scroll the transcript by 3 lines when the prompt is empty and the conversation overflows; while typing (or browsing history) they browse prompt history; in overlays they move the selection |
+| `Ctrl+P` / `Ctrl+N` | Prompt history from anywhere in the prompt (even when the prompt is empty or scrolled) |
+| `Home` / `End` | Jump to the top / latest of the transcript when the prompt is empty; otherwise move within the input line |
 | `Ctrl+O` | Expand/collapse tool output and diffs |
 | `Ctrl+T` | Expand/collapse model reasoning |
 | `Ctrl+L` | Force a full redraw |
 | `Ctrl+R` | Refresh live catalogs inside the model picker |
 | `Ctrl+U`, `Ctrl+W`, `Ctrl+A/E`, `Ctrl+K`, word keys | Standard line editing (also works in overlays) |
 
-Bracketed paste is supported, including multi-line pastes into the composer.
+Bracketed paste is supported, including multi-line pastes into the composer. When the transcript is scrolled up the footer shows `↑ N lines · PgDn/End to follow`; sending a message jumps back to the latest output.
 
 ### Slash commands
 
 | Command | What it does |
 | --- | --- |
 | `/help` | Scrollable help: keys, commands, modes, internals |
-| `/model [spec]` | Open the searchable model picker, or set e.g. `/model groq/openai/gpt-oss-120b`, `/model auto`, `/model mistral/mistral-5-flash` |
+| `/model [spec]` | Open the searchable model picker, or set e.g. `/model groq/openai/gpt-oss-120b`, `/model auto`, `/model mistral/mistral-small-latest` |
 | `/login [provider]` | Connect a provider inside the TUI (hidden input, live key validation, optional Account ID step) |
 | `/logout [provider]` | Remove a stored key (environment variables are not touched) |
 | `/mode [ask\|auto\|plan]` | Change mode; no argument cycles |
@@ -138,7 +140,7 @@ Bracketed paste is supported, including multi-line pastes into the composer.
 
 ### Overlays
 
-- **Model picker** — `auto` first, then connected providers, then not-connected providers (with their curated/live free models). Type to filter by provider, model name, tag, `free`, or `needs key`; selecting an unconnected model takes you straight to its login modal and then activates it.
+- **Model picker** — `auto` first, then **Free · top pick from each provider** (one best free model per provider; connected ones are ready to use, unconnected ones are marked `needs key`), then **More free models** across all providers, then **Connected · may need credits / plan** (for example Mistral and NVIDIA) and **Not connected · other models**. Type to filter by provider, model name, tag, `free`, or `needs key`; selecting an unconnected model takes you straight to its login modal and then activates it. On OpenRouter, concrete `:free` models are ranked above the generic `openrouter/free` fallback router, which sits at the end of the free list with a `fallback router` label.
 - **Login** — pick a provider or go directly to its key screen, paste the hidden key, optional Account ID for Cloudflare, validate, save, refresh that provider's catalog.
 - **Approval** — title, target and metadata, unified diff or command preview, risk warning, reason, and three actions. Diffs show hunk headers, context, additions and deletions; new files show `+` lines.
 - **Sessions** — scrollable list of this folder's saved sessions with relative time, message count and model.
@@ -177,7 +179,7 @@ fuse run --json --auto "add a docstring to every exported function" > events.ndj
 echo "summarise README.md" | fuse --auto                     # prompt from stdin
 fuse -c "now add tests for that"                             # continue latest session here
 fuse --resume ses_abc123 "what did we change?"               # resume a specific session
-fuse -m mistral/mistral-5-flash "review my error handling"
+fuse -m mistral/mistral-small-latest "review my error handling"
 ```
 
 - If stdout is a TTY, FuseCode renders the answer as coloured Markdown and shows a spinner and tool lines on stderr. When piped, raw Markdown streams to stdout (tool errors and warnings go to stderr), so `fuse "…" > answer.md` just works.
@@ -213,8 +215,10 @@ Common options: `-m, --model <spec>`, `--mode <ask|auto|plan>`, `--auto`, `--ask
 }
 ```
 
-- **`auto`** builds a chain from `autoOrder` (custom providers not listed are appended) and skips anything not connected. For each provider it takes the recommended model — `openrouter/free` for OpenRouter, the locally best-looking coding model for Ollama/LM Studio, otherwise the first curated/live recommended model. It tries candidates in order until one succeeds. On success, that model stays first for the next step of the same turn.
-- **Explicit `provider/model`** starts with that model, then (unless `"fallback": false` or `--no-fallback`) continues through the auto chain to other providers. If the explicit provider isn't connected, FuseCode tells you and falls back if it can; with fallback disabled it returns an actionable error (`fuse login …`).
+- **`auto`** builds a chain from `autoOrder` (custom providers not listed are appended) and skips anything not connected. For **OpenRouter** it tries up to four concrete free models first (recommended/top-ranked first), then the generic `openrouter/free` router as that provider's safety net — so one upstream rate-limited `:free` model no longer forces the router. For other providers it takes the recommended model (locally best-looking coding model for Ollama/LM Studio; otherwise the first curated/live recommended model). It tries candidates in order until one succeeds; the successful model stays first for the next step of the same turn.
+- **Session cooldowns:** models that fail with a model-specific error — upstream/account 429 (3–5 minutes), `tier_not_allowed`, `model_not_found` or unsupported tools (24 hours) — are skipped by the auto chain on later turns in that session. Cooldowns are ignored if they would leave no candidates, so auto never dead-ends. An explicit `provider/model` is always tried first even if it is cooling down.
+- **Explicit `provider/model`** starts with that model, then (unless `"fallback": false` or `--no-fallback`) continues through the auto chain — for OpenRouter that includes other fresh free models and the router, then other providers. If the explicit provider isn't connected, FuseCode tells you and falls back if it can; with fallback disabled it returns an actionable error (`fuse login …`).
+- **Routed models are visible:** when a router answers through another upstream model (e.g. `openrouter/free → nvidia/nemotron-3.5-lightning:free`), the response header and stored message show the actual model that answered.
 - **Retries:** when no other candidate remains, HTTP 429 / 5xx errors are retried up to two times (honouring small `Retry-After` values) if nothing has streamed yet.
 - **Streaming fallbacks:** if a provider fails mid-stream, partial text is discarded, the next provider is tried and the UI is reset cleanly.
 - **Compatibility:** requests start with `stream_options: {include_usage: true}` and `temperature`; if a provider rejects either field with HTTP 400, FuseCode automatically retries without it. Non-streaming JSON responses and legacy `function_call` payloads are also handled. Token usage is estimated when providers omit it.
@@ -240,7 +244,7 @@ Everything lives under XDG paths (override with `FUSE_CONFIG_DIR`, `FUSE_DATA_DI
   "maxSteps": 40,
   "temperature": 0.2,
   "autoOrder": ["openrouter", "groq", "ollama"],
-  "ui": { "ascii": false, "showReasoning": false, "animations": true },
+  "ui": { "ascii": false, "showReasoning": false, "animations": true, "mouse": true },
   "permissions": { "allowOutsideWorkspace": false },
   "additionalDirs": ["~/shared-libs"], // allowed roots for every session
   "providers": {
@@ -274,7 +278,7 @@ Model spec format is always `provider/model-id` at the **first** slash; model ID
 ## Development
 
 ```bash
-node --test test/*.test.js     # 64 unit/integration tests (no network, no keys)
+node --test test/*.test.js     # 72 unit/integration tests (no network, no keys)
 npm run check                  # syntax-check every JS file
 node bin/fuse.js --help
 ```

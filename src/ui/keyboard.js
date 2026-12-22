@@ -56,8 +56,10 @@ const CONTROL_KEYS = new Map([
   ['\x15', 'ctrl-u'],
   ['\x17', 'ctrl-w'],
   ['\x0c', 'ctrl-l'],
-  ['\x0e', 'down'],
-  ['\x10', 'up'],
+  // Ctrl+P / Ctrl+N are dedicated history keys; plain Up/Down are used for
+  // scrolling the transcript when the composer is empty.
+  ['\x0e', 'history-next'],
+  ['\x10', 'history-prev'],
   ['\x12', 'ctrl-r'],
   ['\x14', 'ctrl-t'],
   ['\x0f', 'ctrl-o'],
@@ -178,6 +180,16 @@ export class KeyStream {
           const button = Number(mouse[1]);
           if (mouse[4] === 'M' && button === 64) this._emit({ name: 'wheel-up' });
           else if (mouse[4] === 'M' && button === 65) this._emit({ name: 'wheel-down' });
+          continue;
+        }
+        // Legacy X10 mouse report: ESC [ M + 3 bytes (some terminals still send
+        // this instead of SGR). Only the wheel buttons 64/65 matter to us.
+        if (this.buf.startsWith('\x1b[M')) {
+          if (this.buf.length < 6) return; // wait for the three payload bytes
+          const button = this.buf.charCodeAt(3) - 32;
+          this.buf = this.buf.slice(6);
+          if (button === 64) this._emit({ name: 'wheel-up' });
+          else if (button === 65) this._emit({ name: 'wheel-down' });
           continue;
         }
         // Other CSI / SS3 sequence: consume through its final byte.
