@@ -12,10 +12,10 @@ import { toApiMessages, trimMessages } from '../src/agent/context.js';
 import { buildSystemPrompt } from '../src/agent/prompt.js';
 
 function setup() {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fuse-agent-'));
-  process.env.FUSE_CONFIG_DIR = path.join(dir, 'config');
-  process.env.FUSE_DATA_DIR = path.join(dir, 'data');
-  process.env.FUSE_CACHE_DIR = path.join(dir, 'cache');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lemurix-agent-'));
+  process.env.LEMURIX_CONFIG_DIR = path.join(dir, 'config');
+  process.env.LEMURIX_DATA_DIR = path.join(dir, 'data');
+  process.env.LEMURIX_CACHE_DIR = path.join(dir, 'cache');
   const ws = path.join(dir, 'ws');
   fs.mkdirSync(ws, { recursive: true });
   const sessions = path.join(dir, 'sessions');
@@ -76,7 +76,7 @@ test('agent: simple streaming turn persists session and emits events', async () 
     const chat = mock.state.requests.find((r) => r.url === '/v1/chat/completions');
     assert.equal(chat.body.model, 'mock-model');
     assert.equal(chat.body.messages[0].role, 'system');
-    assert.match(chat.body.messages[0].content, /You are Fuse, an AI coding agent/);
+    assert.match(chat.body.messages[0].content, /You are Lemurix, an AI coding agent/);
     assert.equal(chat.body.messages[1].content, 'Say hi');
     assert.ok(Array.isArray(chat.body.tools) && chat.body.tools.length === 7);
     const done = events.find((e) => e.type === 'done');
@@ -309,7 +309,7 @@ test('agent: no providers configured yields an actionable error without network'
   assert.equal(res.finishReason, 'error');
   const err = events.find((e) => e.type === 'error');
   assert.equal(err.code, 'no_provider');
-  assert.match(err.message, /fuse login openrouter/);
+  assert.match(err.message, /lemurix login openrouter/);
   assert.equal(events.at(-1).type, 'done');
   assert.equal(events.at(-1).reason, 'error');
   assert.equal(session.messages.length, 1, 'only the user message is stored');
@@ -547,15 +547,29 @@ test('context: toApiMessages strips session metadata and echoes reasoning_detail
   assert.equal('reasoning_details' in groq[1], false);
 });
 
-test('prompt: includes project instructions from FUSE.md and mode guidance', () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fuse-prompt-'));
-  fs.writeFileSync(path.join(dir, 'FUSE.md'), '# Rules\nAlways run npm test before finishing.\n');
+test('prompt: includes project instructions from LEMURIX.md and mode guidance', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lemurix-prompt-'));
+  fs.writeFileSync(path.join(dir, 'LEMURIX.md'), '# Rules\nAlways run npm test before finishing.\n');
   const prompt = buildSystemPrompt({ cwd: dir, mode: 'plan', modelSpec: 'auto' });
   assert.match(prompt, /You are in PLAN mode/);
   assert.match(prompt, /Always run npm test before finishing/);
   assert.match(prompt, new RegExp(dir.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
   const auto = buildSystemPrompt({ cwd: dir, mode: 'auto', modelSpec: 'mock/m' });
   assert.match(auto, /You are in AUTO mode/);
+});
+
+test('prompt: still reads a legacy FUSE.md when LEMURIX.md is absent', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lemurix-prompt-legacy-'));
+  fs.writeFileSync(path.join(dir, 'FUSE.md'), '# Old rules\nKeep legacy instructions working.\n');
+  const prompt = buildSystemPrompt({ cwd: dir, mode: 'ask', modelSpec: 'auto' });
+  assert.match(prompt, /The project provides instructions in FUSE\.md/);
+  assert.match(prompt, /Keep legacy instructions working/);
+  // LEMURIX.md takes precedence when both files exist.
+  fs.writeFileSync(path.join(dir, 'LEMURIX.md'), '# New rules\nPrefer the new file.\n');
+  const preferred = buildSystemPrompt({ cwd: dir, mode: 'ask', modelSpec: 'auto' });
+  assert.match(preferred, /instructions in LEMURIX\.md/);
+  assert.match(preferred, /Prefer the new file/);
+  assert.doesNotMatch(preferred, /Keep legacy instructions working/);
 });
 
 test('sessions: store saves, lists, loads by prefix, deletes and exports markdown', async () => {

@@ -4,7 +4,7 @@ import { padAnsi, sanitizeTerminal, stringWidth, truncateAnsi, wrapAnsi } from '
 import { formatDuration, formatTokens, parseModelSpec, relativeTime, truncate } from '../util/misc.js';
 import { THEME, MODE_COLORS, providerColor, modelBadge, getGlyphs } from './theme.js';
 import { renderMarkdown } from './markdown.js';
-import { gradientText } from './logo.js';
+import { gradientText, renderLogo } from './logo.js';
 import { renderBox } from './log.js';
 import { TUI_COMMANDS, slashMenuMatches } from './commands.js';
 import { layoutInput, windowRows } from './editor.js';
@@ -33,8 +33,9 @@ function wrapStyled(styled, width) {
 export function renderHeader(state, width, P, theme, glyphs) {
   const bg = theme.panel;
   const S = (text, spec = {}) => P.style(text, { bg, ...spec });
-  const brandW = 8;
-  const brand = P.style(` ${glyphs.brand} FUSE `, { fg: DARK, bg: theme.accent, bold: true });
+  const brandText = ` ${glyphs.brand} LEMURIX `;
+  const brandW = stringWidth(brandText);
+  const brand = P.style(brandText, { fg: DARK, bg: theme.accent, bold: true });
   const modeInfo = MODE_INFO[state.mode] || MODE_INFO.ask;
   const modeColor = MODE_COLORS[state.mode]?.bg || theme.accent;
   const modePill = P.style(` ${modeInfo.label} `, { fg: DARK, bg: modeColor, bold: true });
@@ -150,7 +151,7 @@ function renderAssistantItem(item, W, P, theme, glyphs, state, now) {
   }
   const metaMax = Math.max(8, W - 12);
   const metaText = meta ? truncate(meta, metaMax) : '';
-  out.push(`  ${spin} ${P.fg(theme.text, 'Fuse', { bold: true })}${metaText ? '  ' + P.fg(theme.textFaint, metaText) : ''}`);
+  out.push(`  ${spin} ${P.fg(theme.text, 'Lemurix', { bold: true })}${metaText ? '  ' + P.fg(theme.textFaint, metaText) : ''}`);
 
   const reasoning = sanitizeTerminal(item.reasoning || '');
   if (reasoning) {
@@ -352,40 +353,12 @@ export function renderHome(state, W, H, { P, theme, glyphs }) {
 
   // Brand block
   if (!compact) {
-    const logo = [];
-    const art = [
-      '  ███████╗██╗   ██╗███████╗███████╗',
-      '  ██╔════╝██║   ██║██╔════╝██╔════╝',
-      '  █████╗  ██║   ██║███████╗█████╗  ',
-      '  ██╔══╝  ██║   ██║╚════██║██╔══╝  ',
-      '  ██║     ╚██████╔╝███████║███████╗',
-      '  ╚═╝      ╚═════╝ ╚══════╝╚══════╝',
-    ];
-    if (state.ascii) {
-      for (const line of ['  +------+ +------+ +------+ +------+', '  |  F   | |  U   | |  S   | |  E   |', '  +------+ +------+ +------+ +------+']) {
-        logo.push(gradientText(line, P, { span: 38 }));
-      }
-    } else {
-      const maxW = 36;
-      art.forEach((line, row) => {
-        let out = '';
-        let x = 0;
-        for (const ch of line) {
-          if (ch === ' ') out += ch;
-          else {
-            const t = ((x / maxW) * 0.85 + (row / art.length) * 0.25) % 1;
-            out += P.style(ch, { fg: gradientAt(t), bold: true });
-          }
-          x++;
-        }
-        logo.push(out);
-      });
-    }
+    const logo = renderLogo(P, { ascii: state.ascii });
     const logoW = Math.max(...logo.map((l) => stringWidth(l)));
     const pad = Math.max(0, Math.floor((W - logoW) / 2));
     blocks.push({ lines: logo.map((l) => ' '.repeat(pad) + l), priority: 10 });
   } else {
-    const brand = P.style(` ${g.brand} FUSE `, { fg: DARK, bg: theme.accent, bold: true }) + '  ' + gradientText('FUSE CODE', P, { span: 12 });
+    const brand = P.style(` ${g.brand} LEMURIX `, { fg: DARK, bg: theme.accent, bold: true });
     blocks.push({ lines: [brand], priority: 10, center: true });
   }
 
@@ -409,7 +382,7 @@ export function renderHome(state, W, H, { P, theme, glyphs }) {
       k('/model') + d('Pick a model or stay on auto'),
       k('Shift+Tab') + d('Cycle Plan → Ask → Auto'),
       k('/help') + d('Every command and shortcut'),
-      k('/init') + d('Generate FUSE.md for this repository'),
+      k('/init') + d('Generate LEMURIX.md for this repository'),
     ];
     const box = renderBox({ glyphs: g }, boxLines, { width: boxW, title: 'Quick start', border: theme.border, P });
     blocks.push({ lines: ['', ...box], priority: 5, center: true });
@@ -428,7 +401,7 @@ export function renderHome(state, W, H, { P, theme, glyphs }) {
 
   // Tip
   blocks.push({
-    lines: ['', P.fg(theme.textFaint, 'Tip: describe the outcome you want — Fuse reads, edits, runs tests and verifies.')],
+    lines: ['', P.fg(theme.textFaint, 'Tip: describe the outcome you want — Lemurix reads, edits, runs tests and verifies.')],
     priority: 2,
     center: true,
   });
@@ -481,24 +454,11 @@ function homeReadyLine(state, W, P, theme) {
       '',
       W < 72
         ? P.fg(theme.accent, 'No provider yet — type ') + P.fg(theme.accentHi, '/login', { bold: true }) + P.fg(theme.accent, ' to connect a free AI.')
-        : P.fg(theme.accent, 'No provider connected yet — type ') + P.fg(theme.accentHi, '/login', { bold: true }) + P.fg(theme.accent, ' to fuse your first free AI.'),
+        : P.fg(theme.accent, 'No provider connected yet — type ') + P.fg(theme.accentHi, '/login', { bold: true }) + P.fg(theme.accent, ' to connect your first free AI.'),
     ];
   }
   if (W < 76) return ['', P.fg(theme.textDim, `${ready} provider${ready === 1 ? '' : 's'} ready`) + P.fg(theme.textFaint, ' · failover on')];
-  return ['', P.fg(theme.textDim, `${ready} provider${ready === 1 ? '' : 's'} ready`) + P.fg(theme.textFaint, ' · auto mode fuses them with automatic failover')];
-}
-
-function gradientAt(t) {
-  // Duplicated small helper to avoid importing the logo painter internals.
-  const palette = ['#ffd27a', '#ffb454', '#ff9a5c', '#ff7a59', '#f2607a'];
-  const clamped = Math.max(0, Math.min(1, t));
-  const scaled = clamped * (palette.length - 1);
-  const i = Math.min(palette.length - 2, Math.floor(scaled));
-  const f = scaled - i;
-  const rgb = (hex) => [parseInt(hex.slice(1, 3), 16), parseInt(hex.slice(3, 5), 16), parseInt(hex.slice(5, 7), 16)];
-  const a = rgb(palette[i]);
-  const b = rgb(palette[i + 1]);
-  return [Math.round(a[0] + (b[0] - a[0]) * f), Math.round(a[1] + (b[1] - a[1]) * f), Math.round(a[2] + (b[2] - a[2]) * f)];
+  return ['', P.fg(theme.textDim, `${ready} provider${ready === 1 ? '' : 's'} ready`) + P.fg(theme.textFaint, ' · auto mode routes them with automatic failover')];
 }
 
 // ===========================================================================
@@ -590,7 +550,7 @@ export function computeComposer(state, contentW, P, theme, glyphs) {
   const textW = Math.max(6, contentW - 6);
   const innerW = Math.max(8, contentW - 4);
   const rows = [];
-  let placeholder = 'Ask Fuse to build, fix, or explain…   / commands · Shift+Tab mode';
+  let placeholder = 'Ask Lemurix to build, fix, or explain…   / commands · Shift+Tab mode';
   if (state.overlay?.type === 'approval') placeholder = 'Waiting for your approval above…';
   else if (state.overlay) placeholder = '';
   else if (state.running) placeholder = 'Agent is working — Esc cancels. Type your next message…';
@@ -774,7 +734,7 @@ function renderLoginOverlay(state, overlay, { width, height, P, theme, glyphs, n
 
   if (overlay.stage === 'pick') {
     const list = overlay.providers || [];
-    const noteRows = wrapAnsi(P.fg(theme.textDim, 'Pick a provider to connect. Keys are stored only on this machine (~/.config/fusecode/auth.json, chmod 600).'), innerW);
+    const noteRows = wrapAnsi(P.fg(theme.textDim, 'Pick a provider to connect. Keys are stored only on this machine (~/.config/lemurix/auth.json, chmod 600).'), innerW);
     const maxList = Math.max(2, height - 5 - noteRows.length);
     const sel = Math.max(0, Math.min(list.length - 1, overlay.index || 0));
     let start = 0;
@@ -953,12 +913,12 @@ function renderHelpOverlay(state, overlay, { width, height, P, theme, glyphs }) 
   push(`  ${P.fg(theme.accent, 'ASK', { bold: true })}    Reads run freely. Every edit and command asks first.`);
   push(`  ${P.fg(theme.green, 'AUTO', { bold: true })}   Edits and normal commands run automatically. Risky commands still ask.`);
 
-  sec('How Fuse works');
+  sec('How Lemurix works');
   push(`  ${g.bulletList} Auto model tries each connected provider's recommended model in autoOrder and fails over on rate limits, auth errors, 402s, outages or missing models.`);
   push(`  ${g.bulletList} Risky commands (sudo, rm -r, force-push, curl | sh, publishing, ...) always require approval, even in Auto mode. Catastrophic commands are blocked outright.`);
   push(`  ${g.bulletList} Reading files outside this folder or credential-like files (.env, private keys, auth.json) requires approval.`);
-  push(`  ${g.bulletList} Project instructions are loaded from FUSE.md, AGENTS.md or .fusecode/instructions.md and sent with every prompt.`);
-  push(`  ${g.bulletList} Sessions are saved locally under ~/.local/share/fusecode/sessions. Resume with /resume or \`fuse --resume\`.`);
+  push(`  ${g.bulletList} Project instructions are loaded from LEMURIX.md, AGENTS.md or .lemurix/instructions.md and sent with every prompt.`);
+  push(`  ${g.bulletList} Sessions are saved locally under ~/.local/share/lemurix/sessions. Resume with /resume or \`lemurix --resume\`.`);
 
   const visible = Math.max(3, height - 3);
   const maxScroll = Math.max(0, rows.length - visible);
@@ -1029,7 +989,7 @@ export function renderOverlay(state, overlay, opts) {
 export function renderFrame(state, { width, height, P, theme = THEME, glyphs = getGlyphs(state.config), now = Date.now() }) {
   if (width < 44 || height < 12) {
     const msg = width < 44 ? 'Terminal too narrow (min 44 cols)' : 'Terminal too short (min 12 rows)';
-    const lines = ['', `  ${glyphs.brand} FUSE`, '', '  ' + msg, '', '  Resize the window or press Ctrl+C twice to quit.'];
+    const lines = ['', `  ${glyphs.brand} LEMURIX`, '', '  ' + msg, '', '  Resize the window or press Ctrl+C twice to quit.'];
     while (lines.length < height) lines.push('');
     return lines.slice(0, height).map((l) => fit(l, width)).join('\r\n');
   }

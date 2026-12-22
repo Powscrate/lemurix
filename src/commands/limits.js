@@ -48,7 +48,7 @@ export async function cmdLimits(parsed, ui) {
   if (!provider) throw new CliError('OpenRouter is disabled in your config.');
   const credential = getCredential(provider);
   if (!providerConfigured(provider) || !credential.key) {
-    throw new CliError('OpenRouter is not connected. Run `fuse login openrouter` first.', 2);
+    throw new CliError('OpenRouter is not connected. Run `lemurix login openrouter` first.', 2);
   }
   let info;
   try {

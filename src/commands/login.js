@@ -14,7 +14,7 @@ export async function cmdLogin(parsed, ui) {
 
   if (!requested) {
     if (!process.stdin.isTTY) {
-      ui.out(P.fg(THEME.textDim, 'Usage: fuse login <provider> [--key <key>] [--account-id <id>]'));
+      ui.out(P.fg(THEME.textDim, 'Usage: lemurix login <provider> [--key <key>] [--account-id <id>]'));
       ui.out('');
       ui.out('Providers: ' + providers.map((p) => p.id).join(', '));
       throw new CliError('Specify a provider to log in to.', 2);
@@ -62,7 +62,7 @@ export async function cmdLogin(parsed, ui) {
     }
     if (!parsed.flags.key) {
       ui.out(P.fg(THEME.green, `  ${ui.glyphs.check} ${provider.name} is ready`) + P.fg(THEME.textDim, ` — ${result.modelCount} model${result.modelCount === 1 ? '' : 's'} available.`));
-      ui.out(P.fg(THEME.textFaint, `  Try: fuse --model ${provider.id}/<model> "hello"`) + (provider.local ? '' : P.fg(THEME.textFaint, `  (custom endpoints can also store a key: fuse login ${provider.id} --key …)`)));
+      ui.out(P.fg(THEME.textFaint, `  Try: lemurix --model ${provider.id}/<model> "hello"`) + (provider.local ? '' : P.fg(THEME.textFaint, `  (custom endpoints can also store a key: lemurix login ${provider.id} --key …)`)));
       return;
     }
   }
@@ -84,7 +84,7 @@ export async function cmdLogin(parsed, ui) {
       try {
         if (headless) {
           const { verifier, challenge } = makePkce();
-          const url = buildOpenRouterAuthUrl({ challenge, keyLabel: 'FuseCode' });
+          const url = buildOpenRouterAuthUrl({ challenge, keyLabel: 'Lemurix' });
           ui.out('');
           ui.out('  ' + P.fg(THEME.text, 'Open this URL in a browser (on any device):'));
           ui.out('    ' + P.fg(THEME.blue, url));
@@ -96,7 +96,7 @@ export async function cmdLogin(parsed, ui) {
         } else {
           ui.out('  ' + P.fg(THEME.textDim, 'Opening your browser to sign in to OpenRouter…'));
           ui.out('  ' + P.fg(THEME.textFaint, 'If it does not open, visit:'));
-          ({ key } = await openRouterOAuth({ keyLabel: 'FuseCode', launchBrowser: true, onUrl: (url) => ui.out('    ' + P.fg(THEME.blue, url)) }));
+          ({ key } = await openRouterOAuth({ keyLabel: 'Lemurix', launchBrowser: true, onUrl: (url) => ui.out('    ' + P.fg(THEME.blue, url)) }));
         }
       } catch (err) {
         if (err instanceof CliError) throw err;
@@ -110,8 +110,8 @@ export async function cmdLogin(parsed, ui) {
       else ui.out(P.fg(THEME.textDim, `    Verified · ${validation.modelCount || 0} models visible · ${Math.round(validation.latencyMs || 0)}ms.`));
       ui.out('');
       ui.out(P.fg(THEME.text, '  Next steps'));
-      ui.out('    ' + P.fg(THEME.accent, 'fuse') + P.fg(THEME.textDim, '                         start the TUI (auto picks a concrete free model)'));
-      ui.out('    ' + P.fg(THEME.accent, 'fuse limits') + P.fg(THEME.textDim, '                  check free daily request quotas'));
+      ui.out('    ' + P.fg(THEME.accent, 'lemurix') + P.fg(THEME.textDim, '                         start the TUI (auto picks a concrete free model)'));
+      ui.out('    ' + P.fg(THEME.accent, 'lemurix limits') + P.fg(THEME.textDim, '                  check free daily request quotas'));
       ui.out('');
       return;
     }
@@ -168,7 +168,7 @@ export async function cmdLogin(parsed, ui) {
   ui.out(P.fg(THEME.green, `  ${ui.glyphs.check} Saved ${provider.name} key`) + P.fg(THEME.textDim, ' (stored locally with 0600 permissions).'));
   if (!validation.ok) {
     ui.out(P.fg(THEME.yellow, `  ! Saved, but the key could not be verified right now: ${validation.error}`));
-    ui.out(P.fg(THEME.textFaint, "    Run 'fuse doctor' to check it later."));
+    ui.out(P.fg(THEME.textFaint, "    Run 'lemurix doctor' to check it later."));
   } else if (!validation.skipped) {
     const count = validation.modelCount ? ` · ${validation.modelCount} model${validation.modelCount === 1 ? '' : 's'} visible` : '';
     const latency = validation.latencyMs ? ` · ${Math.round(validation.latencyMs)}ms` : '';
@@ -176,9 +176,9 @@ export async function cmdLogin(parsed, ui) {
   }
   ui.out('');
   ui.out(P.fg(THEME.text, '  Next steps'));
-  ui.out('    ' + P.fg(THEME.accent, `fuse`) + P.fg(THEME.textDim, '                         start the TUI (auto mode picks the best free model)'));
-  ui.out('    ' + P.fg(THEME.accent, `fuse models --provider ${provider.id}`) + P.fg(THEME.textDim, '   browse models'));
-  ui.out('    ' + P.fg(THEME.accent, `fuse "explain this repo"`) + P.fg(THEME.textDim, '        one-shot prompt'));
+  ui.out('    ' + P.fg(THEME.accent, `lemurix`) + P.fg(THEME.textDim, '                         start the TUI (auto mode picks the best free model)'));
+  ui.out('    ' + P.fg(THEME.accent, `lemurix models --provider ${provider.id}`) + P.fg(THEME.textDim, '   browse models'));
+  ui.out('    ' + P.fg(THEME.accent, `lemurix "explain this repo"`) + P.fg(THEME.textDim, '        one-shot prompt'));
   if (provider.id === 'mistral') {
     ui.out('');
     ui.out(P.fg(THEME.yellow, "  Note: Mistral Free mode may not include API usage — add credits or use another provider if requests return HTTP 402."));
@@ -198,7 +198,7 @@ export async function cmdLogout(parsed, ui) {
       return;
     }
     ui.out('Stored keys: ' + configured.map((p) => p.id).join(', '));
-    throw new CliError('Specify a provider: fuse logout <provider>', 2);
+    throw new CliError('Specify a provider: lemurix logout <provider>', 2);
   }
   const provider = findProvider(providers, requested);
   if (!provider) throw new CliError(`Unknown provider "${requested}".`);

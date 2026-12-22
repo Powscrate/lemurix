@@ -1,10 +1,10 @@
 {
-  "name": "fusecode",
-  "version": "0.1.0",
-  "description": "Every free model. One coding agent. A zero-dependency AI coding CLI that fuses free AI providers together.",
+  "name": "lemurix",
+  "version": "0.2.0",
+  "description": "Every free model. One coding agent. A zero-dependency AI coding CLI that routes across free AI providers.",
   "type": "module",
   "bin": {
-    "fuse": "bin/fuse.js"
+    "lemurix": "bin/lemurix.js"
   },
   "files": [
     "bin",
@@ -16,7 +16,7 @@
     "test": "node --test test/*.test.js",
     "test:watch": "node --test --watch test/*.test.js",
     "check": "node scripts/check.js",
-    "start": "node bin/fuse.js"
+    "start": "node bin/lemurix.js"
   },
   "engines": {
     "node": ">=20"

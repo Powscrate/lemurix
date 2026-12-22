@@ -133,7 +133,7 @@ export function toolResultSummary(ev, cwd) {
 }
 
 /**
- * One-shot / print mode: `fuse "prompt"`, `fuse run "prompt"`, piped stdin, or --json.
+ * One-shot / print mode: `lemurix "prompt"`, `lemurix run "prompt"`, piped stdin, or --json.
  */
 export async function cmdRun(parsed, ui) {
   const { P, E, theme, glyphs } = ui;
@@ -148,7 +148,7 @@ export async function cmdRun(parsed, ui) {
   let prompt = parsed.positionals.join(' ').trim();
   if (!prompt) {
     if (!process.stdin.isTTY) prompt = (await readStdin()).trim();
-    if (!prompt) throw new CliError('No prompt provided. Usage: fuse "your prompt" (or start the TUI with `fuse`).', 2);
+    if (!prompt) throw new CliError('No prompt provided. Usage: lemurix "your prompt" (or start the TUI with `lemurix`).', 2);
   }
 
   const resume = resumeArg(flags);
@@ -221,7 +221,7 @@ export async function cmdRun(parsed, ui) {
   if (!jsonMode && activity) {
     const modeColor = MODE_COLORS[mode]?.bg || theme.accent;
     errLine(
-      `  ${E.fg(theme.accent, glyphs.brand)} ${E.fg(theme.text, 'FuseCode', { bold: true })} ${E.fg(theme.textFaint, '·')} ${E.fg(theme.textDim, 'model ' + modelSpec)} ${E.fg(theme.textFaint, '·')} ${E.fg(modeColor, mode.toUpperCase() + ' mode', { bold: true })} ${E.fg(theme.textFaint, '·')} ${E.fg(theme.textFaint, displayPath(cwd))}`,
+      `  ${E.fg(theme.accent, glyphs.brand)} ${E.fg(theme.text, 'Lemurix', { bold: true })} ${E.fg(theme.textFaint, '·')} ${E.fg(theme.textDim, 'model ' + modelSpec)} ${E.fg(theme.textFaint, '·')} ${E.fg(modeColor, mode.toUpperCase() + ' mode', { bold: true })} ${E.fg(theme.textFaint, '·')} ${E.fg(theme.textFaint, displayPath(cwd))}`,
     );
     errLine('');
   }

@@ -1,17 +1,18 @@
-// Visual identity for FuseCode: ember palette (amber → coral on deep navy).
+// Visual identity for Lemurix: night-forest surfaces with amber lemur-eye
+// accents (amber → coral), leafy greens for free/ready states.
 
 export const THEME = {
   // surfaces
-  bg: '#0b0e14',
-  panel: '#111622',
-  panelAlt: '#161d2c',
-  panelHi: '#1c2436',
-  border: '#273047',
-  borderSoft: '#1c2436',
+  bg: '#07110f',
+  panel: '#0d1a17',
+  panelAlt: '#12231e',
+  panelHi: '#193029',
+  border: '#274a40',
+  borderSoft: '#18332c',
   // text
-  text: '#e8ecf4',
-  textDim: '#9aa6bc',
-  textFaint: '#5f6b82',
+  text: '#e9f1ec',
+  textDim: '#9db1aa',
+  textFaint: '#647c74',
   // brand + accents
   accent: '#ffb454',
   accentHi: '#ffd27a',
@@ -28,20 +29,20 @@ export const THEME = {
   white: '#ffffff',
   // semantic
   user: '#ffb454',
-  assistant: '#e8ecf4',
+  assistant: '#e9f1ec',
   tool: '#6cb6ff',
   success: '#7ee787',
   error: '#ff7b72',
   warn: '#f2cc60',
   info: '#6cb6ff',
   // code
-  codeText: '#d5dbe8',
-  codeBorder: '#2b3550',
-  codeLang: '#8b98b3',
+  codeText: '#d9e4de',
+  codeBorder: '#23423a',
+  codeLang: '#8fa79f',
   codeKeyword: '#c792ea',
   codeString: '#a5d6a7',
   codeNumber: '#f78c6c',
-  codeComment: '#64748b',
+  codeComment: '#6b8279',
   codeFunc: '#82aaff',
   codeTag: '#ff8a80',
   codeAttr: '#ffcb6b',
@@ -50,18 +51,18 @@ export const THEME = {
   mdHeading: '#ffb454',
   mdHeading2: '#ff8a65',
   mdCode: '#ffd27a',
-  mdCodeBg: '#1b2233',
+  mdCodeBg: '#12231e',
   mdLink: '#6cb6ff',
-  mdQuote: '#8b98b3',
+  mdQuote: '#8fa79f',
   mdBullet: '#ffb454',
 };
 
 export const GRADIENT = ['#ffd27a', '#ffb454', '#ff9a5c', '#ff7a59', '#f2607a'];
 
 export const MODE_COLORS = {
-  plan: { fg: '#0b0e14', bg: '#6cb6ff' },
-  ask: { fg: '#0b0e14', bg: '#ffb454' },
-  auto: { fg: '#0b0e14', bg: '#7ee787' },
+  plan: { fg: '#07110f', bg: '#6cb6ff' },
+  ask: { fg: '#07110f', bg: '#ffb454' },
+  auto: { fg: '#07110f', bg: '#7ee787' },
 };
 
 export const PROVIDER_COLORS = {

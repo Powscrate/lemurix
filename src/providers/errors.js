@@ -97,7 +97,7 @@ export function errorFromResponse({ status, bodyText, headers, provider, model }
 
   if (status === 401) {
     code = 'auth_error';
-    message = `${providerName} rejected the API key (HTTP 401). Check it with \`fuse login ${provider?.id || '<provider>'}\`.`;
+    message = `${providerName} rejected the API key (HTTP 401). Check it with \`lemurix login ${provider?.id || '<provider>'}\`.`;
   } else if (status === 403) {
     // 403 is not always an auth failure: Mistral returns tier_not_allowed when a
     // model exists but your plan does not include it, and other providers use
@@ -110,14 +110,14 @@ export function errorFromResponse({ status, bodyText, headers, provider, model }
       message = `${providerName} doesn't include ${model ? `model "${model}"` : 'this model'} in your current plan${isMistral ? ' / subscription tier' : ''} (HTTP 403).${detail ? ` ${truncate(detail, 180)}` : ''}${isMistral ? ' Mistral Free mode does not include API usage.' : ''}`;
     } else if (authLike) {
       code = 'auth_error';
-      message = `${providerName} rejected the API key (HTTP 403). Check it with \`fuse login ${provider?.id || '<provider>'}\`.`;
+      message = `${providerName} rejected the API key (HTTP 403). Check it with \`lemurix login ${provider?.id || '<provider>'}\`.`;
     } else {
       code = 'forbidden';
       message = `${providerName} refused the request (HTTP 403).${detail ? ` ${truncate(detail, 200)}` : ''}`;
     }
   } else if (status === 402) {
     code = 'payment_required';
-    message = `${providerName} needs API credits or a plan with API access (HTTP 402).${detail ? ` ${truncate(detail, 160)}` : ''}${isMistral ? ' Mistral Free mode does not include API usage.' : ''} Add billing or let Fuse use another provider.`;
+    message = `${providerName} needs API credits or a plan with API access (HTTP 402).${detail ? ` ${truncate(detail, 160)}` : ''}${isMistral ? ' Mistral Free mode does not include API usage.' : ''} Add billing or let Lemurix use another provider.`;
   } else if (status === 429) {
     code = 'rate_limited';
     retryable = true;

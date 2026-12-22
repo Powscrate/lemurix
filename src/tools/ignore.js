@@ -31,6 +31,7 @@ export const DEFAULT_IGNORED_DIRS = new Set([
   'target',
   '.dart_tool',
   '.direnv',
+  '.lemurix',
   '.fusecode',
 ]);
 

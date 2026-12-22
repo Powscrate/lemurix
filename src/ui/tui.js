@@ -25,7 +25,7 @@ import { providerState } from '../commands/providers.js';
 import { summarizeToolCall } from '../tools/index.js';
 
 const INIT_PROMPT =
-  'Analyze this repository and create a concise FUSE.md file at the workspace root with project conventions for future AI coding sessions. Include: project overview and purpose, tech stack and key dependencies, directory structure highlights, build/test/lint commands, code style and conventions, architecture notes, and any gotchas. Inspect the relevant files first (README, manifests, configs, entry points). Keep it practical and under about 80 lines. If FUSE.md already exists, improve it rather than discarding useful content.';
+  'Analyze this repository and create a concise LEMURIX.md file at the workspace root with project conventions for future AI coding sessions. Include: project overview and purpose, tech stack and key dependencies, directory structure highlights, build/test/lint commands, code style and conventions, architecture notes, and any gotchas. Inspect the relevant files first (README, manifests, configs, entry points). Keep it practical and under about 80 lines. If LEMURIX.md already exists, improve it rather than discarding useful content.';
 
 function buildChips(catalog, config) {
   if (!catalog) {
@@ -107,7 +107,7 @@ function hydrateItems(session) {
       const name = m.name || tc?.function?.name || 'tool';
       const content = String(m.content ?? '');
       const isErr = content.startsWith('Error:');
-      const denied = isErr && /Permission denied|blocked by Fuse|Plan mode is read-only|not connected|No interactive approver/.test(content);
+      const denied = isErr && /Permission denied|blocked by Lemurix|Plan mode is read-only|not connected|No interactive approver/.test(content);
       items.push({
         type: 'tool',
         id: m.tool_call_id,
@@ -303,7 +303,7 @@ export class TuiApp {
     this._onFatal = (err) => {
       this.cleanup();
       try {
-        process.stderr.write('\nFuse TUI error: ' + (err?.stack || err) + '\n');
+        process.stderr.write('\nLemurix TUI error: ' + (err?.stack || err) + '\n');
       } catch {
         /* ignore */
       }
@@ -387,7 +387,7 @@ export class TuiApp {
   fatal(err) {
     this.cleanup();
     try {
-      process.stderr.write('\nFuse TUI error: ' + (err?.stack || err) + '\n');
+      process.stderr.write('\nLemurix TUI error: ' + (err?.stack || err) + '\n');
     } catch {
       /* ignore */
     }
@@ -1150,7 +1150,7 @@ export class TuiApp {
     this._oauthAbort = ac;
     let authUrl = '';
     try {
-      const res = await openRouterOAuth({ keyLabel: 'FuseCode', timeoutMs: 180_000, signal: ac.signal, onUrl: (url) => { authUrl = url; } });
+      const res = await openRouterOAuth({ keyLabel: 'Lemurix', timeoutMs: 180_000, signal: ac.signal, onUrl: (url) => { authUrl = url; } });
       if (this.disposed || this.state.overlay !== ov) return;
       ov.busy = false;
       ov.oauth = false;
@@ -1404,7 +1404,7 @@ export class TuiApp {
       this.toast('Nothing to export yet.', 'info', 2000);
       return;
     }
-    const name = args.trim() || `fuse-${session.id}.md`;
+    const name = args.trim() || `lemurix-${session.id}.md`;
     const file = path.resolve(this.cwd, expandHome(name));
     try {
       fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -1519,7 +1519,7 @@ export class TuiApp {
       if (st.state === 'connected') return `● ${p.id} — connected via ${st.sourceLabel} · ${count} model${count === 1 ? '' : 's'}`;
       return `○ ${p.id} — not connected · ${p.tierLabel} · /login ${p.id}`;
     });
-    lines.push('', 'Connect: /login [provider] · Details: fuse providers');
+    lines.push('', 'Connect: /login [provider] · Details: lemurix providers');
     this.state.items.push({ type: 'notice', level: 'info', text: lines.join('\n') });
     this.requestRender();
   }

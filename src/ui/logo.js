@@ -1,21 +1,36 @@
 import { GRADIENT } from './theme.js';
 import { hexToRgb } from '../util/ansi.js';
 
-export const LOGO_LINES = [
-  '  ███████╗██╗   ██╗███████╗███████╗',
-  '  ██╔════╝██║   ██║██╔════╝██╔════╝',
-  '  █████╗  ██║   ██║███████╗█████╗  ',
-  '  ██╔══╝  ██║   ██║╚════██║██╔══╝  ',
-  '  ██║     ╚██████╔╝███████║███████╗',
-  '  ╚═╝      ╚═════╝ ╚══════╝╚══════╝',
-];
+// 5x6 pixel letters, one column of spacing between letters. Seven letters fit
+// in 41 columns, so the wordmark still fits comfortably on an 80-col terminal.
+const PIXEL_FONT = {
+  L: ['█    ', '█    ', '█    ', '█    ', '█    ', '█████'],
+  E: ['█████', '█    ', '████ ', '█    ', '█    ', '█████'],
+  M: ['█   █', '██ ██', '█ █ █', '█   █', '█   █', '█   █'],
+  U: ['█   █', '█   █', '█   █', '█   █', '█   █', ' ███ '],
+  R: ['████ ', '█   █', '█   █', '████ ', '█  █ ', '█   █'],
+  I: ['█████', '  █  ', '  █  ', '  █  ', '  █  ', '█████'],
+  X: ['█   █', '█   █', ' █ █ ', '  █  ', ' █ █ ', '█   █'],
+};
+
+function buildWordmark(word) {
+  const rows = Math.max(...[...word].map((ch) => PIXEL_FONT[ch]?.length || 0));
+  const lines = [];
+  for (let r = 0; r < rows; r++) {
+    lines.push('  ' + [...word].map((ch) => PIXEL_FONT[ch]?.[r] || '     ').join(' '));
+  }
+  return lines;
+}
+
+export const LOGO_LINES = buildWordmark('LEMURIX');
 
 export const LOGO_ASCII = [
-  '  +------+ +------+ +------+ +------+',
-  '  |  F   | |  U   | |  S   | |  E   |',
-  '  +------+ +------+ +------+ +------+',
-  '     FUSE CODE - every free model, one agent',
+  '  +---------------------------------------+',
+  '  |   L E M U R I X   ·   free AI agent   |',
+  '  +---------------------------------------+',
 ];
+
+export const LOGO_WIDTH = Math.max(...LOGO_LINES.map((l) => [...l].length));
 
 function lerp(a, b, t) {
   return Math.round(a + (b - a) * t);
@@ -47,17 +62,17 @@ export function gradientText(text, P, { bold = true, palette = GRADIENT, offset 
   return out;
 }
 
-/** Return the big "FUSE" wordmark as ANSI lines. */
+/** Return the big "LEMURIX" wordmark as ANSI lines. */
 export function renderLogo(P, { ascii = false, palette = GRADIENT } = {}) {
   if (ascii) {
-    return LOGO_ASCII.map((line, row) => (row === 3 ? gradientText(line, P, { bold: true, palette }) : gradientText(line, P, { bold: true, palette })));
+    return LOGO_ASCII.map((line) => gradientText(line, P, { bold: true, palette, span: LOGO_WIDTH }));
   }
-  const maxW = Math.max(...LOGO_LINES.map((l) => [...l].length));
+  const maxW = LOGO_WIDTH;
   return LOGO_LINES.map((line, row) => {
     let out = '';
     let x = 0;
     for (const ch of line) {
-      if (ch === ' ') out += ch;
+      if (ch === ' ' || ch === '\u00a0') out += ch;
       else {
         // Diagonal gradient: shifts slightly per row, wraps softly.
         const t = ((x / maxW) * 0.85 + (row / LOGO_LINES.length) * 0.25) % 1;
@@ -69,5 +84,3 @@ export function renderLogo(P, { ascii = false, palette = GRADIENT } = {}) {
     return out;
   });
 }
-
-export const LOGO_WIDTH = 38;

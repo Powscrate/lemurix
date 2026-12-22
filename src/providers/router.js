@@ -9,8 +9,8 @@ const OPENROUTER_AUTO_CONCRETE = 4;
 
 function missingReason(provider, credential) {
   if (!provider.requiresKey) return null;
-  if (!credential.key) return `no API key (run \`fuse login ${provider.id}\`)`;
-  if (provider.needsAccountId && !credential.accountId) return `missing Account ID (run \`fuse login ${provider.id}\`)`;
+  if (!credential.key) return `no API key (run \`lemurix login ${provider.id}\`)`;
+  if (provider.needsAccountId && !credential.accountId) return `missing Account ID (run \`lemurix login ${provider.id}\`)`;
   return null;
 }
 

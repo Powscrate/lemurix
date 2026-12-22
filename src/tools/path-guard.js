@@ -71,7 +71,7 @@ export function isSensitivePath(p) {
   if (/(^|\/)(\.ssh|\.gnupg|\.aws)(\/|$)/.test(norm)) return true;
   if (/(^|\/)\.kube\/config$/.test(norm) || /(^|\/)\.docker\/config\.json$/.test(norm)) return true;
   if (/(^|\/)(service[-_]?account)[^/]*\.json$/i.test(norm)) return true;
-  if (/fusecode\/auth\.json$/.test(norm)) return true;
+  if (/(lemurix|fusecode)\/auth\.json$/.test(norm)) return true;
   return false;
 }
 

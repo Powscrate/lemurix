@@ -126,7 +126,7 @@ export async function cmdModels(parsed, ui) {
 
   if (freeOnly && !connected.length && !unavailable.length) {
     ui.out('  ' + P.fg(THEME.yellow, `No free models found${filter ? ' for that provider' : ''}.`));
-    ui.out('  ' + P.fg(THEME.textDim, 'Connect a free-API provider (OpenRouter, Groq, Gemini, …) or check `fuse providers`.'));
+    ui.out('  ' + P.fg(THEME.textDim, 'Connect a free-API provider (OpenRouter, Groq, Gemini, …) or check `lemurix providers`.'));
     ui.out('');
     return;
   }
@@ -149,13 +149,13 @@ export async function cmdModels(parsed, ui) {
     ui.out('');
   } else if (!filter) {
     ui.out('  ' + P.fg(THEME.yellow, 'No providers are connected yet.'));
-    ui.out('  ' + P.fg(THEME.textDim, 'Connect a free provider to get started: ') + P.fg(THEME.accent, 'fuse login openrouter'));
+    ui.out('  ' + P.fg(THEME.textDim, 'Connect a free provider to get started: ') + P.fg(THEME.accent, 'lemurix login openrouter'));
     ui.out('');
   }
 
   if ((unavailable.length && !filter) || (filter && unavailable.length)) {
     if (!filter) {
-      ui.out('  ' + P.fg(THEME.textFaint, ui.glyphs.circle) + ' ' + P.fg(THEME.text, all ? 'Not connected' : 'Not connected') + P.fg(THEME.textFaint, all ? '' : '  —  fuse models --all to preview their models'));
+      ui.out('  ' + P.fg(THEME.textFaint, ui.glyphs.circle) + ' ' + P.fg(THEME.text, all ? 'Not connected' : 'Not connected') + P.fg(THEME.textFaint, all ? '' : '  —  lemurix models --all to preview their models'));
       for (const { provider, res } of unavailable) {
         const keyVar = provider.envKeys?.[0];
         const offline = provider.local;
@@ -171,7 +171,7 @@ export async function cmdModels(parsed, ui) {
           const need = provider.needsAccountId ? `${keyVar || 'API key'} + ${provider.accountIdEnv || 'Account ID'}` : keyVar || 'custom endpoint';
           extra = P.fg(THEME.textFaint, `key: ${need}`);
         }
-        const hint = offline ? P.fg(THEME.textFaint, provider.id === 'ollama' ? 'https://ollama.com' : provider.homepage || '') : P.fg(THEME.textFaint, `→ fuse login ${provider.id}${provider.keysUrl ? '  ·  ' + provider.keysUrl : ''}`);
+        const hint = offline ? P.fg(THEME.textFaint, provider.id === 'ollama' ? 'https://ollama.com' : provider.homepage || '') : P.fg(THEME.textFaint, `→ lemurix login ${provider.id}${provider.keysUrl ? '  ·  ' + provider.keysUrl : ''}`);
         ui.out(`  ${dot} ${name} ${tierLabel}  ${extra}`);
         ui.out(`    ${' '.repeat(11)} ${hint}`);
         if (all) {
@@ -196,8 +196,8 @@ export async function cmdModels(parsed, ui) {
         }
         ui.out('  ' + P.fg(THEME.yellow, notice));
         if (!res.configured) {
-          if (provider.keysUrl) ui.out('  ' + P.fg(THEME.textFaint, 'Get a key: ') + P.fg(THEME.blue, provider.keysUrl) + P.fg(THEME.textFaint, `  ·  then: fuse login ${provider.id}`));
-          if (provider.local) ui.out('  ' + P.fg(THEME.textFaint, 'Start the local server, then run ') + P.fg(THEME.accent, `fuse login ${provider.id}`) + P.fg(THEME.textFaint, ' to check it.'));
+          if (provider.keysUrl) ui.out('  ' + P.fg(THEME.textFaint, 'Get a key: ') + P.fg(THEME.blue, provider.keysUrl) + P.fg(THEME.textFaint, `  ·  then: lemurix login ${provider.id}`));
+          if (provider.local) ui.out('  ' + P.fg(THEME.textFaint, 'Start the local server, then run ') + P.fg(THEME.accent, `lemurix login ${provider.id}`) + P.fg(THEME.textFaint, ' to check it.'));
         }
         ui.out('');
         for (const m of shown) ui.out(modelLine(ui, provider, m, cols, { dim: true }));

@@ -167,7 +167,7 @@ export class SessionStore {
 
 /** Render a session transcript as Markdown for /export. */
 export function sessionToMarkdown(session, { cwd = null } = {}) {
-  const lines = [`# ${session.title || 'Fuse session'}`, '', `- Session: \`${session.id}\``, `- Updated: ${new Date(session.updatedAt || Date.now()).toISOString()}`, `- Model: \`${session.model || 'auto'}\``];
+  const lines = [`# ${session.title || 'Lemurix session'}`, '', `- Session: \`${session.id}\``, `- Updated: ${new Date(session.updatedAt || Date.now()).toISOString()}`, `- Model: \`${session.model || 'auto'}\``];
   if (cwd || session.cwd) lines.push(`- Workspace: \`${cwd || session.cwd}\``);
   lines.push('');
   if (session.summary) {
@@ -177,7 +177,7 @@ export function sessionToMarkdown(session, { cwd = null } = {}) {
     if (m.role === 'user') {
       lines.push('## User', '', String(m.content || ''), '');
     } else if (m.role === 'assistant') {
-      lines.push('## Fuse', '', String(m.content || '').trim() || '_(no text)_', '');
+      lines.push('## Lemurix', '', String(m.content || '').trim() || '_(no text)_', '');
       if (Array.isArray(m.tool_calls) && m.tool_calls.length) {
         for (const tc of m.tool_calls) {
           let args = '';

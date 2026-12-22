@@ -193,14 +193,14 @@ test('editor: layoutInput wraps, tracks cursors across newlines and hard wraps',
 
 test('render: home frame has header, logo, providers, quickstart, composer and footer', () => {
   const { lines, plain, text } = frameLines(baseState());
-  assert.match(plain[0], /FUSE/);
+  assert.match(plain[0], /LEMURIX/);
   assert.match(plain[0], /~\/dev\/project/);
   assert.match(plain[0], /AUTO/);
   assert.match(text, /Every free model\. One coding agent\./);
   assert.match(text, /Groq/);
   assert.match(text, /Quick start/);
   assert.match(text, /\/login/);
-  assert.match(text, /Ask Fuse to build/);
+  assert.match(text, /Ask Lemurix to build/);
   assert.match(text, /1 provider ready/);
   assert.match(plain[plain.length - 1], /Enter send/);
   assert.match(plain[plain.length - 1], /ctx 1%/);
@@ -240,7 +240,7 @@ test('render: header shows mode and active model; footer shows toasts and overla
 test('render: home adapts to narrow and short terminals without overflowing', () => {
   for (const [w, h] of [[80, 24], [60, 18], [46, 13], [44, 12]]) {
     const { text, lines } = frameLines(baseState(), { width: w, height: h });
-    assert.match(text, /FUSE/);
+    assert.match(text, /LEMURIX/);
     assert.ok(lines.length === h);
     for (const l of lines) assert.ok(stringWidth(l) <= w);
     if (h >= 13) assert.match(text, /No provider|provider/);
@@ -268,7 +268,7 @@ test('render: transcript renders messages, markdown, tools, notices and reasonin
     { type: 'notice', level: 'warn', text: 'Something to know' },
   ];
   const { text, lines } = frameLines(baseState({ items }), { width: 100, height: 40 });
-  for (const needle of ['You', 'hello there', 'Fuse', 'groq/openai/gpt-oss-120b', 'Title', 'bold', 'code', 'const x = 1;', 'item one', 'Thought process', 'write_file', '+2 −0', 'run_command', 'exit 1', 'boom happened', 'Something to know']) {
+  for (const needle of ['You', 'hello there', 'Lemurix', 'groq/openai/gpt-oss-120b', 'Title', 'bold', 'code', 'const x = 1;', 'item one', 'Thought process', 'write_file', '+2 −0', 'run_command', 'exit 1', 'boom happened', 'Something to know']) {
     assert.ok(text.includes(needle), `missing "${needle}" in transcript:\n${text}`);
   }
   // Error tool details are visible without Ctrl+O.
@@ -645,7 +645,7 @@ test('render: help and sessions overlays render and scroll', () => {
   const helpMid = frameLines(baseState({ overlay: { type: 'help', scroll: 24 } }), { height: 30 });
   assert.match(helpMid.text, /Permission modes/);
   const helpBottom = frameLines(baseState({ overlay: { type: 'help', scroll: 9999 } }), { height: 28 });
-  assert.match(helpBottom.text, /How Fuse works/);
+  assert.match(helpBottom.text, /How Lemurix works/);
   assert.match(helpBottom.text, /Esc close/);
 
   const sessions = baseState({

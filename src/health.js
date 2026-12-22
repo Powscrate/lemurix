@@ -1,5 +1,5 @@
 // Cross-session model health cache: remembers which models recently worked or
-// failed so `auto`, the model picker and `fuse doctor --deep` can make smarter
+// failed so `auto`, the model picker and `lemurix doctor --deep` can make smarter
 // choices. Stored under the cache directory; failure to read/write is ignored.
 import fs from 'node:fs';
 import path from 'node:path';

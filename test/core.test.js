@@ -17,7 +17,7 @@ import { PermissionManager } from '../src/permissions.js';
 import { executeTool, getToolSchemas } from '../src/tools/index.js';
 
 function tmpWorkspace() {
-  return fs.mkdtempSync(path.join(os.tmpdir(), 'fuse-ws-'));
+  return fs.mkdtempSync(path.join(os.tmpdir(), 'lemurix-ws-'));
 }
 
 function mkCtx(cwd, extra = {}) {

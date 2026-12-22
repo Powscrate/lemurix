@@ -29,10 +29,10 @@ export const BUILTIN_PROVIDERS = [
     tierLabel: 'Free models',
     requiresKey: true,
     freeNote:
-      'One key, dozens of free tool-capable models. Free :free models rotate often and have daily caps that depend on your account; Fuse refreshes the live list and fails over when a model is busy.',
+      'One key, dozens of free tool-capable models. Free :free models rotate often and have daily caps that depend on your account; Lemurix refreshes the live list and fails over when a model is busy.',
     headers: {
-      'HTTP-Referer': 'https://github.com/fusecode/fusecode',
-      'X-Title': 'FuseCode',
+      'HTTP-Referer': 'https://github.com/lemurix/lemurix',
+      'X-Title': 'Lemurix',
     },
     dynamic: 'openrouter-free',
     staticModels: [
@@ -41,7 +41,7 @@ export const BUILTIN_PROVIDERS = [
       { id: 'z-ai/glm-5.3:free', name: 'GLM 5.3 (free)', context: 1048576, free: true, recommended: true, tags: ['coding', 'agentic'] },
       { id: 'google/gemma-4-31b-it:free', name: 'Gemma 4 31B (free)', context: 262144, free: true, recommended: true, tags: ['coding'] },
       { id: 'prime-intellect/intellect-4:free', name: 'INTELLECT-4 (free)', context: 1048576, free: true, recommended: true, tags: ['reasoning'] },
-      { id: 'openrouter/free', name: 'Free Models Router', context: 200000, free: true, recommended: false, tags: ['fallback'], note: 'Fallback router — Fuse tries concrete free models first, then lets OpenRouter route' },
+      { id: 'openrouter/free', name: 'Free Models Router', context: 200000, free: true, recommended: false, tags: ['fallback'], note: 'Fallback router — Lemurix tries concrete free models first, then lets OpenRouter route' },
     ],
   },
   {
@@ -56,7 +56,7 @@ export const BUILTIN_PROVIDERS = [
     tierLabel: 'Free tier',
     requiresKey: true,
     freeNote:
-      'Generous model lineup on the free tier, but daily quotas are tight on Flash models (some allow only about 20 requests/day). Fuse automatically falls through to your next provider when the quota runs out.',
+      'Generous model lineup on the free tier, but daily quotas are tight on Flash models (some allow only about 20 requests/day). Lemurix automatically falls through to your next provider when the quota runs out.',
     staticModels: [
       { id: 'gemini-3.8-flash', name: 'Gemini 3.8 Flash', context: 1000000, free: true, recommended: true, tags: ['agentic', 'coding'], note: 'Strong agentic model; free quota is small' },
       { id: 'gemini-3.6-flash', name: 'Gemini 3.6 Flash', context: 1000000, free: true, tags: ['agentic', 'coding'] },
@@ -127,7 +127,7 @@ export const BUILTIN_PROVIDERS = [
     tierLabel: 'Free mode (apps only) · API needs plan/credits',
     requiresKey: true,
     freeNote:
-      "Mistral's Free mode covers its own apps, while API calls may require a paid plan or credits (Mistral documents HTTP 402 for API requests on Free mode as of Dec 2026). Fuse supports Mistral fully when you have API access; auto mode prefers providers with free API tiers first.",
+      "Mistral's Free mode covers its own apps, while API calls may require a paid plan or credits (Mistral documents HTTP 402 for API requests on Free mode as of Dec 2026). Lemurix supports Mistral fully when you have API access; auto mode prefers providers with free API tiers first.",
     staticModels: [
       { id: 'mistral-5-flash', name: 'Mistral 5 Flash', context: 1000000, free: false, recommended: true, tags: ['agentic', 'coding', 'preview'] },
       { id: 'mistral-5-nano', name: 'Mistral 5 Nano', context: 1000000, free: false, tags: ['fast', 'agentic', 'preview'] },
@@ -167,7 +167,7 @@ export const BUILTIN_PROVIDERS = [
     tierLabel: 'Free developer credits',
     requiresKey: true,
     freeNote:
-      'Build.nvidia.com gives free developer credits for hosted open models. The catalog is large and changes frequently; Fuse refreshes it live when connected.',
+      'Build.nvidia.com gives free developer credits for hosted open models. The catalog is large and changes frequently; Lemurix refreshes it live when connected.',
     staticModels: [
       { id: 'openai/gpt-oss-120b', name: 'GPT-OSS 120B', context: 131072, free: false, recommended: true, tags: ['reasoning'] },
       { id: 'qwen/qwen3-coder-480b-a35b-instruct', name: 'Qwen3 Coder 480B', context: 262144, free: false, tags: ['coding', 'agentic'] },

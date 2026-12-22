@@ -99,7 +99,7 @@ function scoreFreeModel(m) {
 /** Fetch OpenRouter's public model catalog and keep free, tool-capable chat models. */
 export async function fetchOpenRouterFreeModels({ signal } = {}) {
   const res = await fetch('https://openrouter.ai/api/v1/models', {
-    headers: { Accept: 'application/json', 'User-Agent': 'FuseCode/0.1' },
+    headers: { Accept: 'application/json', 'User-Agent': 'Lemurix/0.1' },
     signal,
   });
   if (!res.ok) throw new Error(`OpenRouter models endpoint returned HTTP ${res.status}`);
@@ -128,7 +128,7 @@ export async function fetchOpenRouterFreeModels({ signal } = {}) {
       free: true,
       recommended: false,
       tags: isRouter ? ['fallback'] : inferTags(id),
-      note: isRouter ? 'Fallback router — Fuse tries concrete free models first, then lets OpenRouter route' : firstSentence(m.description || ''),
+      note: isRouter ? 'Fallback router — Lemurix tries concrete free models first, then lets OpenRouter route' : firstSentence(m.description || ''),
       created: m.created || 0,
     };
     (isRouter ? routers : models).push(entry);

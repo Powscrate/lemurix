@@ -175,7 +175,7 @@ export class PermissionManager {
       const command = String(args.command ?? '');
       const risk = classifyCommand(command);
       if (risk.level === 'blocked') {
-        return blocked(`Command blocked by Fuse's safety policy: ${risk.reason}. This command is never run automatically.`);
+        return blocked(`Command blocked by Lemurix's safety policy: ${risk.reason}. This command is never run automatically.`);
       }
       if (mode === 'plan') {
         return blocked('Plan mode is read-only, so shell commands are disabled. Use read_file, list_dir, glob or grep to explore, or switch modes (Shift+Tab).');

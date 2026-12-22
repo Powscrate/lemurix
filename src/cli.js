@@ -1,4 +1,5 @@
 import { VERSION, APP_NAME, TAGLINE, BIN_NAME } from './version.js';
+import { migrateLegacyDirs } from './paths.js';
 import { createLogUi, wraps } from './ui/log.js';
 import { THEME } from './ui/theme.js';
 import { gradientText } from './ui/logo.js';
@@ -160,7 +161,7 @@ function helpText(ui) {
   }
 
   sec('Free-first providers');
-  for (const l of wraps('OpenRouter (free :free models) · Google Gemini (free tier) · Groq (free tier) · Cerebras (free trial) · SambaNova (free tier) · Cohere (trial keys) · Cloudflare Workers AI (free daily allocation) · NVIDIA NIM (free credits) · Ollama & LM Studio (local, unlimited). Mistral is fully supported; its API may require paid credits. Verify current limits with each provider — Fuse refreshes live model lists and fails over automatically.', Math.min(96, ui.width() - 4))) {
+  for (const l of wraps('OpenRouter (free :free models) · Google Gemini (free tier) · Groq (free tier) · Cerebras (free trial) · SambaNova (free tier) · Cohere (trial keys) · Cloudflare Workers AI (free daily allocation) · NVIDIA NIM (free credits) · Ollama & LM Studio (local, unlimited). Mistral is fully supported; its API may require paid credits. Verify current limits with each provider — Lemurix refreshes live model lists and fails over automatically.', Math.min(96, ui.width() - 4))) {
     lines.push('    ' + P.fg(THEME.textDim, l));
   }
   lines.push('');
@@ -235,7 +236,7 @@ async function dispatch(parsed, ui) {
     case 'chat': {
       const wantsTui = !flags.noTui && !flags.print && Boolean(process.stdin.isTTY) && Boolean(process.stdout.isTTY);
       if (!wantsTui) {
-        // Piped stdin with no prompt (or explicit --print/--no-tui): behave like `fuse run`.
+        // Piped stdin with no prompt (or explicit --print/--no-tui): behave like `lemurix run`.
         if (
           flags.noTui ||
           flags.print ||
@@ -245,7 +246,7 @@ async function dispatch(parsed, ui) {
           await cmdRun({ ...parsed, command: 'run' }, ui);
           return;
         }
-        throw new CliError('The interactive TUI needs a terminal. Use `fuse "prompt"` or `fuse run "prompt"` instead.', 2);
+        throw new CliError('The interactive TUI needs a terminal. Use `lemurix "prompt"` or `lemurix run "prompt"` instead.', 2);
       }
       if (flags.mode !== undefined && !MODES.includes(String(flags.mode))) throw new CliError(`Invalid --mode "${flags.mode}". Use: ask, auto, plan.`, 2);
       const cwd = resolveWorkspace(flags.cwd);
@@ -260,6 +261,9 @@ async function dispatch(parsed, ui) {
 }
 
 export async function main(argv) {
+  // First Lemurix run after the rename: copy legacy FuseCode config, sessions
+  // and caches into the new folders (never overwrites or deletes anything).
+  migrateLegacyDirs();
   // Piping into `head`, `less`, etc. closes stdout early; exit quietly instead
   // of crashing with an unhandled EPIPE error.
   const onPipeError = (err) => {

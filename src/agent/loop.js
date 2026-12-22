@@ -77,10 +77,10 @@ function compactToolMeta(meta) {
 
 function describeUnavailable(notes) {
   const n = notes?.[0];
-  if (n?.type === 'unconfigured') return `${n.providerId} isn't connected (${n.reason}). Run \`fuse login ${n.providerId}\` to add a key, or \`fuse providers\` to see your options.`;
-  if (n?.type === 'unknown_provider') return `Unknown provider "${n.providerId}". Run \`fuse providers\` to see available providers, or set a model like "groq/openai/gpt-oss-120b".`;
-  if (n?.type === 'unknown_model') return `No configured provider offers the model "${n.model}". Run \`fuse models --all\` to see available models.`;
-  return 'No AI provider is configured yet. Connect a free provider with `fuse login openrouter`, `fuse login groq` or `fuse login gemini` (or start Ollama locally) and try again.';
+  if (n?.type === 'unconfigured') return `${n.providerId} isn't connected (${n.reason}). Run \`lemurix login ${n.providerId}\` to add a key, or \`lemurix providers\` to see your options.`;
+  if (n?.type === 'unknown_provider') return `Unknown provider "${n.providerId}". Run \`lemurix providers\` to see available providers, or set a model like "groq/openai/gpt-oss-120b".`;
+  if (n?.type === 'unknown_model') return `No configured provider offers the model "${n.model}". Run \`lemurix models --all\` to see available models.`;
+  return 'No AI provider is configured yet. Connect a free provider with `lemurix login openrouter`, `lemurix login groq` or `lemurix login gemini` (or start Ollama locally) and try again.';
 }
 
 function moveFirst(list, spec) {
@@ -345,12 +345,12 @@ export async function runAgent({
       const pe = stepFailed || new ProviderError('The request failed.', { code: 'unknown_error' });
       lastError = pe;
       let hint = '';
-      if (pe.code === 'auth_error') hint = ` Hint: run \`fuse login ${pe.provider || '<provider>'}\` to update the key, or \`fuse models\` to pick another provider.`;
-      else if (pe.code === 'payment_required') hint = ' Hint: this account has no usable API budget — add billing with the provider, or connect a free provider (`fuse login openrouter`, `groq` or `gemini`) and switch with /model or /model auto.';
+      if (pe.code === 'auth_error') hint = ` Hint: run \`lemurix login ${pe.provider || '<provider>'}\` to update the key, or \`lemurix models\` to pick another provider.`;
+      else if (pe.code === 'payment_required') hint = ' Hint: this account has no usable API budget — add billing with the provider, or connect a free provider (`lemurix login openrouter`, `groq` or `gemini`) and switch with /model or /model auto.';
       else if (pe.code === 'tier_not_allowed') hint = ' Hint: your plan does not include this model. Pick another with /model (or /model auto), or use a free provider such as OpenRouter, Groq, Gemini or Ollama.';
       else if (pe.code === 'forbidden') hint = ' Hint: the provider refused the request; check your key/account permissions or choose another provider/model with /model.';
       else if (pe.code === 'model_not_found') hint = ' Hint: pick another model with /model; the provider may have retired this one.';
-      else if (pe.code === 'rate_limited') hint = ' Hint: wait a moment, add another free provider with `fuse login`, or pick a different model with /model.';
+      else if (pe.code === 'rate_limited') hint = ' Hint: wait a moment, add another free provider with `lemurix login`, or pick a different model with /model.';
       const message = `${pe.message}${hint}`;
       emit({ type: 'error', message, code: pe.code || 'provider_error', provider: pe.provider, model: pe.model });
       return finish('error', { error: message });
@@ -494,7 +494,7 @@ export async function runAgent({
 
   if (finishReason === 'complete' && !completed) {
     finishReason = 'max_steps';
-    emit({ type: 'notice', level: 'warn', message: `Reached the maximum of ${max} steps. Ask Fuse to continue when you're ready.` });
+    emit({ type: 'notice', level: 'warn', message: `Reached the maximum of ${max} steps. Ask Lemurix to continue when you're ready.` });
   }
   return finish(finishReason, lastError ? { error: lastError.message } : {});
 }

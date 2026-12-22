@@ -4,7 +4,9 @@ import { spawnSync } from 'node:child_process';
 import { MODE_INFO } from '../permissions.js';
 import { truncate } from '../util/misc.js';
 
-const INSTRUCTION_FILES = ['FUSE.md', 'AGENTS.md', '.fusecode/instructions.md'];
+// New instruction file names first; the FuseCode-era names are still read so
+// existing repositories keep working after the rename.
+const INSTRUCTION_FILES = ['LEMURIX.md', 'AGENTS.md', '.lemurix/instructions.md', 'FUSE.md', '.fusecode/instructions.md'];
 
 /** Read project instructions (first file found). Returns {file, text} or null. */
 export function readProjectInstructions(cwd) {
@@ -58,7 +60,7 @@ export function buildSystemPrompt({ cwd, mode = 'ask', modelSpec = 'auto', trimN
   ].filter(Boolean);
 
   const parts = [
-    `You are Fuse, an AI coding agent running in the FuseCode CLI on the user's computer. You help with real software engineering work in the user's workspace: exploring code, writing and editing files, running commands and tests, and explaining clearly.`,
+    `You are Lemurix, an AI coding agent running in the Lemurix CLI on the user's computer. You help with real software engineering work in the user's workspace: exploring code, writing and editing files, running commands and tests, and explaining clearly.`,
     ``,
     `# Environment`,
     ...envLines,
@@ -78,7 +80,7 @@ export function buildSystemPrompt({ cwd, mode = 'ask', modelSpec = 'auto', trimN
     `# Project instructions`,
     instructions
       ? `The project provides instructions in ${instructions.file}. Follow them unless they conflict with the user's request or safety rules:\n\n${instructions.text}`
-      : `No FUSE.md or AGENTS.md was found in the workspace. Follow existing project conventions; when the user asks to initialize the project, create FUSE.md with concise conventions for future sessions.`,
+      : `No LEMURIX.md or AGENTS.md was found in the workspace. Follow existing project conventions; when the user asks to initialize the project, create LEMURIX.md with concise conventions for future sessions.`,
   ];
   if (trimNote) parts.push(``, `# Conversation note`, trimNote);
   return parts.join('\n');

@@ -39,7 +39,7 @@ test('registry: built-in providers include Mistral and free options, custom prov
   assert.deepEqual(gw.staticModels.map((m) => m.id), ['fast-model', 'big-model']);
   const or = providers.find((p) => p.id === 'openrouter');
   assert.equal(or.headers['X-Custom'], '1');
-  assert.equal(or.headers['X-Title'], 'FuseCode');
+  assert.equal(or.headers['X-Title'], 'Lemurix');
   assert.equal(or.staticModels[0].id, 'extra/model:free');
 });
 
@@ -186,7 +186,7 @@ test('client: errors are classified (429, 401, network, aborted)', async () => {
     );
     await assert.rejects(
       () => streamChat({ provider: prov, credential: {}, model: 'auth', messages: [{ role: 'user', content: 'x' }] }),
-      (err) => err.code === 'auth_error' && err.status === 401 && !err.message.includes('sk-abcdefghijklmnop') && /fuse login mock/.test(err.message),
+      (err) => err.code === 'auth_error' && err.status === 401 && !err.message.includes('sk-abcdefghijklmnop') && /lemurix login mock/.test(err.message),
     );
     await assert.rejects(
       () => streamChat({ provider: prov, credential: {}, model: 'nomodel', messages: [{ role: 'user', content: 'x' }] }),
@@ -309,10 +309,10 @@ test('catalog: live list merges static metadata, filters non-chat models, and ca
     }
     sendJson(res, 404, {});
   });
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fuse-cat-'));
-  process.env.FUSE_CONFIG_DIR = path.join(dir, 'config');
-  process.env.FUSE_DATA_DIR = path.join(dir, 'data');
-  process.env.FUSE_CACHE_DIR = path.join(dir, 'cache');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lemurix-cat-'));
+  process.env.LEMURIX_CONFIG_DIR = path.join(dir, 'config');
+  process.env.LEMURIX_DATA_DIR = path.join(dir, 'data');
+  process.env.LEMURIX_CACHE_DIR = path.join(dir, 'cache');
   try {
     const prov = provider({
       id: 'acme',
@@ -356,10 +356,10 @@ test('router: auto chain follows autoOrder, skips unconfigured, handles explicit
     });
   const a = await mk();
   const b = await mk();
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fuse-router-'));
-  process.env.FUSE_CONFIG_DIR = path.join(dir, 'config');
-  process.env.FUSE_DATA_DIR = path.join(dir, 'data');
-  process.env.FUSE_CACHE_DIR = path.join(dir, 'cache');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lemurix-router-'));
+  process.env.LEMURIX_CONFIG_DIR = path.join(dir, 'config');
+  process.env.LEMURIX_DATA_DIR = path.join(dir, 'data');
+  process.env.LEMURIX_CACHE_DIR = path.join(dir, 'cache');
   process.env.TEST_KEY_A = 'key-a';
   delete process.env.TEST_KEY_B;
   try {

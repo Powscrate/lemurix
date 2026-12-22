@@ -14,12 +14,13 @@ import { makePkce, buildOpenRouterAuthUrl, exchangeOpenRouterCode, openRouterOAu
 import { formatOpenRouterLimits, openRouterLimitsWarning } from '../src/commands/limits.js';
 import { fetchOpenRouterKeyInfo, streamChat } from '../src/providers/client.js';
 import { runChecks } from '../src/commands/doctor.js';
+import { migrateLegacyDirs, configDir, dataDir, cacheDir, configFile } from '../src/paths.js';
 
 function useTempEnv() {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fuse-feat-'));
-  process.env.FUSE_CONFIG_DIR = path.join(dir, 'config');
-  process.env.FUSE_DATA_DIR = path.join(dir, 'data');
-  process.env.FUSE_CACHE_DIR = path.join(dir, 'cache');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lemurix-feat-'));
+  process.env.LEMURIX_CONFIG_DIR = path.join(dir, 'config');
+  process.env.LEMURIX_DATA_DIR = path.join(dir, 'data');
+  process.env.LEMURIX_CACHE_DIR = path.join(dir, 'cache');
   return dir;
 }
 
@@ -106,14 +107,14 @@ test('oauth: PKCE pair is valid and auth URLs include the right parameters', () 
   const { verifier, challenge } = makePkce();
   assert.match(verifier, /^[A-Za-z0-9_-]{43,}$/);
   assert.equal(challenge, crypto.createHash('sha256').update(verifier).digest('base64url'));
-  const url = new URL(buildOpenRouterAuthUrl({ challenge, callbackUrl: 'http://localhost:51234/callback', state: 'st-123', keyLabel: 'FuseCode Test' }));
+  const url = new URL(buildOpenRouterAuthUrl({ challenge, callbackUrl: 'http://localhost:51234/callback', state: 'st-123', keyLabel: 'Lemurix Test' }));
   assert.equal(url.origin + url.pathname, 'https://openrouter.ai/auth');
   assert.equal(url.searchParams.get('callback_url'), 'http://localhost:51234/callback');
   assert.equal(url.searchParams.get('code_challenge'), challenge);
   assert.equal(url.searchParams.get('code_challenge_method'), 'S256');
   assert.equal(url.searchParams.get('state'), 'st-123');
-  assert.equal(url.searchParams.get('key_label'), 'FuseCode Test');
-  const headless = new URL(buildOpenRouterAuthUrl({ challenge, keyLabel: 'FuseCode' }));
+  assert.equal(url.searchParams.get('key_label'), 'Lemurix Test');
+  const headless = new URL(buildOpenRouterAuthUrl({ challenge, keyLabel: 'Lemurix' }));
   assert.equal(headless.searchParams.has('callback_url'), false);
   assert.equal(headless.searchParams.get('code_challenge_method'), 'S256');
   // A fresh pair is generated every time.
@@ -169,7 +170,7 @@ test('oauth: localhost callback flow returns a key and surfaces denial', async (
       launchBrowser: false,
       exchangeUrl,
       timeoutMs: 5000,
-      keyLabel: 'FuseCode',
+      keyLabel: 'Lemurix',
       onUrl: (authUrl) => {
         const u = new URL(authUrl);
         seenState = u.searchParams.get('state');
@@ -317,9 +318,9 @@ test('doctor --deep sends a tiny chat probe per connected provider and records h
     sendJson(res, 404, {});
   });
   try {
-    fs.mkdirSync(process.env.FUSE_CONFIG_DIR, { recursive: true });
+    fs.mkdirSync(process.env.LEMURIX_CONFIG_DIR, { recursive: true });
     fs.writeFileSync(
-      path.join(process.env.FUSE_CONFIG_DIR, 'config.json'),
+      path.join(process.env.LEMURIX_CONFIG_DIR, 'config.json'),
       JSON.stringify({
         model: 'auto',
         mode: 'ask',
@@ -363,7 +364,7 @@ test('doctor --deep sends a tiny chat probe per connected provider and records h
 // ---------------------------------------------------------------------------
 
 function runCli(args, env) {
-  const bin = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'bin', 'fuse.js');
+  const bin = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'bin', 'lemurix.js');
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, [bin, ...args], { env: { ...process.env, ...env }, cwd: path.dirname(bin) });
     let stdout = '';
@@ -389,9 +390,9 @@ test('cli: models --free and limits --json work end-to-end with a custom OpenRou
     sendJson(res, 404, { error: { message: 'not found' } });
   });
   try {
-    fs.mkdirSync(process.env.FUSE_CONFIG_DIR, { recursive: true });
+    fs.mkdirSync(process.env.LEMURIX_CONFIG_DIR, { recursive: true });
     fs.writeFileSync(
-      path.join(process.env.FUSE_CONFIG_DIR, 'config.json'),
+      path.join(process.env.LEMURIX_CONFIG_DIR, 'config.json'),
       JSON.stringify({
         model: 'auto',
         mode: 'ask',
@@ -413,9 +414,9 @@ test('cli: models --free and limits --json work end-to-end with a custom OpenRou
       }),
     );
     const env = {
-      FUSE_CONFIG_DIR: process.env.FUSE_CONFIG_DIR,
-      FUSE_DATA_DIR: process.env.FUSE_DATA_DIR,
-      FUSE_CACHE_DIR: process.env.FUSE_CACHE_DIR,
+      LEMURIX_CONFIG_DIR: process.env.LEMURIX_CONFIG_DIR,
+      LEMURIX_DATA_DIR: process.env.LEMURIX_DATA_DIR,
+      LEMURIX_CACHE_DIR: process.env.LEMURIX_CACHE_DIR,
       OPENROUTER_API_KEY: 'test-openrouter-key',
     };
 
@@ -444,6 +445,69 @@ test('cli: models --free and limits --json work end-to-end with a custom OpenRou
     assert.match(bad.stderr, /Unknown option --nope/);
   } finally {
     await mock.close();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Rename: FuseCode -> Lemurix data migration + legacy env compatibility
+// ---------------------------------------------------------------------------
+
+test('paths: one-time migration copies legacy FuseCode config, sessions and cache into Lemurix folders', () => {
+  const keys = ['HOME', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_CACHE_HOME', 'LEMURIX_CONFIG_DIR', 'LEMURIX_DATA_DIR', 'LEMURIX_CACHE_DIR', 'FUSE_CONFIG_DIR', 'FUSE_DATA_DIR', 'FUSE_CACHE_DIR'];
+  const saved = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lemurix-migrate-'));
+  const xdgConfig = path.join(dir, 'xdg-config');
+  const xdgData = path.join(dir, 'xdg-data');
+  const xdgCache = path.join(dir, 'xdg-cache');
+  try {
+    for (const k of keys) delete process.env[k];
+    process.env.HOME = path.join(dir, 'home');
+    process.env.XDG_CONFIG_HOME = xdgConfig;
+    process.env.XDG_DATA_HOME = xdgData;
+    process.env.XDG_CACHE_HOME = xdgCache;
+
+    const oldConfig = path.join(xdgConfig, 'fusecode');
+    const oldData = path.join(xdgData, 'fusecode', 'sessions');
+    const oldCache = path.join(xdgCache, 'fusecode');
+    fs.mkdirSync(oldConfig, { recursive: true });
+    fs.mkdirSync(oldData, { recursive: true });
+    fs.mkdirSync(oldCache, { recursive: true });
+    fs.writeFileSync(path.join(oldConfig, 'config.json'), JSON.stringify({ model: 'groq/openai/gpt-oss-120b', mode: 'ask' }));
+    fs.writeFileSync(path.join(oldConfig, 'auth.json'), JSON.stringify({ providers: { groq: { key: 'secret' } } }), { mode: 0o600 });
+    fs.chmodSync(path.join(oldConfig, 'auth.json'), 0o600);
+    fs.writeFileSync(path.join(oldData, 'ses_old.json'), JSON.stringify({ id: 'ses_old', messages: [] }));
+    fs.writeFileSync(path.join(oldCache, 'models.json'), JSON.stringify({ version: 3, providers: {} }));
+    fs.writeFileSync(path.join(oldCache, 'health.json'), JSON.stringify({ version: 1, models: {} }));
+
+    // Before migration the paths already point at the Lemurix folders.
+    assert.equal(configDir(), path.join(xdgConfig, 'lemurix'));
+    assert.equal(dataDir(), path.join(xdgData, 'lemurix'));
+    assert.equal(cacheDir(), path.join(xdgCache, 'lemurix'));
+
+    assert.deepEqual(migrateLegacyDirs(), ['config', 'data', 'cache']);
+    assert.equal(JSON.parse(fs.readFileSync(configFile(), 'utf8')).model, 'groq/openai/gpt-oss-120b');
+    assert.equal(fs.statSync(path.join(xdgConfig, 'lemurix', 'auth.json')).mode & 0o777, 0o600, 'auth.json keeps 0600 permissions');
+    assert.equal(fs.existsSync(path.join(xdgData, 'lemurix', 'sessions', 'ses_old.json')), true);
+    assert.equal(fs.existsSync(path.join(xdgCache, 'lemurix', 'models.json')), true);
+    // Legacy folders stay untouched as a backup.
+    assert.equal(fs.existsSync(path.join(oldConfig, 'auth.json')), true);
+
+    // Idempotent: now that the new folders exist, nothing is copied or overwritten.
+    fs.writeFileSync(path.join(xdgConfig, 'lemurix', 'config.json'), JSON.stringify({ model: 'auto' }));
+    fs.writeFileSync(path.join(oldConfig, 'config.json'), JSON.stringify({ model: 'stale' }));
+    assert.deepEqual(migrateLegacyDirs(), []);
+    assert.equal(JSON.parse(fs.readFileSync(configFile(), 'utf8')).model, 'auto');
+
+    // Legacy FUSE_*_DIR env vars are still honoured; LEMURIX_* wins when both are set.
+    process.env.FUSE_CONFIG_DIR = path.join(dir, 'legacy-env');
+    assert.equal(configDir(), path.join(dir, 'legacy-env'));
+    process.env.LEMURIX_CONFIG_DIR = path.join(dir, 'new-env');
+    assert.equal(configDir(), path.join(dir, 'new-env'));
+  } finally {
+    for (const k of keys) {
+      if (saved[k] === undefined) delete process.env[k];
+      else process.env[k] = saved[k];
+    }
   }
 });
 

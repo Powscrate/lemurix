@@ -19,7 +19,7 @@ export async function cmdSessions(parsed, ui) {
         return;
       }
       if (!list.length) {
-        ui.out(P.fg(THEME.textDim, 'No sessions yet. Start one with ') + P.fg(THEME.accent, 'fuse') + P.fg(THEME.textDim, ' or ') + P.fg(THEME.accent, 'fuse "your prompt"') + P.fg(THEME.textDim, '.'));
+        ui.out(P.fg(THEME.textDim, 'No sessions yet. Start one with ') + P.fg(THEME.accent, 'lemurix') + P.fg(THEME.textDim, ' or ') + P.fg(THEME.accent, 'lemurix "your prompt"') + P.fg(THEME.textDim, '.'));
         return;
       }
       ui.out('');
@@ -36,12 +36,12 @@ export async function cmdSessions(parsed, ui) {
         );
       }
       ui.out('');
-      ui.out('  ' + P.fg(THEME.textFaint, 'Resume: ') + P.fg(THEME.accent, 'fuse --resume <id>') + P.fg(THEME.textFaint, '  ·  inspect: ') + P.fg(THEME.accent, 'fuse sessions show <id>') + P.fg(THEME.textFaint, '  ·  delete: ') + P.fg(THEME.accent, 'fuse sessions rm <id>'));
+      ui.out('  ' + P.fg(THEME.textFaint, 'Resume: ') + P.fg(THEME.accent, 'lemurix --resume <id>') + P.fg(THEME.textFaint, '  ·  inspect: ') + P.fg(THEME.accent, 'lemurix sessions show <id>') + P.fg(THEME.textFaint, '  ·  delete: ') + P.fg(THEME.accent, 'lemurix sessions rm <id>'));
       ui.out('');
       return;
     }
     if (action === 'show') {
-      if (!id) throw new CliError('Usage: fuse sessions show <id>', 2);
+      if (!id) throw new CliError('Usage: lemurix sessions show <id>', 2);
       const session = store.load(id);
       if (flags.json) {
         ui.out(JSON.stringify(session, null, 2));
@@ -51,7 +51,7 @@ export async function cmdSessions(parsed, ui) {
       return;
     }
     if (action === 'rm' || action === 'delete' || action === 'remove') {
-      if (!id) throw new CliError('Usage: fuse sessions rm <id>', 2);
+      if (!id) throw new CliError('Usage: lemurix sessions rm <id>', 2);
       const removed = store.delete(id);
       ui.out(P.fg(THEME.green, `${ui.glyphs.check} Deleted session ${removed}`));
       return;

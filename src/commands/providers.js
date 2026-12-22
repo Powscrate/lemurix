@@ -89,7 +89,7 @@ export async function cmdProviders(parsed, ui) {
     for (const line of wraps(p.freeNote || '', width)) ui.out('    ' + P.fg(THEME.textDim, line));
     if (!connected) {
       const url = p.keysUrl ? ` · ${p.keysUrl}` : p.homepage ? ` · ${p.homepage}` : '';
-      ui.out('    ' + P.fg(THEME.accent, p.local ? `http://localhost:${new URL(p.baseUrl).port || '80'}` : `fuse login ${p.id}`) + P.fg(THEME.textFaint, url));
+      ui.out('    ' + P.fg(THEME.accent, p.local ? `http://localhost:${new URL(p.baseUrl).port || '80'}` : `lemurix login ${p.id}`) + P.fg(THEME.textFaint, url));
     } else if (p.keysUrl) {
       ui.out('    ' + P.fg(THEME.textFaint, `manage: ${p.keysUrl}`));
     }

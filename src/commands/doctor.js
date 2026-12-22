@@ -21,15 +21,15 @@ export async function runChecks({ deep = false } = {}) {
   // Node version
   const major = Number(process.versions.node.split('.')[0]);
   if (major >= 20) add('Node.js', 'ok', `v${process.versions.node}`);
-  else add('Node.js', 'fail', `v${process.versions.node} is too old`, 'FuseCode needs Node.js 20 or newer.');
-  add('FuseCode', 'ok', `v${VERSION}`, '', 'system');
+  else add('Node.js', 'fail', `v${process.versions.node} is too old`, 'Lemurix needs Node.js 20 or newer.');
+  add('Lemurix', 'ok', `v${VERSION}`, '', 'system');
 
   // Config
   let config = null;
   try {
     config = loadConfig();
     if (fs.existsSync(configFile())) add('Config', 'ok', configFile());
-    else add('Config', 'ok', `using defaults (no ${configFile()} yet)`, 'Run `fuse config set model auto` to create one, or just start using Fuse.');
+    else add('Config', 'ok', `using defaults (no ${configFile()} yet)`, 'Run `lemurix config set model auto` to create one, or just start using Lemurix.');
   } catch (err) {
     add('Config', 'fail', err.message, 'Fix the JSON in config.json or delete it to use defaults.');
   }
@@ -50,7 +50,7 @@ export async function runChecks({ deep = false } = {}) {
 
   // Auth file permissions
   const perms = authFilePermissions();
-  if (!perms.exists) add('Credentials', 'info', 'no auth.json yet (no stored keys)', 'Log in with `fuse login <provider>`.');
+  if (!perms.exists) add('Credentials', 'info', 'no auth.json yet (no stored keys)', 'Log in with `lemurix login <provider>`.');
   else if (perms.secure) add('Credentials', 'ok', `auth.json permissions ${perms.mode}`);
   else add('Credentials', 'warn', `auth.json is readable by others (mode ${perms.mode})`, `Run: chmod 600 ${configFile().replace(/config\.json$/, 'auth.json')}`);
 
@@ -61,9 +61,9 @@ export async function runChecks({ deep = false } = {}) {
   const git = spawnSync('git', ['--version'], { encoding: 'utf8', timeout: 2000 });
   if (git.status === 0) add('Git', 'ok', git.stdout.trim());
   else add('Git', 'info', 'not found (optional)', 'Agents can still edit files, but git workflows need git installed.');
-  const which = spawnSync('which', ['fuse'], { encoding: 'utf8', timeout: 1000 });
+  const which = spawnSync('which', ['lemurix'], { encoding: 'utf8', timeout: 1000 });
   if (which.status === 0) add('CLI on PATH', 'ok', which.stdout.trim());
-  else add('CLI on PATH', 'warn', '`fuse` is not on your PATH', 'Link it: npm link  (or add the project bin/ folder to PATH).');
+  else add('CLI on PATH', 'warn', '`lemurix` is not on your PATH', 'Link it: npm link  (or add the project bin/ folder to PATH).');
 
   // Providers
   if (config) {
@@ -82,7 +82,7 @@ export async function runChecks({ deep = false } = {}) {
           return { ...base, status: 'info', detail: `not running at ${provider.baseUrl.replace(/\/v1$/, '')} (optional)`, hint: provider.id === 'ollama' ? 'Start with `ollama serve`, then `ollama pull qwen3-coder`.' : 'Start the local server in LM Studio.' };
         }
         if (provider.requiresKey && !configured) {
-          return { ...base, status: 'info', detail: `not connected · ${provider.tierLabel}${provider.keysUrl ? ' · ' + provider.keysUrl : ''}`, hint: `Connect with \`fuse login ${provider.id}\`.` };
+          return { ...base, status: 'info', detail: `not connected · ${provider.tierLabel}${provider.keysUrl ? ' · ' + provider.keysUrl : ''}`, hint: `Connect with \`lemurix login ${provider.id}\`.` };
         }
         const v = await validateCredential(provider, credential, { timeoutMs: 10_000 });
         const src = credential.source === 'stored' ? 'stored key' : credential.envVar ? `env ${credential.envVar}` : 'no key';
@@ -126,19 +126,19 @@ export async function runChecks({ deep = false } = {}) {
                     ? 'The key is valid but Mistral Free mode has no API budget. Add credits/plan or use a free provider.'
                     : 'Add credits with this provider or rely on another free provider.'
                   : err?.code === 'rate_limited'
-                    ? 'Rate-limited right now — FuseCode will use another model/provider. Try again later.'
-                    : 'Check the model list with `fuse models --provider ' + provider.id + '` or pick another model.',
+                    ? 'Rate-limited right now — Lemurix will use another model/provider. Try again later.'
+                    : 'Check the model list with `lemurix models --provider ' + provider.id + '` or pick another model.',
             };
           }
         }
         if (v.code === 'auth_error' || v.code === 'config_error') {
-          return { ...base, status: 'fail', detail: `${src}: ${v.error}`, hint: `Update the key with \`fuse login ${provider.id}\`${provider.keysUrl ? ' (' + provider.keysUrl + ')' : ''}.` };
+          return { ...base, status: 'fail', detail: `${src}: ${v.error}`, hint: `Update the key with \`lemurix login ${provider.id}\`${provider.keysUrl ? ' (' + provider.keysUrl + ')' : ''}.` };
         }
         if (v.code === 'payment_required') {
           return { ...base, status: 'warn', detail: `${src}: key works, but the account needs API credits (HTTP 402)`, hint: provider.id === 'mistral' ? 'Mistral Free mode does not include API usage; add credits or use another provider.' : 'Add credits or use another provider.' };
         }
         if (v.code === 'rate_limited') return { ...base, status: 'warn', detail: `${src}: key works but is rate-limited right now`, hint: 'Try again shortly or rely on failover to another provider.' };
-        return { ...base, status: 'warn', detail: `${src}: ${v.error}`, hint: `Check your network, or run \`fuse login ${provider.id}\` to re-enter the key.` };
+        return { ...base, status: 'warn', detail: `${src}: ${v.error}`, hint: `Check your network, or run \`lemurix login ${provider.id}\` to re-enter the key.` };
       }),
     );
     for (const r of results) {
@@ -165,7 +165,7 @@ export async function cmdDoctor(parsed, ui) {
     return;
   }
   ui.out('');
-  ui.out('  ' + ui.gradient('Doctor', { span: 12 }) + P.fg(THEME.textFaint, `  ·  FuseCode v${VERSION} · Node ${process.versions.node} · ${process.platform}${deep ? ' · deep probes' : ''}`));
+  ui.out('  ' + ui.gradient('Doctor', { span: 12 }) + P.fg(THEME.textFaint, `  ·  Lemurix v${VERSION} · Node ${process.versions.node} · ${process.platform}${deep ? ' · deep probes' : ''}`));
   ui.out('');
 
   const groups = [
@@ -195,7 +195,7 @@ export async function cmdDoctor(parsed, ui) {
     P.fg(THEME.textFaint, `${count('info')} info`),
   ].join(P.fg(THEME.textFaint, ' · '));
   ui.out('  ' + summary);
-  if (!ok) ui.out('  ' + P.fg(THEME.yellow, 'Fix the failed checks above and run `fuse doctor` again.'));
+  if (!ok) ui.out('  ' + P.fg(THEME.yellow, 'Fix the failed checks above and run `lemurix doctor` again.'));
   ui.out('');
   if (!ok) process.exitCode = 1;
 }

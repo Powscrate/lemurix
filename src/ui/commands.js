@@ -9,7 +9,7 @@ export const TUI_COMMANDS = [
   { name: 'resume', args: '[id]', desc: 'Resume a saved session from this folder' },
   { name: 'sessions', args: '', desc: 'Open saved sessions for this folder' },
   { name: 'compact', args: '', desc: 'Summarize the conversation to free up context' },
-  { name: 'init', args: '', desc: 'Create FUSE.md with project conventions' },
+  { name: 'init', args: '', desc: 'Create LEMURIX.md with project conventions' },
   { name: 'export', args: '[file]', desc: 'Save this conversation as Markdown' },
   { name: 'add-dir', args: '<path>', desc: 'Allow tools to access another folder this session' },
   { name: 'providers', args: '', desc: 'Show provider status and setup hints' },
@@ -17,7 +17,7 @@ export const TUI_COMMANDS = [
   { name: 'status', args: '', desc: 'Show session, model, mode and usage' },
   { name: 'verbose', args: '', desc: 'Toggle expanded tool output' },
   { name: 'think', args: '', desc: 'Toggle expanded model reasoning' },
-  { name: 'quit', args: '', desc: 'Exit Fuse' },
+  { name: 'quit', args: '', desc: 'Exit Lemurix' },
 ];
 
 export const COMMAND_ALIASES = { exit: 'quit', clear: 'new', models: 'model', 'add_dir': 'add-dir', folder: 'add-dir' };

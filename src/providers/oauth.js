@@ -17,7 +17,7 @@ export function makePkce() {
   return { verifier, challenge };
 }
 
-export function buildOpenRouterAuthUrl({ challenge, callbackUrl = null, state = null, keyLabel = 'FuseCode', authBase = AUTH_BASE }) {
+export function buildOpenRouterAuthUrl({ challenge, callbackUrl = null, state = null, keyLabel = 'Lemurix', authBase = AUTH_BASE }) {
   const url = new URL(authBase);
   if (callbackUrl) url.searchParams.set('callback_url', callbackUrl);
   url.searchParams.set('code_challenge', challenge);
@@ -37,7 +37,7 @@ export async function exchangeOpenRouterCode({ code, verifier, fetchImpl = fetch
   try {
     res = await fetchImpl(exchangeUrl, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', Accept: 'application/json', 'User-Agent': 'FuseCode/0.1' },
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json', 'User-Agent': 'Lemurix/0.1' },
       body: JSON.stringify({ code, code_verifier: verifier, code_challenge_method: 'S256' }),
       signal: controller.signal,
     });
@@ -93,7 +93,7 @@ export function openBrowser(url) {
 }
 
 function page(title, body) {
-  return `<!doctype html><html><head><meta charset="utf-8"><title>${title}</title></head><body style="margin:0;background:#0b0e14;color:#e8ecf4;font:16px/1.5 system-ui,sans-serif;display:grid;place-items:center;min-height:100vh"><div style="max-width:34rem;padding:2rem;text-align:center"><div style="font-size:2rem;color:#ffb454;font-weight:700;margin-bottom:.75rem">◆ FuseCode</div><p>${body}</p></div></body></html>`;
+  return `<!doctype html><html><head><meta charset="utf-8"><title>${title}</title></head><body style="margin:0;background:#07110f;color:#e9f1ec;font:16px/1.5 system-ui,sans-serif;display:grid;place-items:center;min-height:100vh"><div style="max-width:34rem;padding:2rem;text-align:center"><div style="font-size:2rem;letter-spacing:.12em;color:#ffb454;font-weight:700;margin-bottom:.75rem">◆ LEMURIX</div><p>${body}</p></div></body></html>`;
 }
 
 /**
@@ -101,7 +101,7 @@ function page(title, body) {
  * Resolves { key }. onUrl receives the authorization URL (caller can print it
  * if the browser did not open). Abort with signal, or let timeoutMs elapse.
  */
-export async function openRouterOAuth({ onUrl = () => {}, launchBrowser = true, timeoutMs = 180_000, signal = null, keyLabel = 'FuseCode', exchangeUrl = EXCHANGE_URL, authBase = AUTH_BASE } = {}) {
+export async function openRouterOAuth({ onUrl = () => {}, launchBrowser = true, timeoutMs = 180_000, signal = null, keyLabel = 'Lemurix', exchangeUrl = EXCHANGE_URL, authBase = AUTH_BASE } = {}) {
   const { verifier, challenge } = makePkce();
   const state = crypto.randomBytes(16).toString('base64url');
   const server = http.createServer();
@@ -149,16 +149,16 @@ export async function openRouterOAuth({ onUrl = () => {}, launchBrowser = true, 
     const code = url.searchParams.get('code');
     const returnedState = url.searchParams.get('state');
     if (oauthError) {
-      send(400, 'Authorization denied', 'Authorization was denied. You can close this tab and try again from FuseCode.');
+      send(400, 'Authorization denied', 'Authorization was denied. You can close this tab and try again from Lemurix.');
       settle(rejectCode, new ProviderError(`OpenRouter authorization was denied${url.searchParams.get('error_description') ? `: ${url.searchParams.get('error_description')}` : ''}.`, { provider: 'openrouter', code: 'oauth_denied', fallback: false }));
       return;
     }
     if (!code || (returnedState && returnedState !== state)) {
-      send(400, 'Invalid callback', 'This authorization callback is invalid or expired. Close this tab and start the login again from FuseCode.');
+      send(400, 'Invalid callback', 'This authorization callback is invalid or expired. Close this tab and start the login again from Lemurix.');
       settle(rejectCode, new ProviderError('OpenRouter returned an invalid authorization callback (missing code or state mismatch).', { provider: 'openrouter', code: 'oauth_invalid', fallback: false }));
       return;
     }
-    send(200, 'Connected', 'FuseCode is connected to OpenRouter. You can close this tab and return to your terminal.');
+    send(200, 'Connected', 'Lemurix is connected to OpenRouter. You can close this tab and return to your terminal.');
     settle(resolveCode, code);
   });
 

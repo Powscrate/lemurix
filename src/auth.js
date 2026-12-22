@@ -68,7 +68,7 @@ export function removeStoredCredential(providerId) {
 
 /**
  * Resolve credentials for a provider. Stored credentials take precedence over
- * environment variables so `fuse login` is predictable.
+ * environment variables so `lemurix login` is predictable.
  * Returns { key, accountId, source, envVar }.
  */
 export function getCredential(provider) {
@@ -109,7 +109,7 @@ export function providerConfigured(provider) {
   return true;
 }
 
-/** Human-readable auth file permission check for `fuse doctor`. */
+/** Human-readable auth file permission check for `lemurix doctor`. */
 export function authFilePermissions() {
   const file = authFile();
   if (!fs.existsSync(file)) return { exists: false, mode: null, secure: true };

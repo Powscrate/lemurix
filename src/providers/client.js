@@ -10,7 +10,7 @@ export function buildHeaders(provider, credential, { stream = true } = {}) {
   const headers = {
     Accept: stream ? 'text/event-stream' : 'application/json',
     'Content-Type': 'application/json',
-    'User-Agent': 'FuseCode/0.1',
+    'User-Agent': 'Lemurix/0.1',
     ...(provider.headers || {}),
   };
   if (credential?.key) headers.Authorization = `Bearer ${credential.key}`;
@@ -130,7 +130,7 @@ export async function listModels(provider, credential, { signal, timeoutMs = 15_
   const base = resolveBaseUrl(provider, credential);
   if (!base) throw new ProviderError(`${provider.name} has no base URL configured.`, { provider: provider.id, code: 'config_error', fallback: false });
   if (base.includes('{account_id}')) {
-    throw new ProviderError(`${provider.name} needs your Account ID. Run \`fuse login ${provider.id}\` or set ${provider.accountIdEnv || 'the account id env var'}.`, {
+    throw new ProviderError(`${provider.name} needs your Account ID. Run \`lemurix login ${provider.id}\` or set ${provider.accountIdEnv || 'the account id env var'}.`, {
       provider: provider.id,
       code: 'config_error',
       fallback: false,
@@ -192,13 +192,13 @@ export async function validateCredential(provider, credential, { signal, timeout
 }
 
 /**
- * Fetch live OpenRouter key/usage/quota info (GET /key). Used by `fuse limits`
+ * Fetch live OpenRouter key/usage/quota info (GET /key). Used by `lemurix limits`
  * and the TUI /limits command to show free daily request caps.
  */
 export async function fetchOpenRouterKeyInfo(credential, { baseUrl = 'https://openrouter.ai/api/v1', signal, timeoutMs = 12_000 } = {}) {
-  const provider = { id: 'openrouter', name: 'OpenRouter', headers: { 'HTTP-Referer': 'https://github.com/fusecode/fusecode', 'X-Title': 'FuseCode' } };
+  const provider = { id: 'openrouter', name: 'OpenRouter', headers: { 'HTTP-Referer': 'https://github.com/lemurix/lemurix', 'X-Title': 'Lemurix' } };
   if (!credential?.key) {
-    throw new ProviderError('OpenRouter is not connected. Run `fuse login openrouter` first.', { provider: 'openrouter', code: 'auth_error', fallback: false });
+    throw new ProviderError('OpenRouter is not connected. Run `lemurix login openrouter` first.', { provider: 'openrouter', code: 'auth_error', fallback: false });
   }
   const link = linkedSignal(signal, timeoutMs);
   try {
@@ -259,7 +259,7 @@ export async function streamChat({
   const base = resolveBaseUrl(provider, credential);
   if (!base) throw new ProviderError(`${provider.name} has no base URL configured.`, { provider: provider.id, model, code: 'config_error', fallback: false });
   if (base.includes('{account_id}')) {
-    throw new ProviderError(`${provider.name} needs your Account ID. Run \`fuse login ${provider.id}\` or set ${provider.accountIdEnv || 'the account id env var'}.`, {
+    throw new ProviderError(`${provider.name} needs your Account ID. Run \`lemurix login ${provider.id}\` or set ${provider.accountIdEnv || 'the account id env var'}.`, {
       provider: provider.id,
       model,
       code: 'config_error',

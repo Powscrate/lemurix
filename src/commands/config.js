@@ -19,7 +19,7 @@ export async function cmdConfig(parsed, ui) {
       return;
     }
     if (action === 'get') {
-      if (!key) throw new CliError('Usage: fuse config get <key>', 2);
+      if (!key) throw new CliError('Usage: lemurix config get <key>', 2);
       const config = loadConfig();
       const value = getConfigValue(key, config);
       if (value === undefined) throw new CliError(`Config key not set: ${key}`);
@@ -27,7 +27,7 @@ export async function cmdConfig(parsed, ui) {
       return;
     }
     if (action === 'set') {
-      if (!key || rest.length === 0) throw new CliError('Usage: fuse config set <key> <value>', 2);
+      if (!key || rest.length === 0) throw new CliError('Usage: lemurix config set <key> <value>', 2);
       const raw = rest.join(' ');
       const value = setConfigValue(key, raw);
       ui.out(P.fg(THEME.green, `${ui.glyphs.check} ${key} = ${typeof value === 'object' ? JSON.stringify(value) : value}`));
