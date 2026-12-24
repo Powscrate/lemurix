@@ -80,6 +80,7 @@ function describeUnavailable(notes) {
   if (n?.type === 'unconfigured') return `${n.providerId} isn't connected (${n.reason}). Run \`lemurix login ${n.providerId}\` to add a key, or \`lemurix providers\` to see your options.`;
   if (n?.type === 'unknown_provider') return `Unknown provider "${n.providerId}". Run \`lemurix providers\` to see available providers, or set a model like "groq/openai/gpt-oss-120b".`;
   if (n?.type === 'unknown_model') return `No configured provider offers the model "${n.model}". Run \`lemurix models --all\` to see available models.`;
+  if (n?.type === 'tools_unsupported') return `Model "${n.spec}" does not support tool calling. Lemurix only uses tool-capable models — pick another with Ctrl+G / /model.`;
   return 'No AI provider is configured yet. Connect a free provider with `lemurix login openrouter`, `lemurix login groq` or `lemurix login gemini` (or start Ollama locally) and try again.';
 }
 
@@ -245,7 +246,10 @@ export async function runAgent({
         break;
       }
       const cand = ordered[ci];
-      const ctxLimit = Number(cand.modelMeta?.context) || Number(cand.provider.defaultContext) || (cand.provider.local ? 32_000 : 96_000);
+      // Local models (Ollama/LM Studio) often run with a small default
+      // num_ctx (e.g. 4096/8192). Assume a conservative window when unknown so
+      // we don't overflow the model with system+tools+history.
+      const ctxLimit = Number(cand.modelMeta?.context) || Number(cand.provider.defaultContext) || (cand.provider.local ? 8192 : 96_000);
       const reserve = Math.min(8192, Math.max(2048, Math.floor(ctxLimit * 0.12)));
       const systemTokens = estimateTokens(systemPrompt);
       const toolTokens = estimateTokens(toolSchemas);

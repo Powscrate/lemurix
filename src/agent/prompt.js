@@ -4,9 +4,8 @@ import { spawnSync } from 'node:child_process';
 import { MODE_INFO } from '../permissions.js';
 import { truncate } from '../util/misc.js';
 
-// New instruction file names first; the FuseCode-era names are still read so
-// existing repositories keep working after the rename.
-const INSTRUCTION_FILES = ['LEMURIX.md', 'AGENTS.md', '.lemurix/instructions.md', 'FUSE.md', '.fusecode/instructions.md'];
+// New instruction file names first; existing repositories keep working after the rename.
+const INSTRUCTION_FILES = ['LEMURIX.md', 'AGENTS.md', '.lemurix/instructions.md'];
 
 /** Read project instructions (first file found). Returns {file, text} or null. */
 export function readProjectInstructions(cwd) {

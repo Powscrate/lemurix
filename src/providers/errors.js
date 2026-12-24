@@ -136,9 +136,18 @@ export function errorFromResponse({ status, bodyText, headers, provider, model }
     if (/context[_ ]?(length|window)|maximum context|too many tokens|token limit|reduce the length|prompt is too long|input is too long/.test(lower)) {
       code = 'context_length';
       message = `${providerName} says the conversation is too long for this model.`;
-    } else if (/tool|function.?call/.test(lower) && /(support|not available|not enabled|does not|invalid)/.test(lower)) {
+    } else if (
+      /(does|do|did)\s+not\s+support\s+(tools?|function[-_ ]?call(ing)?)/i.test(detail) ||
+      /(tools?|function[-_ ]?call(ing)?)\s+(is|are)?\s*not\s+(supported|enabled|available)/i.test(detail) ||
+      /(tools?|function[-_ ]?call(ing)?)\s+(not\s+supported|unsupported)/i.test(detail) ||
+      /(not\s+supported|unsupported)\s+(with|for|when\s+using)\s+(tools?|function[-_ ]?call(ing)?)/i.test(detail)
+    ) {
+      // Only an explicit "tools not supported" statement from the upstream
+      // provider warrants a 24h model cooldown. A generic 400 mentioning a
+      // tool (bad schema, invalid tool_choice, etc.) is a bad request and must
+      // keep the real upstream detail instead of a misleading synthetic error.
       code = 'tools_unsupported';
-      message = `${providerName} model does not support tool calling.`;
+      message = `${providerName} model does not support tool calling.${detail ? ` ${truncate(detail, 200)}` : ''}`;
     } else {
       code = 'bad_request';
       fallback = false;

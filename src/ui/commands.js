@@ -17,6 +17,7 @@ export const TUI_COMMANDS = [
   { name: 'status', args: '', desc: 'Show session, model, mode and usage' },
   { name: 'verbose', args: '', desc: 'Toggle expanded tool output' },
   { name: 'think', args: '', desc: 'Toggle expanded model reasoning' },
+  { name: 'copy', args: '', desc: 'Copy the last answer (or open copy viewer with Alt+C)' },
   { name: 'quit', args: '', desc: 'Exit Lemurix' },
 ];
 

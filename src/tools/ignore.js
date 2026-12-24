@@ -32,7 +32,6 @@ export const DEFAULT_IGNORED_DIRS = new Set([
   '.dart_tool',
   '.direnv',
   '.lemurix',
-  '.fusecode',
 ]);
 
 function escapeRegex(s) {

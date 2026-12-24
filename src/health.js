@@ -6,7 +6,7 @@ import path from 'node:path';
 import { cacheDir, ensureDir } from './paths.js';
 import { truncate } from './util/misc.js';
 
-const HEALTH_VERSION = 1;
+const HEALTH_VERSION = 2;
 const MAX_TRACKED = 400;
 
 // Only model-specific failures get a cooldown. Provider-wide problems (auth,
@@ -32,6 +32,18 @@ function loadHealth() {
     const parsed = JSON.parse(fs.readFileSync(healthFile(), 'utf8'));
     if (parsed && parsed.version === HEALTH_VERSION && parsed.models && typeof parsed.models === 'object' && !Array.isArray(parsed.models)) {
       return parsed;
+    }
+    // v1 classified generic 400 tool errors as `tools_unsupported`, poisoning
+    // valid tool-capable models (including Gemini 2.5 Flash) for 24h. Drop only
+    // those stale entries when upgrading; keep all other health history.
+    if (parsed && parsed.version === 1 && parsed.models && typeof parsed.models === 'object') {
+      const migrated = emptyHealth();
+      for (const [spec, entry] of Object.entries(parsed.models)) {
+        if (entry?.lastErrorCode === 'tools_unsupported') continue;
+        migrated.models[spec] = entry;
+      }
+      saveHealth(migrated);
+      return migrated;
     }
   } catch {
     /* no cache or corrupt cache */

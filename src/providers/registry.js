@@ -5,10 +5,14 @@
 
 export const PROVIDER_ORDER = [
   'openrouter',
+  'kilo',
+  'vaaya',
+  'zai',
   'gemini',
   'groq',
   'cerebras',
   'sambanova',
+  'ovh',
   'mistral',
   'cohere',
   'nvidia',
@@ -38,11 +42,73 @@ export const BUILTIN_PROVIDERS = [
     dynamic: 'openrouter-free',
     staticModels: [
       // Concrete free models first; the generic router is only a last-resort fallback.
-      { id: 'nvidia/nemotron-3-ultra-550b-a55b:free', name: 'Nemotron 3 Ultra (free)', context: 1000000, free: true, recommended: true, tags: ['reasoning', 'agentic'] },
-      { id: 'z-ai/glm-5.3:free', name: 'GLM 5.3 (free)', context: 1048576, free: true, recommended: true, tags: ['coding', 'agentic'] },
-      { id: 'google/gemma-4-31b-it:free', name: 'Gemma 4 31B (free)', context: 262144, free: true, recommended: true, tags: ['coding'] },
-      { id: 'prime-intellect/intellect-4:free', name: 'INTELLECT-4 (free)', context: 1048576, free: true, recommended: true, tags: ['reasoning'] },
-      { id: 'openrouter/free', name: 'Free Models Router', context: 200000, free: true, recommended: false, tags: ['fallback'], note: 'Fallback router — Lemurix tries concrete free models first, then lets OpenRouter route' },
+      { id: 'nvidia/nemotron-3-ultra-550b-a55b:free', name: 'Nemotron 3 Ultra (free)', context: 1000000, free: true, tools: true, recommended: true, tags: ['reasoning', 'agentic'] },
+      { id: 'z-ai/glm-5.3:free', name: 'GLM 5.3 (free)', context: 1048576, free: true, tools: true, recommended: true, tags: ['coding', 'agentic'] },
+      { id: 'google/gemma-4-31b-it:free', name: 'Gemma 4 31B (free)', context: 262144, free: true, tools: true, recommended: true, tags: ['coding'] },
+      { id: 'prime-intellect/intellect-4:free', name: 'INTELLECT-4 (free)', context: 1048576, free: true, tools: true, recommended: true, tags: ['reasoning'] },
+      { id: 'openrouter/free', name: 'Free Models Router', context: 200000, free: true, tools: true, recommended: false, tags: ['fallback'], note: 'Fallback router — Lemurix tries concrete free models first, then lets OpenRouter route' },
+    ],
+  },
+  {
+    id: 'kilo',
+    name: 'Kilo AI Gateway',
+    shortName: 'Kilo',
+    baseUrl: 'https://ai-gateway.kilo.ai/api/v1',
+    envKeys: ['KILO_API_KEY'],
+    keysUrl: 'https://kilo.ai/docs/gateway/authentication',
+    homepage: 'https://kilo.ai',
+    tier: 'free',
+    tierLabel: 'Free models · works anonymously',
+    requiresKey: false,
+    freeNote:
+      'Free :free tool-capable models work without any key (anonymous ~200 requests/hour/IP, prompts may be logged). Add a KILO_API_KEY for higher limits. Lemurix lists only free models that declare tool support.',
+    dynamic: 'kilo-free',
+    staticModels: [
+      { id: 'nvidia/nemotron-3.5-lightning:free', name: 'Nemotron 3.5 Lightning (free)', context: 1000000, free: true, tools: true, recommended: true, tags: ['fast', 'agentic'] },
+      { id: 'prime-intellect/intellect-4:free', name: 'INTELLECT-4 (free)', context: 1048576, free: true, tools: true, recommended: true, tags: ['reasoning'] },
+      { id: 'nvidia/nemotron-3-ultra-550b-a55b:free', name: 'Nemotron 3 Ultra (free)', context: 1000000, free: true, tools: true, tags: ['reasoning', 'agentic'] },
+      { id: 'particle-ai/particle-1:free', name: 'Particle 1 (free)', context: 1048576, free: true, tools: true, tags: ['coding', 'reasoning'] },
+      { id: 'recursive/flint-v1.1:free', name: 'Flint v1.1 (free)', context: 262144, free: true, tools: true, tags: ['coding'] },
+    ],
+  },
+  {
+    id: 'vaaya',
+    name: 'Vaaya',
+    baseUrl: 'https://vaaya.ai/api/llm/v1',
+    envKeys: ['VAAYA_API_KEY'],
+    keysUrl: 'https://vaaya.ai',
+    homepage: 'https://vaaya.ai',
+    tier: 'free-tier',
+    tierLabel: 'Free tier',
+    requiresKey: true,
+    freeNote:
+      'Free key gives free :free tool-capable models with a daily token allowance (about 200K tokens/day, 30 req/min). Lemurix lists only free chat models with tool calling.',
+    dynamic: 'vaaya-free',
+    staticModels: [
+      { id: 'openai/gpt-oss-120b:free', name: 'GPT-OSS 120B (free)', context: 131072, free: true, tools: true, recommended: true, tags: ['reasoning', 'coding'] },
+      { id: 'deepseek/deepseek-v4.1-flash:free', name: 'DeepSeek V4.1 Flash (free)', context: 1048576, free: true, tools: true, recommended: true, tags: ['coding', 'fast'] },
+      { id: 'google/gemma-4-26b-a4b-it:free', name: 'Gemma 4 26B (free)', context: 262144, free: true, tools: true, tags: ['fast'] },
+      { id: 'openai/gpt-oss-20b:free', name: 'GPT-OSS 20B (free)', context: 131072, free: true, tools: true, tags: ['fast', 'reasoning'] },
+      { id: 'vaaya/free', name: 'Vaaya Free Router', context: 131072, free: true, tools: true, recommended: false, tags: ['fallback'], note: 'Free models router — used as a last-resort fallback' },
+    ],
+  },
+  {
+    id: 'zai',
+    name: 'Z.AI',
+    shortName: 'Z.AI',
+    baseUrl: 'https://api.z.ai/api/paas/v4',
+    envKeys: ['ZAI_API_KEY', 'Z_AI_API_KEY', 'GLM_API_KEY'],
+    keysUrl: 'https://z.ai/manage-apikey/apikey-list',
+    homepage: 'https://z.ai/model-api',
+    tier: 'free-tier',
+    tierLabel: 'Free models',
+    requiresKey: true,
+    freeNote:
+      'GLM-4.7-Flash and GLM-4.5-Flash are completely free with tool/function calling on the Z.AI PaaS endpoint. Other GLM models are paid and are hidden by Lemurix.',
+    dynamic: 'zai-free',
+    staticModels: [
+      { id: 'glm-4.7-flash', name: 'GLM 4.7 Flash', context: 200000, free: true, tools: true, recommended: true, tags: ['coding', 'agentic', 'fast'] },
+      { id: 'glm-4.5-flash', name: 'GLM 4.5 Flash', context: 200000, free: true, tools: true, tags: ['reasoning', 'fast'] },
     ],
   },
   {
@@ -59,10 +125,13 @@ export const BUILTIN_PROVIDERS = [
     freeNote:
       'Generous model lineup on the free tier, but daily quotas are tight on Flash models (some allow only about 20 requests/day). Lemurix automatically falls through to your next provider when the quota runs out.',
     staticModels: [
-      { id: 'gemini-3.8-flash', name: 'Gemini 3.8 Flash', context: 1000000, free: true, recommended: true, tags: ['agentic', 'coding'], note: 'Strong agentic model; free quota is small' },
-      { id: 'gemini-3.6-flash', name: 'Gemini 3.6 Flash', context: 1000000, free: true, tags: ['agentic', 'coding'] },
-      { id: 'gemini-3.5-flash-lite', name: 'Gemini 3.5 Flash-Lite', context: 1000000, free: true, tags: ['fast'], note: 'Higher free daily quota than Flash' },
-      { id: 'gemini-3.1-flash-lite', name: 'Gemini 3.1 Flash-Lite', context: 1000000, free: true, tags: ['fast'] },
+      // The Gemini OpenAI-compatibility endpoint uses "models/..." IDs.
+      // Only tool-capable chat models belong here (no image/live/tts/gemma).
+      { id: 'models/gemini-2.5-flash', name: 'Gemini 2.5 Flash', context: 1000000, free: true, tools: true, recommended: true, tags: ['agentic', 'coding', 'fast'], note: 'Verified tool calling on the free tier; daily quota is small' },
+      { id: 'models/gemini-3.5-flash-lite', name: 'Gemini 3.5 Flash-Lite', context: 1000000, free: true, tools: true, tags: ['fast'], note: 'Higher free daily quota than Flash' },
+      { id: 'models/gemini-3.8-flash', name: 'Gemini 3.8 Flash', context: 1000000, free: true, tools: true, tags: ['agentic', 'coding'], note: 'Strong agentic model; free quota is small' },
+      { id: 'models/gemini-3.6-flash', name: 'Gemini 3.6 Flash', context: 1000000, free: true, tools: true, tags: ['agentic', 'coding'] },
+      { id: 'models/gemini-3.1-flash-lite', name: 'Gemini 3.1 Flash-Lite', context: 1000000, free: true, tools: true, tags: ['fast'] },
     ],
   },
   {
@@ -114,7 +183,25 @@ export const BUILTIN_PROVIDERS = [
     freeNote:
       'Fast open-weight models with a small developer free tier (around 20 requests/day per model). Great as a quick failover when another provider is rate-limited.',
     staticModels: [
-      { id: 'gpt-oss-120b', name: 'GPT-OSS 120B', context: 131072, free: true, recommended: true, tags: ['fast', 'reasoning'] },
+      { id: 'gpt-oss-120b', name: 'GPT-OSS 120B', context: 131072, free: true, tools: true, recommended: true, tags: ['fast', 'reasoning'] },
+    ],
+  },
+  {
+    id: 'ovh',
+    name: 'OVHcloud AI Endpoints',
+    shortName: 'OVH',
+    baseUrl: 'https://oai.endpoints.kepler.ai.cloud.ovh.net/v1',
+    envKeys: ['OVH_AI_ENDPOINTS_ACCESS_TOKEN', 'OVH_API_TOKEN'],
+    keysUrl: 'https://endpoints.ai.cloud.ovh.net',
+    homepage: 'https://www.ovhcloud.com/en/public-cloud/ai-endpoints/',
+    tier: 'free-tier',
+    tierLabel: 'Free models + credits',
+    requiresKey: true,
+    freeNote:
+      'OVHcloud offers free models with function calling (Olala 7A1B). Lemurix checks the public OVH catalog and lists only zero-price models that declare function_calling; paid models stay hidden.',
+    dynamic: 'ovh-free',
+    staticModels: [
+      { id: 'Olala-v1.0-mini-7A1B', name: 'Olala 7A1B Mini', context: 32768, free: true, tools: true, recommended: true, tags: ['reasoning', 'fast'], note: 'Free OVH model with function calling' },
     ],
   },
   {
@@ -256,10 +343,46 @@ export function normalizeModel(m, provider) {
     name: m.name || prettyModelName(m.id, provider),
     context: Number(m.context) || null,
     free: m.free === undefined ? null : m.free,
+    tools: m.tools === undefined || m.tools === null ? null : Boolean(m.tools),
     recommended: Boolean(m.recommended),
     tags: Array.isArray(m.tags) ? m.tags : [],
     note: m.note || '',
   };
+}
+
+// Non-chat / non-tool model families that must never enter the coding catalog.
+const NON_TOOL_RE =
+  /(whisper|tts|text-to-speech|speech|transcribe|audio|realtime|embed|embedding|rerank|moderation|guard|safeguard|orpheus|lyria|imagen|dall-?e|sora|veo|aqa|ocr|vision-encoder|reranker|classifier|reward|codex-mini|computer-use|antigravity|deep-research|customtools|nano-banana|translate|summarise|solaria|kokoro|stable-diffusion|image|live-preview|-live\b|robotics|decision-\d|bge-|minilm|paraphrase|gte-|jina-)/i;
+
+export function isToolCapableModelId(id, name = '', providerId = '') {
+  const s = `${id} ${name}`.toLowerCase();
+  if (NON_TOOL_RE.test(s)) return false;
+  if (providerId === 'gemini') {
+    // Gemma on the Gemini OpenAI-compat endpoint is unreliable/503 and
+    // Gemini "omni" models are multimodal live-style endpoints.
+    if (/^models\/(gemma-|gemini-.*omni|gemini-.*-image)/.test(id)) return false;
+    if (!/^models\/gemini-/.test(id)) return false;
+  }
+  if (/^scaledown\/toolcall/i.test(id)) return false;
+  return true;
+}
+
+/**
+ * Strict "can this model be used as a tool-calling chat model?" check.
+ *
+ * Providers that publish `supported_parameters` (OpenRouter, Kilo) are filtered
+ * on the explicit `tools` capability. For providers that do not publish it,
+ * curated/static models are marked `tools: true` and the rest must pass the
+ * strict non-tool ID filter (image/audio/embedding/live/router families are
+ * always rejected).
+ */
+export function modelSupportsTools(provider, model) {
+  if (!model) return false;
+  if (model.tools === false) return false;
+  if (model.tools === true) return true;
+  if (!isToolCapableModelId(model.id, model.name || '', provider?.id)) return false;
+  if (Array.isArray(model.supported_parameters)) return model.supported_parameters.includes('tools');
+  return true;
 }
 
 export function prettyModelName(id, provider) {
@@ -384,9 +507,11 @@ export function resolveBaseUrl(provider, credential = {}) {
   return url;
 }
 
-/** All static models for a provider (used as fallback/preview). */
+/** All static models for a provider (curated = verified tool-capable). */
 export function staticModels(provider) {
-  return (provider.staticModels || []).map((m) => normalizeModel(m, provider)).filter(Boolean);
+  return (provider.staticModels || [])
+    .map((m) => normalizeModel({ ...m, tools: m.tools === false ? false : true }, provider))
+    .filter((m) => isToolCapableModelId(m.id, m.name || '', provider?.id));
 }
 
 /** Pick a preferred local model from a list of ids/names. */

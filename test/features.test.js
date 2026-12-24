@@ -449,7 +449,7 @@ test('cli: models --free and limits --json work end-to-end with a custom OpenRou
 });
 
 // ---------------------------------------------------------------------------
-// Rename: FuseCode -> Lemurix data migration + legacy env compatibility
+// Rename: Lemurix data migration + legacy env compatibility
 // ---------------------------------------------------------------------------
 
 test('paths: one-time migration copies legacy FuseCode config, sessions and cache into Lemurix folders', () => {

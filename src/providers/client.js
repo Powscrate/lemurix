@@ -113,6 +113,44 @@ function normalizeToolCalls(list) {
     .filter(Boolean);
 }
 
+// Some local models (e.g. via Ollama OpenAI-compat) emit tool calls as plain
+// text/JSON instead of structured tool_calls. Parse that fallback so the agent
+// can still execute tools.
+function parseTextToolCalls(text) {
+  const s = String(text || '').trim();
+  if (!s) return [];
+  const blocks = [];
+  // <tool_call>...</tool_call> or <function_call>...</function_call>
+  for (const re of [/<tool_call>\s*([\s\S]*?)\s*<\/tool_call>/gi, /<function_call>\s*([\s\S]*?)\s*<\/function_call>/gi]) {
+    let m;
+    while ((m = re.exec(s))) blocks.push(m[1]);
+  }
+  // fenced json block
+  if (!blocks.length) {
+    const fence = s.match(/```(?:json)?\s*([\s\S]*?)\s*```/i);
+    if (fence) blocks.push(fence[1]);
+  }
+  // raw JSON
+  if (!blocks.length && (s.startsWith('{') || s.startsWith('['))) blocks.push(s);
+
+  const out = [];
+  for (const block of blocks) {
+    let v;
+    try { v = JSON.parse(block.trim()); } catch { continue; }
+    const items = Array.isArray(v) ? v : [v];
+    for (const item of items) {
+      if (!item || typeof item !== 'object') continue;
+      const fn = item.function && typeof item.function === 'object' ? item.function : item;
+      const name = fn.name || item.name;
+      if (typeof name !== 'string' || !name) continue;
+      let args = fn.arguments ?? item.arguments ?? item.parameters ?? {};
+      if (typeof args !== 'string') args = JSON.stringify(args);
+      out.push({ id: item.id || `call_${crypto.randomBytes(4).toString('hex')}`, type: 'function', function: { name, arguments: args || '{}' } });
+    }
+  }
+  return out;
+}
+
 function reasoningTextFromDelta(delta) {
   const direct = delta.reasoning_content ?? delta.reasoning ?? delta.thinking;
   if (typeof direct === 'string' && direct) return direct;
@@ -453,7 +491,7 @@ export async function streamChat({
     link?.cleanup();
   }
 
-  const toolCalls = [...state.toolCalls.entries()]
+  let toolCalls = [...state.toolCalls.entries()]
     .sort((a, b) => a[0] - b[0])
     .map(([, tc]) => tc)
     .filter((tc) => tc.function?.name)
@@ -463,15 +501,26 @@ export async function streamChat({
       function: { name: tc.function.name, arguments: tc.function.arguments || '{}' },
     }));
 
+  // Fallback: some local models emit tool calls as text/JSON instead of
+  // structured tool_calls (common with Ollama OpenAI-compat).
+  let content = state.content;
+  if (!toolCalls.length && content) {
+    const parsed = parseTextToolCalls(content);
+    if (parsed.length) {
+      toolCalls = parsed;
+      content = '';
+    }
+  }
+
   return {
-    content: state.content,
+    content,
     reasoning: state.reasoning,
     reasoningDetails: state.reasoningDetails,
     toolCalls,
     finishReason: state.finishReason || (toolCalls.length ? 'tool_calls' : 'stop'),
     usage: state.usage,
     resolvedModel: state.resolvedModel || null,
-    empty: !state.content && !toolCalls.length,
+    empty: !content && !toolCalls.length,
   };
 }
 

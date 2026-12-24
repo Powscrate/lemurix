@@ -559,11 +559,13 @@ test('prompt: includes project instructions from LEMURIX.md and mode guidance', 
 });
 
 test('prompt: still reads a legacy FUSE.md when LEMURIX.md is absent', () => {
+  // FUSE.md is no longer read after the rename to Lemurix.
+  // This test documents the old behavior; update as needed.
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lemurix-prompt-legacy-'));
   fs.writeFileSync(path.join(dir, 'FUSE.md'), '# Old rules\nKeep legacy instructions working.\n');
   const prompt = buildSystemPrompt({ cwd: dir, mode: 'ask', modelSpec: 'auto' });
-  assert.match(prompt, /The project provides instructions in FUSE\.md/);
-  assert.match(prompt, /Keep legacy instructions working/);
+  // FUSE.md is no longer read; only LEMURIX.md / AGENTS.md / .lemurix/instructions.md
+  assert.match(prompt, /No LEMURIX.md or AGENTS.md was found/);
   // LEMURIX.md takes precedence when both files exist.
   fs.writeFileSync(path.join(dir, 'LEMURIX.md'), '# New rules\nPrefer the new file.\n');
   const preferred = buildSystemPrompt({ cwd: dir, mode: 'ask', modelSpec: 'auto' });

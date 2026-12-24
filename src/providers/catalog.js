@@ -2,21 +2,26 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { cacheDir, ensureDir, modelsCacheFile } from '../paths.js';
 import { getCredential, providerConfigured } from '../auth.js';
-import { getProviders, normalizeModel, pickBestLocalModel, prettyModelName, resolveBaseUrl, staticModels } from './registry.js';
+import {
+  getProviders,
+  isToolCapableModelId,
+  modelSupportsTools,
+  normalizeModel,
+  pickBestLocalModel,
+  prettyModelName,
+  resolveBaseUrl,
+  staticModels,
+} from './registry.js';
 import { listModels } from './client.js';
 import { sleep, truncate } from '../util/misc.js';
 import { isAbort } from './errors.js';
 
 const CACHE_TTL_MS = 12 * 60 * 60 * 1000;
 // Bump when cached model ordering/flags change so stale catalog caches refresh.
-const CACHE_VERSION = 3;
-const NON_CHAT_RE =
-  /(whisper|tts|text-to-speech|speech|transcribe|audio|realtime|embed|embedding|rerank|moderation|guard|safeguard|orpheus|lyria|imagen|dall-?e|sora|veo|aqa|ocr|vision-encoder|reranker|classifier|reward|codex-mini|computer-use)/i;
+const CACHE_VERSION = 4;
 
-export function isChatModelId(id, name = '') {
-  const s = `${id} ${name}`.toLowerCase();
-  if (NON_CHAT_RE.test(s)) return false;
-  return true;
+export function isChatModelId(id, name = '', providerId = '') {
+  return isToolCapableModelId(id, name, providerId);
 }
 
 function readCache() {
@@ -119,13 +124,14 @@ export async function fetchOpenRouterFreeModels({ signal } = {}) {
     if (!params.includes('tools')) continue;
     const outMods = m.architecture?.output_modalities;
     if (Array.isArray(outMods) && outMods.length && !outMods.includes('text')) continue;
-    if (NON_CHAT_RE.test(id) && id !== 'openrouter/free') continue;
+    if (!isChatModelId(id, m.name || '', 'openrouter') && id !== 'openrouter/free') continue;
     const isRouter = id === 'openrouter/free';
     const entry = {
       id,
       name: m.name || prettyModelName(id, { id: 'openrouter' }),
       context: Number(m.context_length) || null,
       free: true,
+      tools: true,
       recommended: false,
       tags: isRouter ? ['fallback'] : inferTags(id),
       note: isRouter ? 'Fallback router — Lemurix tries concrete free models first, then lets OpenRouter route' : firstSentence(m.description || ''),
@@ -139,6 +145,76 @@ export async function fetchOpenRouterFreeModels({ signal } = {}) {
   });
   // Concrete free models first; the generic router is the final fallback.
   return [...models, ...routers];
+}
+
+const FREE_TOOL_SOURCES = {
+  'kilo-free': {
+    url: 'https://ai-gateway.kilo.ai/api/v1/models',
+    match: (m) => String(m.id || '').endsWith(':free') && Array.isArray(m.supported_parameters) && m.supported_parameters.includes('tools'),
+  },
+  'vaaya-free': {
+    url: 'https://vaaya.ai/api/llm/v1/models',
+    // Vaaya does not publish supported_parameters, so use the verified free
+    // tool-capable chat model allowlist from its docs.
+    match: (m) => [
+      'openai/gpt-oss-120b:free',
+      'openai/gpt-oss-20b:free',
+      'deepseek/deepseek-v4.1-flash:free',
+      'deepseek/deepseek-v4-flash:free',
+      'google/gemma-4-26b-a4b-it:free',
+      'vaaya/free',
+    ].includes(String(m.id || '')),
+  },
+  'zai-free': {
+    url: 'https://api.z.ai/api/paas/v4/models',
+    match: (m) => ['glm-4.7-flash', 'glm-4.5-flash'].includes(String(m.id || '')),
+  },
+};
+
+/** Fetch free tool-capable models from gateways that publish capabilities. */
+export async function fetchFreeToolModels(dynamic, { signal } = {}) {
+  const src = FREE_TOOL_SOURCES[dynamic];
+  if (!src) throw new Error(`Unknown dynamic catalog: ${dynamic}`);
+  const res = await fetch(src.url, {
+    headers: { Accept: 'application/json', 'User-Agent': 'Lemurix/0.2' },
+    signal,
+  });
+  if (!res.ok) throw new Error(`Models endpoint returned HTTP ${res.status}`);
+  const json = await res.json();
+  const raw = Array.isArray(json?.data) ? json.data : [];
+  return raw
+    .filter((m) => m && m.id && src.match(m) && isChatModelId(String(m.id), m.name || ''))
+    .map((m) => ({
+      id: String(m.id),
+      name: m.name || prettyModelName(String(m.id), { id: 'kilo' }),
+      context: Number(m.context_length) || null,
+      aliases: [],
+    }));
+}
+
+/** Fetch OVH's free, function-calling models by joining its two public catalogs. */
+export async function fetchOvhFreeToolModels({ signal } = {}) {
+  const [modelsRes, catRes] = await Promise.all([
+    fetch('https://oai.endpoints.kepler.ai.cloud.ovh.net/v1/models', { headers: { Accept: 'application/json', 'User-Agent': 'Lemurix/0.2' }, signal }),
+    fetch('https://catalog.endpoints.ai.ovh.net/rest/v1/models_v2', { headers: { Accept: 'application/json', 'User-Agent': 'Lemurix/0.2' }, signal }),
+  ]);
+  if (!modelsRes.ok || !catRes.ok) throw new Error(`OVH catalog returned HTTP ${modelsRes.status}/${catRes.status}`);
+  const [modelsJson, catJson] = await Promise.all([modelsRes.json(), catRes.json()]);
+  const norm = (s) => String(s || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+  const byNorm = new Map((Array.isArray(catJson) ? catJson : []).map((c) => [norm(c.id), c]));
+  return (Array.isArray(modelsJson?.data) ? modelsJson.data : [])
+    .filter((m) => {
+      const c = byNorm.get(norm(m.id));
+      const price = Number(m.pricing?.prompt) || 0;
+      const outPrice = Number(m.pricing?.completion) || 0;
+      return price === 0 && outPrice === 0 && c?.metadata?.model_specs?.capabilities?.function_calling === true && isChatModelId(String(m.id), m.name || '');
+    })
+    .map((m) => ({
+      id: String(m.id),
+      name: m.name || prettyModelName(String(m.id)),
+      context: Number(m.context_length) || null,
+      aliases: [],
+    }));
 }
 
 /**
@@ -181,21 +257,30 @@ export async function modelsForProvider(provider, config, { refresh = false, sig
   }
 
   // Public catalogs can be listed without a key.
-  const canList = provider.dynamic === 'openrouter-free' || !provider.requiresKey || (credential.key && (!provider.needsAccountId || credential.accountId));
+  const publicDynamic = typeof provider.dynamic === 'string' && provider.dynamic.endsWith('-free') && provider.dynamic !== 'zai-free';
+  const canList = publicDynamic || !provider.requiresKey || (credential.key && (!provider.needsAccountId || credential.accountId));
   if (!canList) return result;
 
   try {
     let live;
     if (provider.dynamic === 'openrouter-free') {
       live = await fetchOpenRouterFreeModels({ signal });
+    } else if (provider.dynamic === 'ovh-free') {
+      live = await fetchOvhFreeToolModels({ signal });
+    } else if (publicDynamic) {
+      live = await fetchFreeToolModels(provider.dynamic, { signal });
     } else {
       const raw = await listModels(provider, credential, { signal, timeoutMs: provider.local ? 2500 : 15_000 });
-      live = raw.filter((m) => isChatModelId(m.id, m.name || '')).map((m) => ({
-        id: m.id,
-        name: m.name || null,
-        context: m.context || null,
-        aliases: Array.isArray(m.raw?.aliases) ? m.raw.aliases.filter((a) => typeof a === 'string') : [],
-      }));
+      live = raw
+        .filter((m) => isChatModelId(m.id, m.name || '', provider.id))
+        .filter((m) => modelSupportsTools(provider, { ...m, tools: m.raw?.supported_parameters ? undefined : null }))
+        .map((m) => ({
+          id: m.id,
+          name: m.name || null,
+          context: m.context || null,
+          supported_parameters: Array.isArray(m.raw?.supported_parameters) ? m.raw.supported_parameters : undefined,
+          aliases: Array.isArray(m.raw?.aliases) ? m.raw.aliases.filter((a) => typeof a === 'string') : [],
+        }));
     }
     const merged = mergeLiveWithStatic(provider, live);
     result.models = merged;
@@ -248,7 +333,8 @@ function dedupeAliasModels(live) {
 }
 
 function mergeLiveWithStatic(provider, live) {
-  if (provider.dynamic === 'openrouter-free') {
+  const isFreeDynamic = typeof provider.dynamic === 'string' && provider.dynamic.endsWith('-free');
+  if (isFreeDynamic) {
     // Keep curated static metadata for ids that still exist, but trust live ordering.
     const staticById = new Map(staticModels(provider).map((m) => [m.id, m]));
     const seen = new Set();
@@ -262,32 +348,31 @@ function mergeLiveWithStatic(provider, live) {
           name: meta?.name || m.name || prettyModelName(m.id, provider),
           context: m.context || meta?.context || null,
           free: true,
-          // Trust the live ranking; the generic router is never "recommended".
-          recommended: m.id !== 'openrouter/free' && (m.recommended !== undefined ? Boolean(m.recommended) : Boolean(meta?.recommended)),
+          tools: true,
+          // Trust the live ranking; generic routers are never "recommended".
+          recommended: !/router$|\/free$/.test(m.id) && (m.recommended !== undefined ? Boolean(m.recommended) : Boolean(meta?.recommended)),
           tags: m.tags?.length ? m.tags : meta?.tags?.length ? meta.tags : [],
-          note: m.id === 'openrouter/free' ? m.note || meta?.note || '' : m.note || meta?.note || '',
+          note: m.note || meta?.note || '',
         },
         provider,
       );
       out.push(merged);
       seen.add(m.id);
     }
-    if (!seen.has('openrouter/free')) {
-      out.push(normalizeModel({ id: 'openrouter/free', name: 'Free Models Router', context: 200000, free: true, recommended: false, tags: ['fallback'], note: 'Fallback router — used when concrete free models are unavailable' }, provider));
-    }
     return out;
   }
 
   const staticList = staticModels(provider);
   const staticById = new Map(staticList.map((m) => [m.id, m]));
-  const effectiveLive = dedupeAliasModels(live);
+  const effectiveLive = dedupeAliasModels(live.filter((m) => isToolCapableModelId(m.id, m.name || '', provider.id) && modelSupportsTools(provider, m)));
   const liveById = new Map(effectiveLive.map((m) => [m.id, m]));
   const out = [];
   const seen = new Set();
 
   if (provider.local) {
-    const picked = pickBestLocalModel(live);
-    const ordered = [...(picked ? [picked] : []), ...live.filter((m) => m !== picked)];
+    const toolLive = live.filter((m) => isToolCapableModelId(m.id, m.name || '', provider.id) && modelSupportsTools(provider, m));
+    const picked = pickBestLocalModel(toolLive);
+    const ordered = [...(picked ? [picked] : []), ...toolLive.filter((m) => m !== picked)];
     for (const m of ordered) {
       if (seen.has(m.id)) continue;
       seen.add(m.id);
@@ -296,8 +381,9 @@ function mergeLiveWithStatic(provider, live) {
           {
             id: m.id,
             name: m.name || prettyModelName(m.id, provider),
-            context: m.context || provider.defaultContext || null,
+            context: m.context || provider.defaultContext || 8192,
             free: true,
+            tools: true,
             recommended: m === picked,
             tags: m === picked ? ['local', 'recommended'] : ['local'],
           },
@@ -341,6 +427,7 @@ function mergeLiveWithStatic(provider, live) {
           name: displayName,
           context: lm.context || provider.defaultContext || null,
           free: null,
+          tools: true,
           tags: inferTags(lm.id),
         },
         provider,
@@ -391,13 +478,16 @@ export async function getCatalog(config, { refresh = false, signal, allowNetwork
 }
 
 /** All models across configured providers (used by pickers and routers). */
-export function flattenCatalog(catalog, { includeUnconfigured = false } = {}) {
+export function flattenCatalog(catalog, { includeUnconfigured = false, toolsOnly = true } = {}) {
   const out = [];
   for (const provider of catalog.providers) {
     const res = catalog.byProvider[provider.id];
     if (!res) continue;
     if (!includeUnconfigured && !res.configured) continue;
-    for (const model of res.models) out.push({ provider, model, result: res, spec: `${provider.id}/${model.id}` });
+    for (const model of res.models) {
+      if (toolsOnly && !modelSupportsTools(provider, model)) continue;
+      out.push({ provider, model, result: res, spec: `${provider.id}/${model.id}` });
+    }
   }
   return out;
 }

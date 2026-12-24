@@ -41,6 +41,9 @@ const CSI_KEYS = new Map(
     '\x1b[11~': 'f1',
     '\x1bm': 'alt-m',
     '\x1bs': 'alt-s',
+    '\x1bl': 'alt-l',
+    '\x1bc': 'alt-c',
+    '\x1by': 'alt-y',
   }),
 );
 
@@ -54,7 +57,7 @@ const CONTROL_KEYS = new Map([
   ['\x7f', 'backspace'],
   ['\b', 'backspace'],
   ['\t', 'tab'],
-  ['\x01', 'home'],
+  ['\x01', 'ctrl-a'],
   ['\x02', 'ctrl-b'],
   ['\x05', 'end'],
   ['\x06', 'ctrl-f'],
@@ -197,6 +200,7 @@ export class KeyStream {
           this.buf = this.buf.slice(6);
           if (button === 64) this._emit({ name: 'wheel-up' });
           else if (button === 65) this._emit({ name: 'wheel-down' });
+          else if (button === 1) this._emit({ name: 'mouse-click' }); // Left click
           continue;
         }
         // Other CSI / SS3 sequence: consume through its final byte.

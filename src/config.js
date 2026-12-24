@@ -19,10 +19,14 @@ export const DEFAULT_CONFIG = {
   // Providers tried, in order, when model is "auto" or when a provider fails.
   autoOrder: [
     'openrouter',
+    'kilo',
+    'vaaya',
+    'zai',
     'gemini',
     'groq',
     'cerebras',
     'sambanova',
+    'ovh',
     'mistral',
     'cohere',
     'nvidia',
@@ -64,6 +68,19 @@ export function loadConfig() {
     }
   }
   const merged = deepMerge(DEFAULT_CONFIG, raw);
+  // Migrate existing autoOrder without changing the user's order or keys: insert
+  // newly added free providers right after OpenRouter so they are tried before
+  // providers whose free quota is already exhausted.
+  if (Array.isArray(raw.autoOrder)) {
+    const order = merged.autoOrder.filter((id) => typeof id === 'string');
+    let anchor = order.indexOf('openrouter');
+    for (const id of ['kilo', 'vaaya', 'zai', 'ovh']) {
+      if (order.includes(id)) continue;
+      anchor = anchor >= 0 ? anchor + 1 : order.length;
+      order.splice(anchor, 0, id);
+    }
+    merged.autoOrder = order;
+  }
   // Keep custom provider definitions intact, but ensure defaults for UI/permissions.
   merged.ui = { ...DEFAULT_CONFIG.ui, ...(raw.ui || {}) };
   merged.permissions = { ...DEFAULT_CONFIG.permissions, ...(raw.permissions || {}) };

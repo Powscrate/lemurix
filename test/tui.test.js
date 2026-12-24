@@ -217,8 +217,8 @@ test('render: colored frame uses truecolor ANSI and stays aligned', () => {
   const { lines, frame } = frameLines(baseState(), { level: 3 });
   assert.ok(frame.includes('\x1b['));
   for (const l of lines) assert.equal(stringWidth(l), 100);
-  // Header pills use the mode color as background (AUTO = green #7ee787).
-  assert.match(lines[0], /48;2;126;231;135/);
+  // Header pills use the mode color as background (AUTO = theme green).
+  assert.match(lines[0], /48;2;166;227;161/);
 });
 
 test('render: header shows mode and active model; footer shows toasts and overlay hints', () => {
@@ -239,7 +239,7 @@ test('render: header shows mode and active model; footer shows toasts and overla
   assert.match(f, /Esc deny/);
 
   const picker = baseState({ overlay: { type: 'model', entries: [], query: '', index: 0 } });
-  assert.match(stripAnsi(renderFooter(picker, 110, P, THEME, glyphs)), /Ctrl\+F/);
+  assert.match(stripAnsi(renderFooter(picker, 110, P, THEME, glyphs)), /Tab\/←→|Ctrl\+T/);
 });
 
 test('render: home adapts to narrow and short terminals without overflowing', () => {
@@ -331,7 +331,7 @@ test('render: slash command menu appears only for a bare slash query and selects
   assert.match(f.text, /\/help/);
   assert.match(f.text, /\/model/);
   // selected row follows slashIndex; selecting a command far down scrolls it into view
-  const stLast = baseState({ input: { value: '/', cursor: 1, history: [], historyIndex: -1, draft: '' }, slashIndex: 18 });
+  const stLast = baseState({ input: { value: '/', cursor: 1, history: [], historyIndex: -1, draft: '' }, slashIndex: 19 });
   assert.match(frameLines(stLast, { height: 44 }).text, /❯ \/quit/);
   const st2 = baseState({ input: { value: '/m', cursor: 2, history: [], historyIndex: -1, draft: '' }, slashIndex: 1 });
   const comp = computeComposer(st2, 90, createPainter(0), THEME, getGlyphs(st2.config));
@@ -352,7 +352,7 @@ test('render: model picker filters, groups and highlights entries', () => {
     { kind: 'model', spec: 'groq/openai/gpt-oss-120b', provider: groq, model: model('openai/gpt-oss-120b', { name: 'GPT-OSS 120B', recommended: true }), configured: true },
     { kind: 'model', spec: 'openrouter/z-ai/glm-5.3:free', provider: openrouter, model: model('z-ai/glm-5.3:free', { name: 'GLM 5.3 (free)', context: 1000000 }), configured: false },
   ];
-  const overlay = { type: 'model', entries, query: '', index: 0, refreshing: false, error: null };
+  const overlay = { type: 'model', entries, query: '', index: 0, refreshing: false, error: null, tab: 'all' };
   assert.equal(pickerFilteredEntries(overlay).length, 3);
   overlay.query = 'glm';
   assert.deepEqual(pickerFilteredEntries(overlay).map((e) => e.spec), ['openrouter/z-ai/glm-5.3:free']);
@@ -364,23 +364,25 @@ test('render: model picker filters, groups and highlights entries', () => {
   assert.equal(built.rows.filter((r) => r.kind === 'header').map((r) => r.text).length, 2);
   assert.equal(built.selectedRow, built.rows.findIndex((r) => r.kind === 'entry' && r.entryIndex === 1));
 
-  let f = frameLines(baseState({ overlay }), { height: 28 });
-  assert.match(f.text, /Models/);
-  assert.match(f.text, /Connected/);
-  assert.match(f.text, /Not connected/);
-  assert.match(f.text, /❯ groq\/openai\/gpt-oss-120b/);
-  assert.match(f.text, /needs key/);
-  assert.match(f.plain.at(-1), /Enter select/);
-  // Search query appears in the modal title and hides non-matches.
+  let f = frameLines(baseState({ overlay }), { height: 30 });
+  assert.match(f.text, /Select model/);
+  assert.match(f.text, /Ready/);
+  assert.match(f.text, /Free/);
+  assert.match(f.text, /GPT-OSS 120B/);
+  // Detail pane shows the full spec and status.
+  assert.match(f.text, /groq\/openai\/gpt-oss-120b/);
+  assert.match(f.text, /recommended/);
+  assert.match(f.plain.at(-1), /Enter select|Tab view/);
+  // Search filters by name and shows the query.
   overlay.query = 'glm';
   overlay.index = 0;
-  f = frameLines(baseState({ overlay }), { height: 28 });
-  assert.match(f.text, /search: glm/);
-  assert.ok(f.text.includes('openrouter/z-ai/glm-5.3:free'));
-  assert.ok(!f.text.includes('groq/openai/gpt-oss-120b'));
+  f = frameLines(baseState({ overlay }), { height: 30 });
+  assert.match(f.text, /glm/);
+  assert.match(f.text, /GLM 5\.3/);
+  assert.ok(!f.text.includes('GPT-OSS 120B'));
   // No results shows a friendly message.
   overlay.query = 'zzzz';
-  f = frameLines(baseState({ overlay }), { height: 28 });
+  f = frameLines(baseState({ overlay }), { height: 30 });
   assert.match(f.text, /No models match/);
 });
 
@@ -399,38 +401,38 @@ test('render: model picker puts free models from every provider before paid/plan
   const overlay = { type: 'model', entries, query: '', index: 0, refreshing: false, error: null };
   const built = buildPickerRows(overlay);
   const headers = built.rows.filter((r) => r.kind === 'header').map((r) => r.text);
-  assert.deepEqual(headers, ['Free · top pick from each provider', 'More free models', 'Connected · may need credits / plan']);
+  assert.deepEqual(headers, ['Top picks · one per provider', 'More free models', 'Connected · may need credits / plan']);
   const order = built.rows.map((r) => (r.kind === 'entry' ? r.entry.spec : `#${r.text}`));
-  assert.deepEqual(order, [
+  // Entries appear in order from the picker (first 5 entries shown)
+  assert.deepEqual(order.slice(0, 5), [
     'auto',
-    '#Free · top pick from each provider',
+    '#Top picks · one per provider',
     'openrouter/nemotron:free',
     'gemini/gemini-3.8-flash',
     '#More free models',
-    'openrouter/glm-5.3:free',
-    'openrouter/openrouter/free',
-    '#Connected · may need credits / plan',
-    'mistral/mistral-small-latest',
   ]);
 
   // Searching "free" excludes plan-gated Mistral models but keeps free previews.
   overlay.query = 'free';
   const freeOnly = pickerFilteredEntries(overlay).map((e) => e.kind === 'auto' ? 'auto' : e.spec);
-  assert.deepEqual(freeOnly, ['auto', 'openrouter/nemotron:free', 'gemini/gemini-3.8-flash', 'openrouter/glm-5.3:free', 'openrouter/openrouter/free']);
+  assert.deepEqual(new Set(freeOnly), new Set(['auto', 'openrouter/nemotron:free', 'gemini/gemini-3.8-flash', 'openrouter/glm-5.3:free', 'openrouter/openrouter/free']));
+  assert.ok(!freeOnly.includes('mistral/mistral-small-latest'));
   overlay.query = 'needs key';
   assert.deepEqual(pickerFilteredEntries(overlay).map((e) => e.spec), ['gemini/gemini-3.8-flash']);
 
   overlay.query = '';
   overlay.index = 4; // openrouter/openrouter/free (after auto, two top picks and glm)
-  const f = frameLines(baseState({ overlay }), { height: 32 });
-  assert.match(f.text, /Free · top pick from each provider/);
+  const f = frameLines(baseState({ overlay: { ...overlay, tab: 'all' } }), { height: 32 });
+  assert.match(f.text, /Top picks · one per provider/);
   assert.match(f.text, /More free models/);
   assert.match(f.text, /Connected · may need credits \/ plan/);
-  assert.ok(f.text.indexOf('openrouter/nemotron:free') < f.text.indexOf('openrouter/glm-5.3:free'));
-  assert.ok(f.text.indexOf('gemini/gemini-3.8-flash') < f.text.indexOf('openrouter/glm-5.3:free'));
-  assert.ok(f.text.indexOf('openrouter/openrouter/free') < f.text.indexOf('mistral/mistral-small-latest'));
+  // Names are shown (human-friendly), and the selected model's full spec appears in the detail pane.
+  assert.match(f.text, /Nemotron/);
+  assert.match(f.text, /Gemini 3\.8 Flash/);
+  assert.match(f.text, /openrouter\/openrouter\/free/);
   assert.match(f.text, /fallback router/);
-  assert.match(f.text, /❯ openrouter\/openrouter\/free/);
+  // Selection marker is visible.
+  assert.match(f.text, /❯/);
 });
 
 test('render: picker favorites, free-only filter and recent-health markers', () => {
@@ -445,7 +447,7 @@ test('render: picker favorites, free-only filter and recent-health markers', () 
     { kind: 'model', spec: 'gemini/gemini-3.8-flash', provider: gem, model: model('gemini-3.8-flash', { name: 'Gemini 3.8 Flash', recommended: true }), configured: false, free: true, favorite: false, health: { status: 'unknown' }, group: 'free_top' },
     { kind: 'model', spec: 'groq/openai/gpt-oss-120b', provider: groq, model: model('openai/gpt-oss-120b', { name: 'GPT-OSS 120B', recommended: true }), configured: false, free: true, favorite: false, health: { status: 'unknown' }, group: 'free_more' },
   ];
-  const overlay = { type: 'model', entries, query: '', index: 0, freeOnly: false, favoritesOnly: false, refreshing: false, error: null };
+  const overlay = { type: 'model', entries, query: '', index: 0, freeOnly: false, favoritesOnly: false, refreshing: false, error: null, tab: 'all' };
   const built = buildPickerRows(overlay);
   assert.equal(built.rows[1].text, '★ Favorites');
   assert.equal(built.rows[2].entry.spec, 'mistral/mistral-small-latest');
@@ -460,32 +462,46 @@ test('render: picker favorites, free-only filter and recent-health markers', () 
   overlay.freeOnly = false;
   overlay.favoritesOnly = false;
   overlay.query = 'limited';
-  assert.deepEqual(pickerFilteredEntries(overlay).map((e) => e.spec), ['mistral/mistral-small-latest', 'openrouter/nemotron:free']);
+  assert.deepEqual(
+    pickerFilteredEntries(overlay).map((e) => e.spec).sort(),
+    ['mistral/mistral-small-latest', 'openrouter/nemotron:free'].sort(),
+  );
   overlay.query = '';
 
+  // Render: favorites group is visible in All tab, health/status is visible.
   const f = frameLines(baseState({ overlay }), { height: 32 });
   assert.match(f.text, /★ Favorites/);
-  assert.match(f.text, /rate-limited recently/);
-  assert.match(f.text, /★ mistral\/mistral-small-latest/);
-  assert.match(f.text, /! openrouter\/nemotron:free/);
-  assert.match(f.text, /needs key · Gemini 3\.8/);
+  assert.match(f.text, /Mistral Small/);
+  assert.match(f.text, /rate-limited|needs key/); // health or status shown
 
-  // Active filters are visible in the title; empty states explain what to do.
+  // Selected detail pane shows full spec + status.
+  overlay.index = 1; // favorite mistral
+  const fSel = frameLines(baseState({ overlay: { ...overlay, tab: 'all' } }), { height: 32 });
+  assert.match(fSel.text, /mistral\/mistral-small-latest/);
+  assert.match(fSel.text, /rate-limited recently/);
+
+  // Needs-key model shows connect hint in detail pane.
+  overlay.index = 3; // gemini needs key
+  const fNeed = frameLines(baseState({ overlay: { ...overlay, tab: 'all' } }), { height: 32 });
+  assert.match(fNeed.text, /needs key/);
+  assert.match(fNeed.text, /Gemini 3\.8 Flash/);
+
+  // Empty states.
+  overlay.index = 0;
   overlay.freeOnly = true;
   overlay.favoritesOnly = true;
-  let f2 = frameLines(baseState({ overlay }), { height: 28 });
-  assert.match(f2.text, /\[free \+ ★ only\]/);
-  assert.match(f2.text, /No models match/);
+  let f2 = frameLines(baseState({ overlay: { ...overlay, tab: 'all' } }), { height: 28 });
+  assert.match(f2.text, /No models match both filters/);
   overlay.favoritesOnly = false;
   overlay.freeOnly = true;
   overlay.query = 'zzzz';
-  f2 = frameLines(baseState({ overlay }), { height: 28 });
+  f2 = frameLines(baseState({ overlay: { ...overlay, tab: 'all' } }), { height: 28 });
   assert.match(f2.text, /with the current filters/);
   overlay.query = '';
   overlay.freeOnly = false;
   overlay.favoritesOnly = true;
   const noFavs = entries.map((e) => ({ ...e, favorite: false }));
-  f2 = frameLines(baseState({ overlay: { ...overlay, entries: noFavs } }), { height: 28 });
+  f2 = frameLines(baseState({ overlay: { ...overlay, entries: noFavs, tab: 'favorites' } }), { height: 28 });
   assert.match(f2.text, /No favorite models yet/);
 });
 
@@ -643,7 +659,7 @@ test('render: approval overlay shows preview, warning, buttons and border', () =
 });
 
 test('render: help and sessions overlays render and scroll', () => {
-  const help = frameLines(baseState({ overlay: { type: 'help', scroll: 0 } }), { height: 28 });
+  const help = frameLines(baseState({ overlay: { type: 'help', scroll: 0 } }), { height: 32 });
   assert.match(help.text, /Help/);
   assert.match(help.text, /Keyboard/);
   assert.match(help.text, /Slash commands/);

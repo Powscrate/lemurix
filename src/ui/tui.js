@@ -3,6 +3,7 @@ import path from 'node:path';
 import { saveConfig, effectiveMode } from '../config.js';
 import { getProviders, getProvider, resolveBaseUrl } from '../providers/registry.js';
 import { getCatalog, modelsForProvider } from '../providers/catalog.js';
+import { modelSupportsTools } from '../providers/registry.js';
 import { getCredential, providerConfigured, removeStoredCredential, setStoredCredential } from '../auth.js';
 import { validateCredential, streamChat, fetchOpenRouterKeyInfo } from '../providers/client.js';
 import { openRouterOAuth } from '../providers/oauth.js';
@@ -23,6 +24,8 @@ import { findCommand, parseSlash, slashMenuMatches } from './commands.js';
 import { findProvider, CliError } from '../commands/util.js';
 import { providerState } from '../commands/providers.js';
 import { summarizeToolCall } from '../tools/index.js';
+import { writeClipboard } from './clipboard.js';
+import { copyLines, copySelectionText, copyVisibleLines, lastAssistantText, transcriptPlainText } from './copy.js';
 
 const INIT_PROMPT =
   'Analyze this repository and create a concise LEMURIX.md file at the workspace root with project conventions for future AI coding sessions. Include: project overview and purpose, tech stack and key dependencies, directory structure highlights, build/test/lint commands, code style and conventions, architecture notes, and any gotchas. Inspect the relevant files first (README, manifests, configs, entry points). Keep it practical and under about 80 lines. If LEMURIX.md already exists, improve it rather than discarding useful content.';
@@ -283,6 +286,7 @@ export class TuiApp {
       sessions: this.store.list({ cwd, limit: 3 }),
       chips,
       readyCount: chips.filter((c) => c.state === 'connected').length,
+      openRouterLimits: null,
       catalog: null,
       catalogLoading: true,
       context: { tokens, limit: 96000 },
@@ -475,11 +479,29 @@ export class TuiApp {
 
   startBackground() {
     this.loadCatalog({ refresh: false, silent: true });
+    this.loadOpenRouterLimits();
     this.loadSessions();
     const p = this.state.pendingToast;
     if (p) {
       this.state.pendingToast = null;
       this.toast(p.text, p.tone, 2600);
+    }
+  }
+
+  /** Live OpenRouter free-request quota (the only provider exposing this). */
+  async loadOpenRouterLimits() {
+    const provider = getProvider('openrouter', this.config);
+    if (!provider || provider.invalid) return null;
+    const cred = getCredential(provider);
+    if (!cred?.key) return null;
+    try {
+      const info = await fetchOpenRouterKeyInfo(cred, { baseUrl: resolveBaseUrl(provider, cred) });
+      if (this.disposed) return info;
+      this.state.openRouterLimits = info;
+      this.requestRender();
+      return info;
+    } catch {
+      return null;
     }
   }
 
@@ -593,13 +615,34 @@ export class TuiApp {
       this.requestRender();
       return;
     }
+    if (ov?.type === 'copy' && key.name === 'alt-c') {
+      this.state.overlay = null;
+      this.requestRender();
+      return;
+    }
     if (!ov) {
       if (key.name === 'f1') return this.openHelpOverlay();
       if ((key.name === 'ctrl-g' || key.name === 'alt-m') && !this.state.compacting && !this.state.historySearch) {
         return this._runAsync(this.openModelPicker());
       }
+      if (key.name === 'alt-l' && !this.state.compacting && !this.state.historySearch) {
+        return this.toggleModelLock();
+      }
       if (key.name === 'alt-s' && !this.state.running && !this.state.compacting && !this.state.historySearch) {
         return this.openSessionsOverlay();
+      }
+      if (key.name === 'alt-c' && !this.state.historySearch) {
+        return this.openCopyOverlay();
+      }
+      if (key.name === 'alt-y' && !this.state.historySearch) {
+        return this.copyLastAnswer();
+      }
+      if (key.name === 'mouse-click') {
+        // Toggle reasoning expansion on mouse click in the transcript
+        this.state.showReasoning = !this.state.showReasoning;
+        this.toast(this.state.showReasoning ? 'Reasoning: expanded' : 'Reasoning: collapsed', 'info', 1400);
+        this.requestRender();
+        return;
       }
     }
     if (ov) {
@@ -608,6 +651,7 @@ export class TuiApp {
       if (ov.type === 'login') return this.handleLoginKey(key);
       if (ov.type === 'help') return this.handleHelpKey(key);
       if (ov.type === 'sessions') return this.handleSessionsKey(key);
+      if (ov.type === 'copy') return this.handleCopyKey(key);
       return;
     }
     this.handleComposerKey(key);
@@ -1057,6 +1101,9 @@ export class TuiApp {
       case 'think':
         this.state.showReasoning = !this.state.showReasoning;
         this.toast(this.state.showReasoning ? 'Reasoning: expanded' : 'Reasoning: collapsed', 'info', 1400);
+        break;
+      case 'copy':
+        this.copyLastAnswer();
         break;
       case 'quit':
         this.quit();
@@ -1658,6 +1705,7 @@ export class TuiApp {
     try {
       const info = await fetchOpenRouterKeyInfo(cred, { baseUrl: resolveBaseUrl(provider, cred), timeoutMs: 10_000 });
       if (this.disposed) return;
+      st.openRouterLimits = info;
       st.items.push({ type: 'notice', level: 'info', text: ['OpenRouter limits (live)', ...formatOpenRouterLimits(info)].join('\n') });
       const warning = openRouterLimitsWarning(info);
       if (warning) st.items.push({ type: 'notice', level: 'warn', text: warning });
@@ -1703,6 +1751,135 @@ export class TuiApp {
     ];
     st.items.push({ type: 'notice', level: 'info', text: lines.join('\n') });
     this.requestRender();
+  }
+
+  toggleModelLock() {
+    const locking = this.config.fallback !== false;
+    if (locking) {
+      // Pin the current concrete model when possible so "lock" really means
+      // "stay on this model".
+      const pin = (this.state.modelSpec && this.state.modelSpec !== 'auto')
+        ? this.state.modelSpec
+        : (this.state.lastUsedSpec || this.state.activeSpec || null);
+      if (pin) {
+        this.state.modelSpec = pin;
+        this.config.model = pin;
+        this.state.lastUsedSpec = pin;
+      }
+      this.config.fallback = false;
+    } else {
+      this.config.fallback = true;
+    }
+    this.state.config = this.config;
+    try {
+      saveConfig(this.config);
+    } catch (err) {
+      this.toast(`Could not save config: ${err.message}`, 'error', 3000);
+      return;
+    }
+    const spec = this.state.modelSpec || this.config.model || 'auto';
+    const text = locking
+      ? `Model lock ON — pinned to ${spec}. No automatic fallback.`
+      : 'Model lock OFF — automatic fallback enabled.';
+    this.state.items.push({ type: 'notice', level: 'info', text });
+    this.toast(locking ? `Locked: ${spec}` : 'Model unlocked', 'info', 1800);
+    this.requestRender();
+  }
+
+  // -------------------------------------------------------------------------
+  // Copy / clipboard
+  // -------------------------------------------------------------------------
+
+  async copyToClipboard(text, successText = 'Copied to clipboard') {
+    const value = String(text ?? '');
+    if (!value.trim()) {
+      this.toast('Nothing to copy yet.', 'warn', 1800);
+      return;
+    }
+    try {
+      await writeClipboard(value);
+      this.toast(successText, 'success', 1800);
+    } catch (err) {
+      this.toast(`Copy failed: ${err?.message || err}`, 'warn', 2600);
+    }
+  }
+
+  copyLastAnswer() {
+    const text = lastAssistantText(this.state);
+    if (!text) {
+      this.toast('No assistant answer to copy yet.', 'warn', 1800);
+      return;
+    }
+    this._runAsync(this.copyToClipboard(text, 'Copied last answer'));
+  }
+
+  openCopyOverlay() {
+    const lines = copyLines(this.state);
+    if (!lines.length) {
+      this.toast('Nothing to copy yet. Run a prompt first.', 'warn', 2000);
+      return;
+    }
+    // Start near the end (latest answer) for convenience.
+    this.state.overlay = { type: 'copy', lines, query: '', index: Math.max(0, lines.length - 1), anchor: null, scroll: 0 };
+    this.requestRender();
+  }
+
+  handleCopyKey(key) {
+    const ov = this.state.overlay;
+    if (!ov || ov.type !== 'copy') return;
+    const k = key.name;
+    const visible = copyVisibleLines(ov);
+    const max = Math.max(0, visible.length - 1);
+    const clamp = (v) => Math.max(0, Math.min(max, v));
+    if (k === 'escape' || k === 'ctrl-c' || k === 'alt-c') {
+      this.state.overlay = null;
+      this.requestRender();
+      return;
+    }
+    if (k === 'up' || k === 'wheel-up' || k === 'history-prev') { ov.index = clamp((ov.index || 0) - 1); ov.anchor = null; this.requestRender(); return; }
+    if (k === 'down' || k === 'wheel-down' || k === 'history-next') { ov.index = clamp((ov.index || 0) + 1); ov.anchor = null; this.requestRender(); return; }
+    if (k === 'pageup') { ov.index = clamp((ov.index || 0) - 10); ov.anchor = null; this.requestRender(); return; }
+    if (k === 'pagedown') { ov.index = clamp((ov.index || 0) + 10); ov.anchor = null; this.requestRender(); return; }
+    if (k === 'home') { ov.index = 0; ov.anchor = null; this.requestRender(); return; }
+    if (k === 'end') { ov.index = max; ov.anchor = null; this.requestRender(); return; }
+    if (k === 'shift-up') {
+      if (ov.anchor == null) ov.anchor = ov.index || 0;
+      ov.index = clamp((ov.index || 0) - 1);
+      this.requestRender();
+      return;
+    }
+    if (k === 'shift-down') {
+      if (ov.anchor == null) ov.anchor = ov.index || 0;
+      ov.index = clamp((ov.index || 0) + 1);
+      this.requestRender();
+      return;
+    }
+    if (k === 'ctrl-a') {
+      ov.anchor = 0;
+      ov.index = max;
+      this.requestRender();
+      return;
+    }
+    if (k === 'backspace') {
+      const arr = [...(ov.query || '')];
+      arr.pop();
+      ov.query = arr.join('');
+      ov.index = 0; ov.anchor = null;
+      this.requestRender();
+      return;
+    }
+    if (k === 'ctrl-u') { ov.query = ''; ov.index = 0; ov.anchor = null; this.requestRender(); return; }
+    if (k === 'text' || k === 'paste') {
+      const t = sanitizeTerminal(key.text || '').replace(/\s+/g, ' ');
+      if (t) { ov.query = (ov.query || '') + t; ov.index = 0; ov.anchor = null; this.requestRender(); }
+      return;
+    }
+    if (k === 'enter' || k === 'alt-y') {
+      const sel = copySelectionText(ov);
+      const text = sel || copyVisibleLines(ov).map((v) => v.text).join('\n');
+      this._runAsync(this.copyToClipboard(text, sel ? 'Copied selection' : 'Copied transcript text'));
+      return;
+    }
   }
 
   // -------------------------------------------------------------------------
@@ -1808,6 +1985,8 @@ export class TuiApp {
       if (!res || !res.models?.length || res.source === 'offline') continue;
       const isConn = Boolean(res.configured);
       for (const m of res.models) {
+        // Tools-only catalog: non tool-capable models never appear in the picker.
+        if (!modelSupportsTools(p, m)) continue;
         const spec = `${p.id}/${m.id}`;
         // Strict free check: explicit free flag or local models only. Mistral
         // (freemium / API plan required), NVIDIA credits and other paid models
@@ -1819,6 +1998,7 @@ export class TuiApp {
           model: m,
           configured: isConn,
           free: m.free === true || p.tier === 'local',
+          tools: true,
           favorite: favorites.has(spec),
           health: health.statuses[spec] || { status: 'unknown' },
         };
@@ -1855,16 +2035,27 @@ export class TuiApp {
   }
 
   openModelPicker() {
-    this.state.overlay = {
+    const entries = this.buildModelEntries();
+    const hasReady = entries.some((e) => e.kind !== 'auto' && e.configured);
+    const tab = hasReady ? 'ready' : 'all';
+    const overlay = {
       type: 'model',
-      entries: this.buildModelEntries(),
+      entries,
       query: '',
       index: 0,
+      tab,
       freeOnly: false,
       favoritesOnly: false,
       refreshing: false,
       error: null,
     };
+    // Preselect the current model so the user sees where they are.
+    const current = this.state.modelSpec || this.config.model || 'auto';
+    const filtered = pickerFilteredEntries(overlay);
+    let idx = filtered.findIndex((e) => e.spec === current);
+    if (idx === -1 && current !== 'auto') idx = filtered.findIndex((e) => e.kind === 'auto');
+    if (idx >= 0) overlay.index = idx;
+    this.state.overlay = overlay;
     this.requestRender();
     this._runAsync(this.refreshCatalogsForOverlay());
   }
@@ -1907,6 +2098,14 @@ export class TuiApp {
     const k = key.name;
     const filtered = pickerFilteredEntries(ov);
     const sel = Math.max(0, Math.min(Math.max(0, filtered.length - 1), ov.index || 0));
+    const tabs = ['ready', 'free', 'favorites', 'all'];
+    const setTab = (next) => {
+      ov.tab = next;
+      ov.freeOnly = next === 'free';
+      ov.favoritesOnly = next === 'favorites';
+      ov.index = 0;
+      this.requestRender();
+    };
     if (k === 'escape' || k === 'ctrl-c') {
       this.state.overlay = null;
       this.requestRender();
@@ -1916,21 +2115,33 @@ export class TuiApp {
       this._runAsync(this.refreshCatalogsForOverlay());
       return;
     }
+    if (k === 'tab' || k === 'right') {
+      const cur = tabs.indexOf(ov.tab || 'all');
+      setTab(tabs[(cur + 1) % tabs.length]);
+      return;
+    }
+    if (k === 'shift-tab' || k === 'left') {
+      const cur = tabs.indexOf(ov.tab || 'all');
+      setTab(tabs[(cur - 1 + tabs.length) % tabs.length]);
+      return;
+    }
     if (k === 'ctrl-f') {
-      ov.freeOnly = !ov.freeOnly;
-      ov.index = 0;
-      this.requestRender();
+      setTab(ov.tab === 'free' ? 'all' : 'free');
       return;
     }
     if (k === 'ctrl-b') {
-      const next = !ov.favoritesOnly;
-      if (next && !(ov.entries || []).some((e) => e.favorite)) {
-        this.toast('No favorites yet — press Ctrl+T on a model to pin it first.', 'info', 2400);
+      if (ov.tab !== 'favorites' && !(ov.entries || []).some((e) => e.favorite)) {
+        this.toast('No favorites yet — select a model and press Ctrl+T to pin it.', 'info', 2400);
         return;
       }
-      ov.favoritesOnly = next;
-      ov.index = 0;
-      this.requestRender();
+      setTab(ov.tab === 'favorites' ? 'all' : 'favorites');
+      return;
+    }
+    if (k === 'ctrl-y' || k === 'alt-c') {
+      if (!filtered.length) return;
+      const e = filtered[sel];
+      const text = e.kind === 'auto' ? 'auto' : e.spec;
+      this.copyToClipboard(text, `Copied ${truncate(text, 48)}`);
       return;
     }
     if (k === 'ctrl-t') {
@@ -1955,12 +2166,12 @@ export class TuiApp {
       this.requestRender();
       return;
     }
-    if (k === 'up' || k === 'shift-tab' || k === 'wheel-up' || k === 'history-prev') {
+    if (k === 'up' || k === 'wheel-up' || k === 'history-prev') {
       if (filtered.length) ov.index = (sel - 1 + filtered.length) % filtered.length;
       this.requestRender();
       return;
     }
-    if (k === 'down' || k === 'tab' || k === 'wheel-down' || k === 'history-next') {
+    if (k === 'down' || k === 'wheel-down' || k === 'history-next') {
       if (filtered.length) ov.index = (sel + 1) % filtered.length;
       this.requestRender();
       return;

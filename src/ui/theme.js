@@ -1,32 +1,33 @@
-// Visual identity for Lemurix: night-forest surfaces with amber lemur-eye
-// accents (amber → coral), leafy greens for free/ready states.
+// Visual identity for Lemurix: glassmorphism TUI with frosted glass surfaces
+// and Catppuccin Mocha-inspired pastel palette. Inspired by Lunar file manager's
+// native GTK glass design, adapted for terminal ANSI rendering.
 
 export const THEME = {
-  // surfaces
-  bg: '#07110f',
-  panel: '#0d1a17',
-  panelAlt: '#12231e',
-  panelHi: '#193029',
-  border: '#274a40',
-  borderSoft: '#18332c',
+  // surfaces - glassmorphism base
+  bg: '#0d0f1a',       // deep night background
+  panel: '#1a1d29',    // main panel with slight transparency feel
+  panelAlt: '#161b22', // alternate panel row
+  panelHi: '#212536',  // highlighted panel area
+  border: '#494d64',   // glass border - muted mauve
+  borderSoft: '#3b3f5c', // soft border for disabled states
   // text
-  text: '#e9f1ec',
-  textDim: '#9db1aa',
-  textFaint: '#647c74',
-  // brand + accents
-  accent: '#ffb454',
-  accentHi: '#ffd27a',
-  accent2: '#ff7a59',
-  accent3: '#ff9d7a',
-  teal: '#5eead4',
-  blue: '#6cb6ff',
-  purple: '#c792ea',
-  pink: '#f78fb3',
-  green: '#7ee787',
-  red: '#ff7b72',
-  yellow: '#f2cc60',
-  orange: '#ffa657',
-  white: '#ffffff',
+  text: '#c0caf5',      // snow - main text on glass
+  textDim: '#565f89',   // muted text
+  textFaint: '#414868', // faint text
+  // brand + accents - glassmorphism palette (Catppuccin Mocha inspired)
+  accent: '#cba6f7',   // mauve - primary accent
+  accentHi: '#b7bdf8', // light mauve
+  accent2: '#f5c2e7',  // pink
+  accent3: '#f2a9ef',  // rose
+  teal: '#a6e3a1',    // green
+  blue: '#89b4fa',    // sky blue
+  purple: '#c9a9fb',  // lavender
+  pink: '#f5a97f',    // rose water
+  green: '#a6e3a1',   // mint
+  red: '#f38ba8',     // red
+  yellow: '#f9e2af',  // yellow
+  orange: '#fab387',  // peach
+  white: '#eff1f5',   // text white
   // semantic
   user: '#ffb454',
   assistant: '#e9f1ec',
@@ -57,26 +58,30 @@ export const THEME = {
   mdBullet: '#ffb454',
 };
 
-export const GRADIENT = ['#ffd27a', '#ffb454', '#ff9a5c', '#ff7a59', '#f2607a'];
+export const GRADIENT = ['#cba6f7', '#b7bdf8', '#a5adce', '#c6d0f7', '#89b4fa'];
 
 export const MODE_COLORS = {
-  plan: { fg: '#07110f', bg: '#6cb6ff' },
-  ask: { fg: '#07110f', bg: '#ffb454' },
-  auto: { fg: '#07110f', bg: '#7ee787' },
+  plan: { fg: '#07110f', bg: '#89b4fa' },
+  ask: { fg: '#07110f', bg: '#cba6f7' },
+  auto: { fg: '#07110f', bg: '#a6e3a1' },
 };
 
 export const PROVIDER_COLORS = {
-  openrouter: '#c792ea',
-  gemini: '#6cb6ff',
-  groq: '#ff7a59',
-  cerebras: '#ffb454',
-  sambanova: '#ff6b6b',
-  mistral: '#ffa657',
-  cohere: '#5eead4',
-  nvidia: '#7ee787',
-  cloudflare: '#f2cc60',
-  ollama: '#e8ecf4',
-  lmstudio: '#f78fb3',
+  openrouter: '#c9a9fb',   // lavender
+  kilo: '#f38ba8',        // red
+  vaaya: '#a6e3a1',       // green
+  zai: '#f5a97f',         // rose water
+  gemini: '#89b4fa',      // sky blue
+  groq: '#f5c2e7',        // pink
+  cerebras: '#cba6f7',    // mauve
+  sambanova: '#f38ba8',   // red
+  ovh: '#89b4fa',         // sky blue
+  mistral: '#f5a97f',     // rose water
+  cohere: '#a6e3a1',      // green
+  nvidia: '#f5a97f',      // rose water
+  cloudflare: '#f9e2af',  // yellow
+  ollama: '#e8ecf4',      // slate
+  lmstudio: '#f78fb3',    // pink
 };
 
 export function providerColor(id) {

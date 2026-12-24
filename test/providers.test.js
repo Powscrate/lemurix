@@ -5,11 +5,12 @@ import os from 'node:os';
 import path from 'node:path';
 
 import { startMock, sendJson, sendSSE, textChunk, finishChunk, sampleUsage, textAnswer, toolCallAnswer } from './helpers/mock-server.js';
-import { getProviders, getProvider, BUILTIN_PROVIDERS } from '../src/providers/registry.js';
-import { fetchOpenRouterFreeModels as fetchOR } from '../src/providers/catalog.js';
+import { getProviders, getProvider, BUILTIN_PROVIDERS, isToolCapableModelId, modelSupportsTools } from '../src/providers/registry.js';
+import { fetchOpenRouterFreeModels as fetchOR, fetchFreeToolModels, fetchOvhFreeToolModels, modelsForProvider, getCatalog } from '../src/providers/catalog.js';
 import { streamChat, listModels, validateCredential } from '../src/providers/client.js';
 import { ProviderError, errorFromResponse } from '../src/providers/errors.js';
-import { modelsForProvider, getCatalog } from '../src/providers/catalog.js';
+import { healthFile, healthSnapshot } from '../src/health.js';
+import { loadConfig } from '../src/config.js';
 import { resolveCandidates } from '../src/providers/router.js';
 
 function provider(overrides = {}) {
@@ -487,6 +488,127 @@ test('catalog: OpenRouter free list parsing filters to free tool-capable chat mo
     assert.match(router.note, /Fallback router/);
     // ScaleDown toolcall-only models, paid models, non-tool models and audio models are excluded.
     assert.ok(!ids.some((id) => /^scaledown\/toolcall/.test(id) || id === 'paid/model' || id === 'free/no-tools:free' || id === 'google/lyria-4'));
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('errors: only explicit upstream "tools not supported" classifies as tools_unsupported', () => {
+  const generic = errorFromResponse({
+    status: 400,
+    bodyText: JSON.stringify({ error: { message: 'Invalid tool_choice parameter for this request' } }),
+    headers: new Headers(),
+    provider: { id: 'gemini', name: 'Google Gemini' },
+    model: 'models/gemini-2.5-flash',
+  });
+  assert.equal(generic.code, 'bad_request');
+  assert.match(generic.message, /Invalid tool_choice/);
+  assert.doesNotMatch(generic.message, /does not support tool calling/);
+
+  const explicit = errorFromResponse({
+    status: 400,
+    bodyText: JSON.stringify({ error: { message: 'This model does not support tools' } }),
+    headers: new Headers(),
+    provider: { id: 'example', name: 'Example' },
+    model: 'example/no-tools',
+  });
+  assert.equal(explicit.code, 'tools_unsupported');
+});
+
+test('health: v1 migration clears stale tools_unsupported entries without touching other history', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lemurix-health-'));
+  const prev = process.env.LEMURIX_CACHE_DIR;
+  process.env.LEMURIX_CACHE_DIR = dir;
+  try {
+    fs.writeFileSync(
+      healthFile(),
+      JSON.stringify({
+        version: 1,
+        models: {
+          'gemini/models/gemini-2.5-flash': { lastErrorCode: 'tools_unsupported', failCount: 2, cooldownUntil: Date.now() + 3600_000 },
+          'groq/allam-2-7b': { lastErrorCode: 'tools_unsupported', failCount: 1, cooldownUntil: Date.now() + 3600_000 },
+          'groq/openai/gpt-oss-120b': { lastErrorCode: 'rate_limited', failCount: 1, cooldownUntil: Date.now() + 3600_000 },
+        },
+      }),
+    );
+    const snap = healthSnapshot();
+    assert.equal(JSON.parse(fs.readFileSync(healthFile(), 'utf8')).version, 2);
+    assert.equal(snap.statuses['gemini/models/gemini-2.5-flash'], undefined);
+    assert.equal(snap.statuses['groq/allam-2-7b'], undefined);
+    assert.equal(snap.statuses['groq/openai/gpt-oss-120b']?.status, 'limited');
+  } finally {
+    if (prev === undefined) delete process.env.LEMURIX_CACHE_DIR;
+    else process.env.LEMURIX_CACHE_DIR = prev;
+  }
+});
+
+test('registry: new free providers and strict tools-only helpers', () => {
+  const ids = BUILTIN_PROVIDERS.map((p) => p.id);
+  for (const id of ['kilo', 'vaaya', 'zai', 'ovh']) assert.ok(ids.includes(id), `missing free provider ${id}`);
+  assert.equal(getProvider('kilo', {}).requiresKey, false, 'Kilo works anonymously');
+  assert.ok(getProvider('gemini', {}).staticModels.every((m) => m.id.startsWith('models/gemini-') && m.tools === true));
+  assert.equal(isToolCapableModelId('google/lyria-4'), false);
+  assert.equal(isToolCapableModelId('whisper-large-v3'), false);
+  assert.equal(isToolCapableModelId('models/gemma-4-26b-a4b-it', '', 'gemini'), false);
+  assert.equal(isToolCapableModelId('models/gemini-2.5-flash', '', 'gemini'), true);
+  assert.equal(modelSupportsTools({ id: 'openrouter' }, { id: 'a/b:free', supported_parameters: ['tools'] }), true);
+  assert.equal(modelSupportsTools({ id: 'openrouter' }, { id: 'a/b:free', supported_parameters: ['temperature'] }), false);
+  assert.equal(modelSupportsTools({ id: 'groq' }, { id: 'openai/gpt-oss-120b', tools: false }), false);
+});
+
+test('config: autoOrder migration inserts new free providers without losing user settings', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lemurix-config-'));
+  const prev = process.env.LEMURIX_CONFIG_DIR;
+  process.env.LEMURIX_CONFIG_DIR = dir;
+  try {
+    fs.writeFileSync(path.join(dir, 'config.json'), JSON.stringify({ model: 'auto', fallback: false, autoOrder: ['openrouter', 'groq'], favorites: ['gemini/models/gemini-2.5-flash'] }));
+    const cfg = loadConfig();
+    assert.equal(cfg.fallback, false);
+    assert.deepEqual(cfg.favorites, ['gemini/models/gemini-2.5-flash']);
+    assert.deepEqual(cfg.autoOrder, ['openrouter', 'kilo', 'vaaya', 'zai', 'ovh', 'groq']);
+  } finally {
+    if (prev === undefined) delete process.env.LEMURIX_CONFIG_DIR;
+    else process.env.LEMURIX_CONFIG_DIR = prev;
+  }
+});
+
+test('catalog: free dynamic catalogs keep only tool-capable free models', async () => {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (url) => {
+    const u = String(url);
+    if (u.includes('ai-gateway.kilo.ai')) {
+      return new Response(
+        JSON.stringify({
+          data: [
+            { id: 'nvidia/nemotron-3.5-lightning:free', supported_parameters: ['tools', 'temperature'], context_length: 1000000 },
+            { id: 'prime-intellect/intellect-4:free', supported_parameters: ['tools'] },
+            { id: 'some/image-model:free', supported_parameters: ['tools'] },
+            { id: 'no/tools-model:free', supported_parameters: ['temperature'] },
+            { id: 'nvidia/paid-model', supported_parameters: ['tools'] },
+          ],
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    }
+    if (u.includes('endpoints.kepler.ai.cloud.ovh.net')) {
+      return new Response(JSON.stringify({ data: [{ id: 'Olala-v1.0-mini-7A1B', context_length: 32768, pricing: { prompt: '0', completion: '0' } }, { id: 'whisper-large-v3', pricing: { prompt: '0', completion: '0' } }] }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    if (u.includes('catalog.endpoints.ai.ovh.net')) {
+      return new Response(
+        JSON.stringify([
+          { id: 'olala-v1-0-mini-7a1b', metadata: { model_specs: { capabilities: { function_calling: true } } } },
+          { id: 'whisper-large-v3', metadata: { model_specs: { capabilities: { function_calling: false } } } },
+        ]),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    }
+    throw new Error(`Unexpected fetch ${u}`);
+  };
+  try {
+    const kilo = await fetchFreeToolModels('kilo-free');
+    assert.deepEqual(kilo.map((m) => m.id), ['nvidia/nemotron-3.5-lightning:free', 'prime-intellect/intellect-4:free']);
+    const ovh = await fetchOvhFreeToolModels();
+    assert.deepEqual(ovh.map((m) => m.id), ['Olala-v1.0-mini-7A1B']);
   } finally {
     globalThis.fetch = originalFetch;
   }

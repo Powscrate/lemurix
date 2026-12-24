@@ -1,6 +1,6 @@
 import { getCredential } from '../auth.js';
 import { getCatalog } from './catalog.js';
-import { pickBestLocalModel } from './registry.js';
+import { modelSupportsTools, pickBestLocalModel } from './registry.js';
 import { parseModelSpec } from '../util/misc.js';
 
 // How many concrete OpenRouter free models to try before falling back to the
@@ -74,7 +74,13 @@ export async function resolveCandidates(config, { spec, allowFallback = config.f
           if (miss) {
             notes.push({ type: 'unconfigured', providerId: provider.id, reason: miss });
           } else {
-            add(provider, parsed.model);
+            const res = cat.byProvider[provider.id];
+            const meta = res?.models.find((m) => m.id === parsed.model) || null;
+            if (meta && !modelSupportsTools(provider, meta)) {
+              notes.push({ type: 'tools_unsupported', spec: `${provider.id}/${parsed.model}` });
+            } else {
+              add(provider, parsed.model, meta);
+            }
           }
         }
       } else {
@@ -83,6 +89,10 @@ export async function resolveCandidates(config, { spec, allowFallback = config.f
           const res = cat.byProvider[provider.id];
           const meta = res?.models.find((m) => m.id === parsed.model);
           if (!meta) continue;
+          if (!modelSupportsTools(provider, meta)) {
+            notes.push({ type: 'tools_unsupported', spec: `${provider.id}/${parsed.model}` });
+            continue;
+          }
           const miss = missingReason(provider, getCredential(provider));
           if (miss) {
             notes.push({ type: 'unconfigured', providerId: provider.id, reason: miss });
@@ -108,13 +118,13 @@ export async function resolveCandidates(config, { spec, allowFallback = config.f
         if (!res) continue;
         const cred = getCredential(provider);
         if (missingReason(provider, cred)) continue;
-        const models = res.models || [];
+        const models = (res.models || []).filter((m) => modelSupportsTools(provider, m));
         if (!models.length) continue;
 
-        if (provider.dynamic === 'openrouter-free') {
-          // OpenRouter: concrete free models first (recommended/top-ranked
+        if (provider.dynamic === 'openrouter-free' || provider.dynamic === 'kilo-free') {
+          // Free gateways: concrete free models first (recommended/top-ranked
           // first), then the generic free router as the provider's safety net.
-          const concrete = models.filter((m) => m.free === true && m.id !== 'openrouter/free');
+          const concrete = models.filter((m) => m.free === true && !/router$|\/free$/.test(m.id));
           const ranked = [...concrete.filter((m) => m.recommended), ...concrete.filter((m) => !m.recommended)];
           const fresh = ranked.filter((m) => !isAvoided(`${provider.id}/${m.id}`, useAvoid));
           const picks = fresh.slice(0, OPENROUTER_AUTO_CONCRETE);

@@ -4,7 +4,7 @@
 
 `lemurix` is a zero-dependency AI coding CLI for your terminal. It brings the free tiers of OpenRouter, Google Gemini, Groq, Cerebras, SambaNova, Cohere, NVIDIA NIM and Cloudflare Workers AI — plus local models through Ollama or LM Studio and any OpenAI-compatible endpoint — into **one coding agent** that reads, edits, searches, runs commands, verifies its work and fails over automatically when a free quota runs out. Mistral is a first-class provider too if you have API access.
 
-Lemurix is named after Madagascar's lemurs: agile, curious and sharp-eyed. The TUI uses a night-forest palette with amber accents and shows **LEMURIX** in the header. It was previously called FuseCode; the `fuse` command is kept as a legacy alias that forwards to `lemurix`.
+Lemurix is named after Madagascar's lemurs: agile, curious and sharp-eyed. The TUI uses a night-forest palette with amber accents and shows **LEMURIX** in the header.
 
 ```text
 $ lemurix login openrouter        # browser sign-in (OAuth) — or paste a key with k
@@ -24,7 +24,7 @@ $ lemurix "add tests for the auth middleware and run them"
 - **A TUI you will actually enjoy.** Truecolor night-forest theme with amber lemur-eye accents, a custom **LEMURIX** wordmark, git branch in the header, live Markdown with syntax-highlighted code blocks and tables, streaming reasoning, compact tool cards, a transcript scrollbar, reverse prompt search (`Ctrl+R`), prompt queueing while the agent works (with elapsed time in the footer), searchable model picker and saved sessions, scrollable approval diffs, provider setup inside the app and slash commands.
 - **Explicit permissions, safe defaults.** Three modes — **Plan**, **Ask**, **Auto**. Risky commands (`sudo`, `rm -r`, `git push --force`, `curl | sh`, publishes, …) always ask; catastrophic commands (`rm -rf /`, `mkfs`, disk overwrites, fork bombs, shutdown) are blocked outright. Files outside the workspace and credential-like files (`.env`, private keys, `auth.json`) need approval even in Auto mode.
 - **Multi-provider, one protocol.** Every provider speaks OpenAI-compatible Chat Completions, so one small client covers all of them. Live `/models` catalogs are refreshed and cached for 12 hours; OpenRouter's free, tool-capable list is fetched live.
-- **Zero runtime dependencies.** Plain Node.js ESM (20+). No build step, no SDK bloat, fast startup. Proprietary source, free to use through official builds.
+- **Zero runtime dependencies.** Plain Node.js ESM (20+). No build step, no SDK bloat, fast startup. Open source (MIT).
 - **Yours locally.** Keys live in `~/.config/lemurix/auth.json` (`0600`), sessions in `~/.local/share/lemurix/sessions`. Nothing is sent anywhere except the provider you choose.
 
 | Chat, tools & Markdown | Permission previews |
@@ -42,14 +42,6 @@ cd ~/Projects/lemurix
 npm link                 # puts `lemurix` on your PATH
 # or: npm install -g .
 # or run without installing: node bin/lemurix.js --help
-```
-
-Then connect at least one provider. No provider account? [Ollama](https://ollama.com) is completely free and local:
-
-```bash
-ollama serve & ollama pull qwen3-coder
-lemurix login ollama
-lemurix
 ```
 
 Or connect a hosted free tier (in the TUI you can just type `/login`):
@@ -354,8 +346,8 @@ Planned next: MCP client + tools, more free-tier providers and OAuth flows, plug
 
 ## License
 
-**Proprietary — All Rights Reserved.** Lemurix (formerly FuseCode) is not open source. The source code may not be copied, modified, distributed, sublicensed, sold or used to create derivative works without prior written permission from the copyright holder. Official builds may be used under the terms supplied with those builds. See [LICENSE](LICENSE).
+**MIT** — open source. You can use, fork, modify and distribute Lemurix, including for commercial use, as long as the copyright and license notice are kept. See [LICENSE](LICENSE).
 
-If you later want a public license for parts of the project (SDK, provider registry, plugins), you can license those parts separately while keeping the core proprietary. Have a lawyer review the final EULA/terms before distributing publicly.
+If you fork it, keep attribution and consider giving the original repo a star so people can find the upstream project.
 
 Lemurix is an independent codebase: it is **not** a fork of OpenCode or any other agent, so their licenses do not apply to it. OpenCode itself is MIT-licensed (Copyright (c) 2025 opencode) — the MIT license lets anyone use, modify, merge, publish, distribute, sublicense and sell copies, provided the copyright notice and permission notice are kept in copied/substantial portions. If you ever copy OpenCode code, those copied parts stay MIT; inspiration and independently written code do not trigger that.
