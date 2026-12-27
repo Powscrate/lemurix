@@ -32,6 +32,15 @@ export const DEFAULT_CONFIG = {
     'novita',
     'modelscope',
     'chatanywhere',
+    'aihubmix',
+    'puter',
+    'llm7',
+    'tokenhub',
+    'volcengine',
+    'bytez',
+    'gonka',
+    'ai302',
+    'ollama-cloud',
     'mistral',
     'cohere',
     'nvidia',
@@ -106,7 +115,7 @@ export function loadConfig() {
   if (Array.isArray(raw.autoOrder)) {
     const order = merged.autoOrder.filter((id) => typeof id === 'string');
     let anchor = order.indexOf('openrouter');
-    for (const id of ['kilo', 'vaaya', 'requesty', 'zai', 'opencode-zen', 'ovh', 'novita', 'modelscope']) {
+    for (const id of ['kilo', 'vaaya', 'requesty', 'aihubmix', 'puter', 'llm7', 'zai', 'opencode-zen', 'ovh', 'novita', 'modelscope', 'tokenhub', 'volcengine', 'bytez', 'gonka', 'ai302', 'ollama-cloud']) {
       if (order.includes(id)) continue;
       anchor = anchor >= 0 ? anchor + 1 : order.length;
       order.splice(anchor, 0, id);

@@ -151,6 +151,16 @@ export class SessionStore {
     return this.list({ cwd, limit: 1 })[0] || null;
   }
 
+  /** Rename a session (by full id or unique prefix). Returns the saved session. */
+  rename(idOrPrefix, title) {
+    const clean = String(title || '').replace(/\s+/g, ' ').trim();
+    if (!clean) throw new SessionError('Session title cannot be empty.');
+    const session = this.load(idOrPrefix);
+    session.title = truncate(clean, 120);
+    this.save(session);
+    return session;
+  }
+
   delete(idOrPrefix) {
     const prefix = safeId(idOrPrefix);
     if (fs.existsSync(this._file(prefix))) {
@@ -176,6 +186,10 @@ export function sessionToMarkdown(session, { cwd = null } = {}) {
   for (const m of session.messages || []) {
     if (m.role === 'user') {
       lines.push('## User', '', String(m.content || ''), '');
+      if (Array.isArray(m.images) && m.images.length) {
+        for (const img of m.images) lines.push(`- Image: ${img.path || 'attached image'} (${img.mediaType || 'image/png'})`);
+        lines.push('');
+      }
     } else if (m.role === 'assistant') {
       lines.push('## Lemurix', '', String(m.content || '').trim() || '_(no text)_', '');
       if (Array.isArray(m.tool_calls) && m.tool_calls.length) {

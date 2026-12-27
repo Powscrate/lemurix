@@ -1570,10 +1570,11 @@ function renderHelpOverlay(state, overlay, { width, height, P, theme, glyphs }) 
   row('Alt+1…3', 'Insert an example prompt from the home screen into the composer');
   row('Alt+Q', 'Manage queued messages while the agent runs (↑↓ select, Shift+↑↓ reorder, Enter edit, ⌫ remove)');
   row('Mouse drag', 'Select transcript text with the mouse — release copies it (Shift+drag bypasses to your terminal’s own selection)');
-  row('@path', 'Attach a workspace file to your prompt — Tab completes it, contents are attached on send');
+  row('@path', 'Attach workspace files with @path (Tab completes) — text inlines on send; png/jpg/gif/webp attach as vision images');
   row('F1', 'Open this help screen');
   row('Ctrl+R', 'Search prompt history (reverse-i-search)');
   row('Ctrl+F', 'Find text in the transcript — Enter next, Ctrl+P prev, Esc close');
+  row('Ctrl+X', 'Edit the current prompt in your $EDITOR (or type /edit)');
   row('Esc', 'Cancel a run · close overlay · clear input · jump to latest');
   row('Ctrl+C', 'Cancel a run, or press twice to quit');
   row('↑ / ↓ · wheel', 'Scroll the transcript (↑/↓ when the prompt is empty; wheel anywhere)');
@@ -1620,6 +1621,47 @@ export function filteredSessions(overlay) {
   return list.filter((s) => `${s.title || ''} ${s.model || ''} ${s.id || ''} ${s.messageCount || 0}`.toLowerCase().includes(q));
 }
 
+function renderDiffOverlay(state, overlay, { width, height, P, theme, glyphs }) {
+  const modalW = Math.max(48, Math.min(width - 4, 100));
+  const innerW = modalW - 4;
+  const rows = [];
+  const diffLines = Array.isArray(overlay.lines) ? overlay.lines : [];
+  const untracked = Array.isArray(overlay.untracked) ? overlay.untracked : [];
+  if (overlay.freshRepo && (diffLines.length || overlay.summary)) {
+    rows.push(P.fg(theme.yellow, 'Fresh repository (no commits yet) — showing staged changes.'));
+    rows.push('');
+  }
+  if (overlay.summary) rows.push(P.fg(theme.textDim, overlay.summary));
+  const colorDiff = (line) => {
+    const clean = sanitizeTerminal(line);
+    if (clean.startsWith('diff --git')) return P.fg(theme.accent, clean, { bold: true });
+    if (clean.startsWith('@@')) return P.fg(theme.accent, clean);
+    if (clean.startsWith('+++') || clean.startsWith('---')) return P.fg(theme.text, clean, { bold: true });
+    if (clean.startsWith('+')) return P.fg(theme.green, clean);
+    if (clean.startsWith('-')) return P.fg(theme.red, clean);
+    if (clean.startsWith('\\ No newline')) return P.fg(theme.textFaint, clean);
+    return P.fg(theme.textDim, clean);
+  };
+  for (const line of diffLines) rows.push(truncate(colorDiff(line), innerW));
+  if (overlay.truncated) rows.push(P.fg(theme.yellow, '… diff truncated at 6000 lines — narrow it down with git directly for the rest.'));
+  if (untracked.length) {
+    if (rows.length) rows.push('');
+    rows.push(P.fg(theme.accent, `Untracked files (${untracked.length}) — not in the diff:`));
+    for (const name of untracked) rows.push(P.fg(theme.textDim, '? ' + truncate(sanitizeTerminal(name), innerW - 2)));
+  }
+  if (!rows.length) {
+    rows.push(P.fg(theme.green, 'Working tree is clean — no uncommitted changes.'));
+    rows.push(P.fg(theme.textFaint, 'Staged and unstaged tracked changes would appear here, plus untracked file names.'));
+  }
+  const visible = Math.max(3, height - 3);
+  const maxScroll = Math.max(0, rows.length - visible);
+  const scroll = Math.max(0, Math.min(maxScroll, overlay.scroll || 0));
+  const shown = rows.slice(scroll, scroll + visible);
+  const right = P.fg(theme.textFaint, rows.length > 1 ? `${scroll + 1}-${scroll + shown.length} of ${rows.length}` : '');
+  const hint = P.fg(theme.textFaint, '↑↓ / PgUp / PgDn scroll · Home/End jump · Esc / q close');
+  return boxModal({ width: modalW, title: 'Working-tree changes', rightText: right, lines: [...shown, hint], P, theme, glyphs, borderColor: theme.accent });
+}
+
 function renderSessionsOverlay(state, overlay, { width, height, P, theme, glyphs }) {
   const modalW = Math.max(46, Math.min(width - 4, 86));
   const innerW = modalW - 4;
@@ -1643,7 +1685,21 @@ function renderSessionsOverlay(state, overlay, { width, height, P, theme, glyphs
       const selected = idx === sel;
       const ptr = selected ? P.fg(theme.accent, g.pointer) + ' ' : '  ';
       const rowBg = selected ? { bg: theme.panelHi } : {};
-      const title = P.style(truncate(sanitizeTerminal(s.title || 'Untitled'), titleW).padEnd(titleW), { fg: selected ? theme.accentHi : theme.text, ...rowBg, bold: selected });
+      let title;
+      if (overlay.rename && overlay.rename.id === s.id) {
+        const rn = overlay.rename;
+        const v = String(rn.value || '');
+        const cur = Math.max(0, Math.min(v.length, rn.cursor || 0));
+        const winW = Math.max(4, titleW - 1);
+        const from = v.length > winW ? Math.max(0, Math.min(cur, v.length - winW)) : 0;
+        const view = v.slice(from, from + winW);
+        const at = Math.max(0, Math.min(view.length, cur - from));
+        const block = P.level > 0 ? P.style(' ', { inverse: true }) : P.fg(theme.accent, '▏');
+        const cell = P.style(view.slice(0, at), { fg: theme.accentHi, ...rowBg, bold: true }) + block + P.style(view.slice(at + 1), { fg: theme.accentHi, ...rowBg, bold: true });
+        title = cell + ' '.repeat(Math.max(0, titleW - stripAnsi(cell).length));
+      } else {
+        title = P.style(truncate(sanitizeTerminal(s.title || 'Untitled'), titleW).padEnd(titleW), { fg: selected ? theme.accentHi : theme.text, ...rowBg, bold: selected });
+      }
       const metaFg = selected ? theme.textDim : theme.textFaint;
       const when = P.style(relativeTime(s.updatedAt).padStart(whenW), { fg: metaFg, ...rowBg });
       const msgs = P.style(`${s.messageCount} msg`.padEnd(msgW), { fg: metaFg, ...rowBg });
@@ -1652,8 +1708,14 @@ function renderSessionsOverlay(state, overlay, { width, height, P, theme, glyphs
     });
   }
   lines.push('');
-  lines.push(P.fg(theme.textFaint, '↑↓ move · type to search · Enter resume · Esc close'));
-  const searchRight = overlay.query
+  if (overlay.rename) {
+    lines.push(P.fg(theme.accent, 'Renaming — Enter save · Esc cancel · ←/→ move · Ctrl+U clear'));
+  } else {
+    lines.push(P.fg(theme.textFaint, '↑↓ move · type to search · F2 rename · Enter resume · Esc close'));
+  }
+  const searchRight = overlay.rename
+    ? P.fg(theme.accent, 'editing title…')
+    : overlay.query
     ? P.fg(theme.accent, `search: ${sanitizeTerminal(overlay.query)}`) + (P.level > 0 ? P.style(' ', { inverse: true }) : P.fg(theme.accent, '▏'))
     : P.fg(theme.textFaint, 'type to search') + (P.level > 0 ? P.style(' ', { inverse: true }) : '');
   const right = list.length ? `${Math.min(list.length, (overlay.index || 0) + 1)}/${list.length}  ` + searchRight : searchRight;
@@ -1701,6 +1763,8 @@ export function renderOverlay(state, overlay, opts) {
       return renderHealthOverlay(state, overlay, opts);
     case 'sessions':
       return renderSessionsOverlay(state, overlay, opts);
+    case 'diff':
+      return renderDiffOverlay(state, overlay, opts);
     case 'copy':
       return renderCopyOverlay(state, overlay, opts);
     case 'queue':

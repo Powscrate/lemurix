@@ -120,6 +120,15 @@ export const PROVIDER_COLORS = {
   xinference: '#5fd4c0',  // mint-teal
   lmdeploy: '#7cc7ff',    // sky
   litellm: '#ffbe3d',     // honey
+  puter: '#ffa94d',        // warm orange
+  llm7: '#51cf66',         // green
+  aihubmix: '#4dd0e1',     // cyan
+  tokenhub: '#ff8787',     // soft red
+  volcengine: '#b197fc',   // violet
+  bytez: '#38d9a9',        // mint
+  gonka: '#f8b84e',        // amber
+  ai302: '#ced4da',        // silver
+  'ollama-cloud': '#a5d8ff', // ice blue
 };
 
 export function providerColor(id) {

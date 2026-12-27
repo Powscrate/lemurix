@@ -169,6 +169,13 @@ const FREE_TOOL_SOURCES = {
     url: 'https://api.z.ai/api/paas/v4/models',
     match: (m) => ['glm-4.7-flash', 'glm-4.5-flash'].includes(String(m.id || '')),
   },
+  'aihubmix-free': {
+    url: 'https://aihubmix.com/v1/models',
+    auth: true,
+    // Free models are exactly the zero-price *-free IDs on AiHubMix's public
+    // catalog; paid variants never carry the suffix.
+    match: (m) => String(m.id || '').endsWith('-free'),
+  },
   'requesty-free': {
     url: 'https://router.requesty.ai/v1/models',
     auth: true,
@@ -277,7 +284,7 @@ export async function modelsForProvider(provider, config, { refresh = false, sig
   // Public catalogs can be listed without a key. Keyed dynamic catalogs
   // (zai-free, requesty-free) only fetch when a credential exists.
   const publicDynamic =
-    provider.dynamicPublic === true || ['openrouter-free', 'kilo-free', 'vaaya-free'].includes(provider.dynamic);
+    provider.dynamicPublic === true || ['openrouter-free', 'kilo-free', 'vaaya-free', 'aihubmix-free'].includes(provider.dynamic);
   const canList = publicDynamic || !provider.requiresKey || (credential.key && (!provider.needsAccountId || credential.accountId));
   if (!canList) return result;
 

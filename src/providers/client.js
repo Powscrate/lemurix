@@ -388,11 +388,30 @@ async function listModelsOllamaNative(provider, credential, { signal, timeoutMs 
 }
 
 /** Convert internal messages to Ollama native chat format. */
-function toOllamaNativeMessages(messages) {
+export function toOllamaNativeMessages(messages) {
   const out = [];
   for (const m of messages || []) {
     if (!m || typeof m !== 'object') continue;
-    const msg = { role: m.role, content: typeof m.content === 'string' ? m.content : '' };
+    let text = typeof m.content === 'string' ? m.content : '';
+    const images = [];
+    if (Array.isArray(m.content)) {
+      // OpenAI multimodal parts (from toApiMessages) -> Ollama text + base64.
+      const texts = [];
+      for (const part of m.content) {
+        if (part?.type === 'text' && typeof part.text === 'string') texts.push(part.text);
+        else if (part?.type === 'image_url') {
+          const url = part.image_url?.url || '';
+          const comma = url.indexOf(',');
+          if (url.startsWith('data:') && comma >= 0) images.push(url.slice(comma + 1));
+        }
+      }
+      text = texts.join('\n');
+    }
+    if (Array.isArray(m.images)) {
+      for (const img of m.images) if (img?.data && !images.includes(img.data)) images.push(img.data);
+    }
+    const msg = { role: m.role, content: text };
+    if (images.length && m.role === 'user') msg.images = images;
     if (m.role === 'assistant' && Array.isArray(m.tool_calls) && m.tool_calls.length) {
       msg.tool_calls = m.tool_calls.map((tc) => {
         let args = tc.function?.arguments ?? {};

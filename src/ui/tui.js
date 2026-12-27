@@ -1,5 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import os from 'node:os';
+import { spawnSync } from 'node:child_process';
 import { saveConfig, effectiveMode } from '../config.js';
 import { getProviders, getProvider, resolveBaseUrl } from '../providers/registry.js';
 import { getCatalog, modelsForProvider } from '../providers/catalog.js';
@@ -135,6 +137,72 @@ function hydrateItems(session) {
 }
 
 /** Cheap git branch detection without spawning a subprocess. */
+/** Resolve the external editor command from $VISUAL/$EDITOR (may carry args). */
+export function resolveEditorCommand(env = process.env, platform = process.platform) {
+  const raw = String(env.VISUAL || env.EDITOR || '').trim();
+  if (raw) return /\s/.test(raw) ? { shell: raw } : { command: raw, args: [] };
+  return platform === 'win32' ? { command: 'notepad', args: [] } : { command: 'vi', args: [] };
+}
+
+function shellQuote(value) {
+  return "'" + String(value).replace(/'/g, "'\\''") + "'";
+}
+
+/** Run the editor on a file with inherited stdio. Returns the spawn result. */
+export function runEditorOnFile(file, env = process.env, platform = process.platform) {
+  const spec = resolveEditorCommand(env, platform);
+  if (spec.shell) return spawnSync(`${spec.shell} ${shellQuote(file)}`, { shell: true, stdio: 'inherit' });
+  return spawnSync(spec.command, [...spec.args, file], { stdio: 'inherit' });
+}
+
+/** Read back an edited prompt: normalize CRLF and drop one trailing newline. */
+export function readEditedPrompt(file) {
+  try {
+    return fs.readFileSync(file, 'utf8').replace(/\r\n/g, '\n').replace(/\n$/, '');
+  } catch {
+    return null;
+  }
+}
+
+function gitRun(cwd, args) {
+  try {
+    return spawnSync('git', args, { cwd, encoding: 'utf8', maxBuffer: 8 * 1024 * 1024, timeout: 15_000 });
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Working-tree change summary for /diff: tracked diff vs HEAD (or the index
+ * on a fresh repo with no commits), plus untracked file names. Returns
+ * { lines, summary, untracked, truncated, freshRepo } or { error } when cwd
+ * is not inside a git work tree.
+ */
+export function getWorkingTreeDiff(cwd) {
+  const probe = gitRun(cwd, ['rev-parse', '--is-inside-work-tree']);
+  if (!probe || probe.status !== 0 || String(probe.stdout).trim() !== 'true') {
+    return { error: 'not-a-repo' };
+  }
+  const hasHead = gitRun(cwd, ['rev-parse', '--verify', '--quiet', 'HEAD'])?.status === 0;
+  const diff = gitRun(cwd, hasHead ? ['diff', 'HEAD', '--'] : ['diff', '--cached', '--']);
+  const stat = gitRun(cwd, hasHead ? ['diff', '--shortstat', 'HEAD', '--'] : ['diff', '--shortstat', '--cached', '--']);
+  const status = gitRun(cwd, ['status', '--porcelain']);
+  const untracked = String(status?.stdout || '')
+    .split('\n')
+    .filter((l) => l.startsWith('?? '))
+    .map((l) => l.slice(3).trim())
+    .filter(Boolean);
+  let lines = String(diff?.stdout || '').replace(/\r\n/g, '\n').split('\n');
+  while (lines.length && lines[lines.length - 1] === '') lines.pop();
+  let truncated = false;
+  const MAX_LINES = 6000;
+  if (lines.length > MAX_LINES) {
+    lines = lines.slice(0, MAX_LINES);
+    truncated = true;
+  }
+  return { lines, summary: String(stat?.stdout || '').trim(), untracked, truncated, freshRepo: !hasHead };
+}
+
 export function detectGitBranch(cwd) {
   try {
     let dir = path.resolve(cwd || '.');
@@ -699,6 +767,7 @@ export class TuiApp {
       if (ov.type === 'login') return this.handleLoginKey(key);
       if (ov.type === 'help') return this.handleHelpKey(key);
       if (ov.type === 'health') return this.handleHealthKey(key);
+      if (ov.type === 'diff') return this.handleDiffKey(key);
       if (ov.type === 'sessions') return this.handleSessionsKey(key);
       if (ov.type === 'copy') return this.handleCopyKey(key);
       if (ov.type === 'queue') return this.handleQueueKey(key);
@@ -861,6 +930,10 @@ export class TuiApp {
       this.openTranscriptFind();
       return;
     }
+    if (k === 'ctrl-x') {
+      this.openExternalEditor();
+      return;
+    }
     if (k === 'ctrl-o') {
       st.verboseTools = !st.verboseTools;
       this.toast(st.verboseTools ? 'Tool output: expanded' : 'Tool output: collapsed', 'info', 1400);
@@ -878,6 +951,125 @@ export class TuiApp {
   // -------------------------------------------------------------------------
   // Reverse prompt history search (Ctrl+R)
   // -------------------------------------------------------------------------
+
+  openExternalEditor() {
+    const st = this.state;
+    if (this.disposed || st.running || st.compacting || this._editorOpen) return;
+    if (!process.stdin.isTTY || !process.stdout.isTTY) {
+      const spec = resolveEditorCommand();
+      this.toast(`External editor needs a real terminal (would run: ${spec.shell || spec.command}).`, 'warn', 3000);
+      return;
+    }
+    const file = path.join(os.tmpdir(), `lemurix-prompt-${process.pid}.md`);
+    try {
+      fs.writeFileSync(file, st.input.value || '', { mode: 0o600 });
+    } catch (err) {
+      this.toast('Could not create a temp file for the editor: ' + (err?.message || err), 'warn', 2800);
+      return;
+    }
+    this._editorOpen = true;
+    this._suspendTerminal();
+    let res = null;
+    let spawnError = null;
+    try {
+      res = runEditorOnFile(file);
+    } catch (err) {
+      spawnError = err;
+    } finally {
+      this._resumeTerminal();
+      this._editorOpen = false;
+    }
+    const edited = readEditedPrompt(file);
+    try {
+      fs.unlinkSync(file);
+    } catch {
+      /* ignore */
+    }
+    const failure = spawnError || res?.error;
+    if (failure) {
+      this.toast(`Could not launch your editor (${failure.message || 'spawn failed'}) — prompt unchanged.`, 'warn', 3200);
+    } else if (res && res.status !== 0) {
+      this.toast('Editor exited with an error — prompt unchanged.', 'warn', 2800);
+    } else if (edited !== null && edited !== st.input.value) {
+      st.input.value = edited;
+      st.input.cursor = edited.length;
+      st.input.historyIndex = -1;
+      st.input.draft = '';
+      st.slashIndex = 0;
+      this.toast('Prompt updated from your editor.', 'success', 1600);
+    }
+    this.requestRender();
+  }
+
+  _suspendTerminal() {
+    clearTimeout(this._renderTimer);
+    this._renderTimer = null;
+    try {
+      process.stdin.removeListener('data', this._onData);
+      process.stdin.pause();
+    } catch {
+      /* ignore */
+    }
+    try {
+      if (process.stdin.isTTY) process.stdin.setRawMode(false);
+    } catch {
+      /* ignore */
+    }
+    try {
+      process.stdout.write('\x1b[?2004l' + (this.mouseEnabled ? '\x1b[?1006l\x1b[?1002l\x1b[?1000l' : '') + '\x1b[0m\x1b[?25h\x1b[?1049l');
+    } catch {
+      /* ignore */
+    }
+  }
+
+  _resumeTerminal() {
+    try {
+      process.stdout.write('\x1b[?1049h\x1b[?25l\x1b[?2004h' + (this.mouseEnabled ? '\x1b[?1000h\x1b[?1002h\x1b[?1006h' : '') + '\x1b[2J\x1b[H');
+    } catch {
+      /* ignore */
+    }
+    try {
+      if (process.stdin.isTTY) process.stdin.setRawMode(true);
+    } catch {
+      /* ignore */
+    }
+    try {
+      process.stdin.resume();
+      process.stdin.on('data', this._onData);
+    } catch {
+      /* ignore */
+    }
+    if (!this.disposed) this.flush();
+  }
+
+  openDiffOverlay() {
+    const res = getWorkingTreeDiff(this.cwd);
+    if (res.error === 'not-a-repo') {
+      this.toast('Not a git repository — /diff shows uncommitted changes inside a git work tree.', 'warn', 3400);
+      return;
+    }
+    this.state.overlay = { type: 'diff', scroll: 0, ...res };
+    this.requestRender();
+  }
+
+  handleDiffKey(key) {
+    const ov = this.state.overlay;
+    if (!ov || ov.type !== 'diff') return;
+    const k = key.name;
+    if (k === 'escape' || k === 'ctrl-c' || (k === 'text' && key.text.trim().toLowerCase() === 'q')) {
+      this.state.overlay = null;
+      this.requestRender();
+      return;
+    }
+    const page = Math.max(1, (process.stdout.rows || 30) - 8);
+    if (k === 'up' || k === 'history-prev' || k === 'wheel-up') ov.scroll = Math.max(0, (ov.scroll || 0) - 1);
+    else if (k === 'down' || k === 'history-next' || k === 'wheel-down') ov.scroll = (ov.scroll || 0) + 1;
+    else if (k === 'pageup') ov.scroll = Math.max(0, (ov.scroll || 0) - page);
+    else if (k === 'pagedown') ov.scroll = (ov.scroll || 0) + page;
+    else if (k === 'home') ov.scroll = 0;
+    else if (k === 'end') ov.scroll = Number.MAX_SAFE_INTEGER;
+    this.requestRender();
+  }
 
   openHistorySearch() {
     const st = this.state;
@@ -1295,6 +1487,12 @@ export class TuiApp {
         break;
       case 'queue':
         this.openQueueOverlay();
+        break;
+      case 'diff':
+        this.openDiffOverlay();
+        break;
+      case 'edit':
+        this.openExternalEditor();
         break;
       case 'login':
         this.handleLoginCommand(args);
@@ -2397,6 +2595,61 @@ export class TuiApp {
     if (!ov || ov.type !== 'sessions') return;
     const k = key.name;
     const list = filteredSessions(ov);
+    if (ov.rename) {
+      const rn = ov.rename;
+      if (k === 'escape' || k === 'ctrl-c') {
+        ov.rename = null;
+        this.requestRender();
+        return;
+      }
+      if (k === 'enter') {
+        const value = rn.value.trim();
+        if (value) {
+          try {
+            const saved = this.store.rename(rn.id, value);
+            const entry = (ov.list || []).find((s) => s.id === saved.id);
+            if (entry) entry.title = saved.title;
+            if (this.session?.id === saved.id) this.session.title = saved.title;
+            this.toast(`Session renamed to "${truncate(saved.title, 48)}".`, 'success', 2200);
+          } catch (err) {
+            this.toast('Rename failed: ' + (err?.message || err), 'warn', 2800);
+          }
+        } else {
+          this.toast('Title cannot be empty — press Esc to cancel.', 'warn', 2200);
+        }
+        ov.rename = null;
+        this.requestRender();
+        return;
+      }
+      if (k === 'text' || k === 'paste') {
+        const t = sanitizeTerminal(key.text || '').replace(/\s+/g, ' ');
+        if (t) {
+          rn.value = rn.value.slice(0, rn.cursor) + t + rn.value.slice(rn.cursor);
+          rn.cursor += t.length;
+          this.requestRender();
+        }
+        return;
+      }
+      if (k === 'backspace') {
+        if (rn.cursor > 0) {
+          rn.value = rn.value.slice(0, rn.cursor - 1) + rn.value.slice(rn.cursor);
+          rn.cursor -= 1;
+        }
+        this.requestRender();
+        return;
+      }
+      if (k === 'delete') {
+        rn.value = rn.value.slice(0, rn.cursor) + rn.value.slice(rn.cursor + 1);
+        this.requestRender();
+        return;
+      }
+      if (k === 'left') { rn.cursor = Math.max(0, rn.cursor - 1); this.requestRender(); return; }
+      if (k === 'right') { rn.cursor = Math.min(rn.value.length, rn.cursor + 1); this.requestRender(); return; }
+      if (k === 'home') { rn.cursor = 0; this.requestRender(); return; }
+      if (k === 'end') { rn.cursor = rn.value.length; this.requestRender(); return; }
+      if (k === 'ctrl-u') { rn.value = ''; rn.cursor = 0; this.requestRender(); return; }
+      return;
+    }
     if (k === 'escape' || k === 'ctrl-c') {
       if (ov.query) {
         ov.query = '';
@@ -2406,6 +2659,13 @@ export class TuiApp {
         this.state.overlay = null;
         this.requestRender();
       }
+      return;
+    }
+    if ((k === 'f2' || k === 'alt-r') && list.length) {
+      const selNow = Math.max(0, Math.min(list.length - 1, ov.index || 0));
+      const target = list[selNow];
+      ov.rename = { id: target.id, value: String(target.title || ''), cursor: String(target.title || '').length };
+      this.requestRender();
       return;
     }
     if (k === 'text' || k === 'paste') {
@@ -2846,10 +3106,15 @@ export class TuiApp {
     this.session.cwd = this.cwd;
     const shownText = displayText ?? promptText;
     const attachmentNotices = [];
+    let promptImages = null;
     if (appendSessionUser && typeof promptText === 'string' && promptText.includes('@')) {
       const expanded = expandFileMentions(promptText, { cwd: this.cwd, roots: this.permissions?.roots?.() || [this.cwd] });
-      if (expanded.attached.length || expanded.skipped.length) {
+      if (expanded.attached.length || expanded.skipped.length || expanded.images?.length) {
         promptText = expanded.text;
+        if (expanded.images?.length) {
+          promptImages = expanded.images;
+          attachmentNotices.push({ level: 'info', text: `Attached ${expanded.images.length} image${expanded.images.length === 1 ? '' : 's'}: ${expanded.images.map((a) => a.path).join(', ')} — needs a vision-capable model` });
+        }
         if (expanded.attached.length) {
           attachmentNotices.push({ level: 'info', text: `Attached ${expanded.attached.length} file${expanded.attached.length === 1 ? '' : 's'}: ${expanded.attached.map((a) => a.path).join(', ')}` });
         }
@@ -2874,6 +3139,7 @@ export class TuiApp {
       const res = await runAgent({
         prompt: appendSessionUser ? promptText : null,
         displayText: appendSessionUser ? shownText : null,
+        images: appendSessionUser ? promptImages : null,
         session: this.session,
         store: this.store,
         config: this.config,
