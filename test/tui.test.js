@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 import { KeyStream } from '../src/ui/keyboard.js';
+import { clipboardSequence } from '../src/ui/clipboard.js';
 import * as Ed from '../src/ui/editor.js';
 import {
   renderFrame, pickerFilteredEntries, buildPickerRows, computeComposer,
@@ -1412,6 +1413,105 @@ test('ux: mouse drag copies the selected transcript text; plain click does not',
     app.onKey({ name: 'text', text: 'x' });
     assert.equal(app.state.selection, null, 'typing clears the selection');
   } finally {
+    restore();
+  }
+});
+
+test('keyboard: wheel reports never masquerade as left-button selection events', () => {
+  const keys = [];
+  const ks = new KeyStream({ onKey: (k) => keys.push(k), escDelayMs: 10 });
+  ks.feed('\x1b[<68;6;4M'); // shift+wheel-up (64 + shift modifier 4)
+  ks.feed('\x1b[<81;6;4M'); // ctrl+wheel-down (64 + ctrl 16 + button 1)
+  ks.feed('\x1b[<64;6;4m'); // wheel-up release: must emit nothing
+  ks.feed('\x1b[<65;6;4m'); // wheel-down release: must emit nothing
+  ks.feed('\x1b[<0;5;3M'); // left press
+  ks.feed('\x1b[<64;9;9m'); // stray wheel release mid-drag: must not end it
+  ks.feed('\x1b[<32;7;3M'); // motion with button held
+  ks.feed('\x1b[<0;8;3m'); // left release
+  ks.feed('\x1b[<35;8;3M'); // bare motion (no button) + right/drag combos ignored
+  ks.destroy();
+  assert.deepEqual(
+    keys.map((k) => [k.name, k.x, k.y]),
+    [['wheel-up', undefined, undefined], ['wheel-down', undefined, undefined],
+     ['mouse-down', 4, 2], ['mouse-drag', 6, 2], ['mouse-up', 7, 2]],
+  );
+});
+
+test('clipboard: OSC52 sequence shapes for plain, tmux and screen', () => {
+  const dec = (seq) => Buffer.from(/52;c;([A-Za-z0-9+/=]*)/.exec(seq)[1], 'base64').toString('utf8');
+  const plain = clipboardSequence('héllo 世界', {});
+  assert.ok(plain.startsWith('\x1b]52;c;') && plain.endsWith('\x1b\\'));
+  assert.equal(dec(plain), 'héllo 世界', 'unicode payload round-trips through base64');
+  const tmux = clipboardSequence('abc', { TMUX: 'x' });
+  assert.ok(tmux.startsWith('\x1bPtmux;\x1b\x1b]52;c;') && tmux.endsWith('\x1b\\'));
+  assert.equal(dec(tmux), 'abc');
+  const screen = clipboardSequence('abc', { STY: '1', TERM: 'screen.xterm' });
+  assert.ok(screen.startsWith('\x1bP\x1b]52;c;') && screen.endsWith('\x1b\\'));
+  assert.equal(dec(screen), 'abc');
+});
+
+test('ux: mouse drag performs a real clipboard copy (OSC52 bytes + native helper)', async () => {
+  const { app, restore } = isolatedTui();
+  const ks = new KeyStream({ onKey: (k) => app.onKey(k), escDelayMs: 5 });
+  const prevEnv = { DISPLAY: process.env.DISPLAY, PATH: process.env.PATH, TMUX: process.env.TMUX, STY: process.env.STY, WAYLAND_DISPLAY: process.env.WAYLAND_DISPLAY };
+  const writes = [];
+  const origWrite = process.stdout.write;
+  const binDir = fs.mkdtempSync(path.join(os.tmpdir(), 'lemurix-clip-'));
+  const capFile = path.join(binDir, 'xclip.txt');
+  fs.writeFileSync(path.join(binDir, 'xclip'), `#!/bin/sh\ncat > "${capFile}"\n`, { mode: 0o755 });
+  const oscPayloads = () => [...writes.join('').matchAll(/\x1b\]52;c;([A-Za-z0-9+/=]*?)\x1b\\/g)]
+    .map((m) => Buffer.from(m[1], 'base64').toString('utf8'));
+  const capture = (fn) => {
+    process.stdout.write = (chunk) => { writes.push(String(chunk)); return true; };
+    try { fn(); } finally { process.stdout.write = origWrite; }
+  };
+  try {
+    delete app.flush; // restore the real render/flush path (isolatedTui stubs it)
+    delete process.env.TMUX; delete process.env.STY; delete process.env.DISPLAY; delete process.env.WAYLAND_DISPLAY;
+    app.state.items = [
+      { type: 'user', text: 'say something worth copying', at: Date.now() },
+      { type: 'assistant', id: 'a1', text: 'the deploy key is hunter2 ok', reasoning: '', streaming: false, hasToolCalls: false },
+    ];
+    app.flush(); // real frame -> real _lastLines
+    const plain = app._lastLines.map(stripAnsi);
+    const row = plain.findIndex((l) => l.includes('hunter2'));
+    assert.ok(row >= 0, 'fixture text rendered');
+    const x0 = plain[row].indexOf('hunter2');
+    const sgr = (b, x, y, rel = false) => `\x1b[<${b};${x + 1};${y + 1}${rel ? 'm' : 'M'}`;
+
+    // Drag with a real mid-drag flush; capture is synchronous-only so the
+    // test runner's own stdout is never borrowed across an await.
+    capture(() => {
+      ks.feed(sgr(0, x0, row));
+      ks.feed(sgr(32, x0 + 3, row));
+      app.flush(); // _lastLines now holds the highlighted frame
+      ks.feed(sgr(0, x0 + 6, row, true));
+    });
+    app.flush = () => {}; // keep timer-driven flushes out of the TAP stream below
+    await delay(60);
+    assert.deepEqual(oscPayloads(), ['hunter2'], 'OSC52 payload is exactly the selected cells');
+
+    // Plain click copies nothing.
+    writes.length = 0;
+    capture(() => { ks.feed(sgr(0, x0, row)); ks.feed(sgr(0, x0, row, true)); });
+    await delay(40);
+    assert.deepEqual(oscPayloads(), [], 'plain click emits no clipboard sequence');
+
+    // Native helper path: a real spawn of a fake xclip receives the exact text.
+    process.env.DISPLAY = ':0';
+    process.env.PATH = binDir + ':' + (prevEnv.PATH || '');
+    writes.length = 0;
+    capture(() => { ks.feed(sgr(0, x0, row)); ks.feed(sgr(0, x0 + 6, row, true)); });
+    await delay(300);
+    assert.equal(fs.readFileSync(capFile, 'utf8'), 'hunter2', 'xclip received exactly the selected text');
+    assert.deepEqual(oscPayloads(), ['hunter2'], 'OSC52 still emitted alongside the native helper');
+  } finally {
+    process.stdout.write = origWrite;
+    for (const [k, v] of Object.entries(prevEnv)) {
+      if (v === undefined) delete process.env[k]; else process.env[k] = v;
+    }
+    ks.destroy();
+    fs.rmSync(binDir, { recursive: true, force: true });
     restore();
   }
 });

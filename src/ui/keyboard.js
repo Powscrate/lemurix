@@ -195,9 +195,14 @@ export class KeyStream {
           const button = Number(mouse[1]);
           const mx = Math.max(0, Number(mouse[2]) - 1);
           const my = Math.max(0, Number(mouse[3]) - 1);
-          if (mouse[4] === 'M' && button === 64) this._emit({ name: 'wheel-up' });
-          else if (mouse[4] === 'M' && button === 65) this._emit({ name: 'wheel-down' });
-          else if ((button & 3) === 0) {
+          // Button byte: low 2 bits = button (0 left, 1 middle, 2 right),
+          // 32 = motion, 64 = wheel; 4/8/16 are shift/meta/ctrl modifiers.
+          // Wheel reports must be decoded by the wheel bit alone: a
+          // modified wheel tick (e.g. shift+wheel = 68) or a wheel
+          // release must never masquerade as a left press/release.
+          if (button & 64) {
+            if (mouse[4] === 'M') this._emit({ name: (button & 3) === 1 ? 'wheel-down' : 'wheel-up' });
+          } else if ((button & 3) === 0) {
             if (mouse[4] === 'm') this._emit({ name: 'mouse-up', x: mx, y: my });
             else if (button & 32) this._emit({ name: 'mouse-drag', x: mx, y: my });
             else this._emit({ name: 'mouse-down', x: mx, y: my });
@@ -212,7 +217,7 @@ export class KeyStream {
           this.buf = this.buf.slice(6);
           if (button === 64) this._emit({ name: 'wheel-up' });
           else if (button === 65) this._emit({ name: 'wheel-down' });
-          else if (button === 1) this._emit({ name: 'mouse-click' }); // Left click
+          else if (button === 0) this._emit({ name: 'mouse-click' }); // Left click (X10 code 0)
           continue;
         }
         // Other CSI / SS3 sequence: consume through its final byte.
