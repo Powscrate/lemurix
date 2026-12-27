@@ -86,6 +86,9 @@ const CONTROL_KEYS = new Map([
 
 export class KeyStream {
   constructor({ onKey, escDelayMs = 35 } = {}) {
+    // Last SGR left-button press, used to synthesize a click when the
+    // matching release lands on the same cell.
+    this._sgrPress = null;
     this.onKey = onKey;
     this.escDelayMs = escDelayMs;
     this.buf = '';
@@ -207,9 +210,21 @@ export class KeyStream {
           if (button & 64) {
             if (mouse[4] === 'M') this._emit({ name: (button & 3) === 1 ? 'wheel-down' : 'wheel-up' });
           } else if ((button & 3) === 0) {
-            if (mouse[4] === 'm') this._emit({ name: 'mouse-up', x: mx, y: my });
-            else if (button & 32) this._emit({ name: 'mouse-drag', x: mx, y: my });
-            else this._emit({ name: 'mouse-down', x: mx, y: my });
+            if (mouse[4] === 'm') {
+              this._emit({ name: 'mouse-up', x: mx, y: my });
+              // Press+release on the same cell = a true click (SGR terminals
+              // never send one natively), so click-to-toggle works here too.
+              if (this._sgrPress && this._sgrPress.x === mx && this._sgrPress.y === my) {
+                this._emit({ name: 'mouse-click', x: mx, y: my });
+              }
+              this._sgrPress = null;
+            } else if (button & 32) {
+              this._emit({ name: 'mouse-drag', x: mx, y: my });
+              if (this._sgrPress && (this._sgrPress.x !== mx || this._sgrPress.y !== my)) this._sgrPress = null;
+            } else {
+              this._emit({ name: 'mouse-down', x: mx, y: my });
+              this._sgrPress = { x: mx, y: my };
+            }
           }
           continue;
         }

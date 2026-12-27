@@ -5,7 +5,7 @@ export const TUI_COMMANDS = [
   { name: 'undo', args: '', desc: 'Remove the last exchange and restore its prompt in the composer' },
   { name: 'login', args: '[provider]', desc: 'Connect a free AI provider' },
   { name: 'logout', args: '[provider] [key]', desc: 'Remove one stored key, or all keys for a provider' },
-  { name: 'keys', args: '[provider] [list|use|rm]', desc: 'List masked credentials or choose the active key' },
+  { name: 'keys', args: '[provider] [add|list|use|rm]', desc: 'Add a provider key, list masked credentials, or choose the active key' },
   { name: 'mode', args: '[ask|auto|plan]', desc: 'Change permission mode (cycles with no argument)' },
   { name: 'new', args: '', desc: 'Start a fresh session' },
   { name: 'resume', args: '[id]', desc: 'Resume a saved session from this folder' },

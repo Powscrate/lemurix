@@ -1454,6 +1454,119 @@ test('clipboard: OSC52 sequence shapes for plain, tmux and screen', () => {
   assert.equal(dec(screen), 'abc');
 });
 
+test('keyboard: SGR press+release on the same cell synthesizes mouse-click', () => {
+  const keys = [];
+  const ks = new KeyStream({ onKey: (k) => keys.push(k), escDelayMs: 10 });
+  ks.feed('\x1b[<0;5;3M'); // left press at (5,3)
+  ks.feed('\x1b[<0;5;3m'); // release on the same cell -> true click
+  ks.feed('\x1b[<0;5;3M'); // press again
+  ks.feed('\x1b[<32;7;3M'); // drag away
+  ks.feed('\x1b[<0;7;3m'); // release elsewhere -> no click
+  ks.destroy();
+  assert.deepEqual(
+    keys.map((k) => [k.name, k.x, k.y]),
+    [
+      ['mouse-down', 4, 2],
+      ['mouse-up', 4, 2],
+      ['mouse-click', 4, 2],
+      ['mouse-down', 4, 2],
+      ['mouse-drag', 6, 2],
+      ['mouse-up', 6, 2],
+    ],
+  );
+});
+
+test('clipboard: native helper chain (win32 clip, xsel fallback, honest method)', async () => {
+  const { clipboardCommands, writeClipboard } = await import('../src/ui/clipboard.js');
+  assert.equal(clipboardCommands({}, 'win32')[0].cmd, 'clip');
+  assert.equal(clipboardCommands({}, 'darwin')[0].cmd, 'pbcopy');
+  assert.deepEqual(clipboardCommands({}, 'linux'), [], 'no helpers without a display');
+  assert.deepEqual(
+    clipboardCommands({ DISPLAY: ':0' }, 'linux').map((c) => c.cmd),
+    ['xclip', 'xsel'],
+  );
+  // xclip unavailable (non-zero exit) -> xsel wins and reports its name.
+  const calls = [];
+  const res = await writeClipboard('hello', {
+    env: { DISPLAY: ':0' },
+    platform: 'linux',
+    write: () => {},
+    run: async (cmd) => { calls.push(cmd); return cmd === 'xsel'; },
+  });
+  assert.deepEqual(calls, ['xclip', 'xsel']);
+  assert.equal(res.native, true);
+  assert.equal(res.method, 'xsel');
+  assert.equal(res.osc52, true);
+  // No helper works -> OSC52 only; method stays null so callers do not claim success.
+  const res2 = await writeClipboard('hello', {
+    env: { DISPLAY: ':0' },
+    platform: 'linux',
+    write: () => {},
+    run: async () => false,
+  });
+  assert.equal(res2.native, false);
+  assert.equal(res2.method, null);
+  assert.equal(res2.osc52, true);
+});
+
+test('ux: clicking the reasoning header toggles expansion; other clicks do not', () => {
+  const { app, restore } = isolatedTui();
+  try {
+    app.state.items = [
+      { type: 'user', text: 'ponder this', at: Date.now() },
+      { type: 'assistant', id: 'r1', text: 'the answer is 42', reasoning: 'deep secret reasoning\nsecond line', streaming: false, hasToolCalls: false },
+    ];
+    const frame = renderFrame(app.state, { width: 100, height: 30, P: createPainter(3), now: Date.now() });
+    app._lastFrame = frame;
+    const lines = frame.split('\r\n').map((l) => stripAnsi(l));
+    const headRow = lines.findIndex((l) => l.includes('Thought process') || l.includes('Reasoning'));
+    assert.ok(headRow >= 0, 'reasoning header rendered in its collapsed state');
+    const ansRow = lines.findIndex((l) => l.includes('the answer is 42'));
+    assert.ok(ansRow >= 0, 'answer rendered');
+    assert.equal(app.state.showReasoning, false);
+    app.onKey({ name: 'mouse-click', x: 4, y: ansRow });
+    assert.equal(app.state.showReasoning, false, 'click on answer text does not toggle reasoning');
+    app.onKey({ name: 'mouse-click', x: 4, y: headRow });
+    assert.equal(app.state.showReasoning, true, 'click on the reasoning header expands it');
+    app.onKey({ name: 'mouse-click', x: 4, y: headRow });
+    assert.equal(app.state.showReasoning, false, 'second header click collapses it again');
+  } finally {
+    restore();
+  }
+});
+
+test('render: optional-key stage labels the key optional and explains empty-Enter', () => {
+  const p = { ...provider({ id: 'llm7', name: 'LLM7.io', tier: 'free', tierLabel: 'Free (best-effort)' }), requiresKey: false, freeNote: 'Best-effort free tier.', keysUrl: 'https://llm7.io' };
+  const st = baseState({ overlay: { type: 'login', stage: 'optkey', provider: p, inputs: { key: '', accountId: '' }, busy: false, error: null, afterLogin: null } });
+  const f = frameLines(st, { height: 28 });
+  assert.match(f.text, /API key \(hidden\) \(optional\)/);
+  assert.match(f.text, /Enter on empty skips the key/);
+});
+
+test('tui: /keys <provider> add opens key entry; keyless providers get the optional-key stage', async () => {
+  const { app, restore } = isolatedTui();
+  try {
+    await app.runSlash('/keys ollama add');
+    const ov = app.state.overlay;
+    assert.ok(ov && ov.type === 'login', 'login overlay opened for keyless provider');
+    assert.equal(ov.stage, 'optkey', 'keyless provider shows the optional-key stage');
+    // Empty Enter -> plain reachability verification, no credential stored.
+    let connected = null;
+    app._connectLocal = async (provider) => { connected = provider.id; };
+    await app.submitLoginInput();
+    await new Promise((r) => setImmediate(r));
+    assert.equal(connected, 'ollama', 'empty optional key falls back to plain verification');
+    assert.equal(app.state.overlay, null);
+    const { listStoredCredentials } = await import('../src/auth.js');
+    assert.equal(listStoredCredentials({ id: 'ollama' }).length, 0, 'skipping the key stores nothing');
+    // A key-requiring provider goes straight to the key stage.
+    await app.runSlash('/keys groq add');
+    assert.equal(app.state.overlay?.stage, 'key', 'key-requiring provider opens the key stage');
+  } finally {
+    restore();
+  }
+});
+
 test('ux: mouse drag performs a real clipboard copy (OSC52 bytes + native helper)', async () => {
   const { app, restore } = isolatedTui();
   const ks = new KeyStream({ onKey: (k) => app.onKey(k), escDelayMs: 5 });

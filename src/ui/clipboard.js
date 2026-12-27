@@ -17,26 +17,45 @@ export function clipboardSequence(text, env = process.env) {
   return osc;
 }
 
-/** Detect a native clipboard helper available on this machine. */
+/**
+ * Native clipboard helper candidates, best first. More than one is tried
+ * because the "obvious" one is often missing (Wayland without wl-clipboard,
+ * X11 without xclip but with xsel, tmux on a headless box...). `which`
+ * existence is verified by actually running the helper and checking its
+ * exit code — a missing binary simply fails and the next candidate runs.
+ */
+export function clipboardCommands(env = process.env, platform = process.platform) {
+  if (platform === 'darwin') return [{ cmd: 'pbcopy', args: [] }];
+  if (platform === 'win32') return [{ cmd: 'clip', args: [] }];
+  const out = [];
+  if (env.WAYLAND_DISPLAY) out.push({ cmd: 'wl-copy', args: [] });
+  if (env.DISPLAY) {
+    out.push({ cmd: 'xclip', args: ['-selection', 'clipboard'] });
+    out.push({ cmd: 'xsel', args: ['--clipboard', '--input'] });
+  }
+  if (env.TMUX) out.push({ cmd: 'tmux', args: ['load-buffer', '-'] });
+  if (env.WSL_DISTRO_NAME) out.push({ cmd: 'clip.exe', args: [] });
+  return out;
+}
+
+/** Best single native clipboard helper (first candidate), or null. */
 export function clipboardCommand(env = process.env, platform = process.platform) {
-  if (platform === 'darwin') return { cmd: 'pbcopy', args: [] };
-  if (env.WAYLAND_DISPLAY) return { cmd: 'wl-copy', args: [] };
-  if (env.DISPLAY) return { cmd: 'xclip', args: ['-selection', 'clipboard'] };
-  return null;
+  return clipboardCommands(env, platform)[0] || null;
 }
 
 /**
  * Copy text to the clipboard.
  * - Always emits OSC 52 (works over SSH and inside tmux/screen when supported).
- * - Best-effort native helper as a fallback/companion for local terminals.
- * Returns { chars, osc52, native }.
+ * - Native helpers are tried in order until one succeeds; `method` names the
+ *   winner so callers can report honestly instead of claiming success.
+ * Returns { chars, osc52, native, method }.
  */
 export async function writeClipboard(text, { env = process.env, platform = process.platform, write, run } = {}) {
   const value = String(text ?? '').slice(0, MAX_CLIPBOARD_CHARS);
   const emit = write || ((s) => process.stdout.write(s));
   const exec = run || defaultRun;
   let osc52 = false;
-  let native = false;
+  let method = null;
 
   try {
     emit(clipboardSequence(value, env));
@@ -45,15 +64,16 @@ export async function writeClipboard(text, { env = process.env, platform = proce
     /* terminal went away */
   }
 
-  const helper = clipboardCommand(env, platform);
-  if (helper && value) {
-    try {
-      native = Boolean(await exec(helper.cmd, helper.args, value));
-    } catch {
-      /* helper missing or clipboard unavailable — OSC 52 still applies */
+  if (value) {
+    for (const helper of clipboardCommands(env, platform)) {
+      try {
+        if (await exec(helper.cmd, helper.args, value)) { method = helper.cmd; break; }
+      } catch {
+        /* helper missing — try the next candidate */
+      }
     }
   }
-  return { chars: value.length, osc52, native };
+  return { chars: value.length, osc52, native: Boolean(method), method };
 }
 
 function defaultRun(cmd, args, input) {

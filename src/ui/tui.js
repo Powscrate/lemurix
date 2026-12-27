@@ -821,10 +821,14 @@ export class TuiApp {
         return this.openQueueOverlay();
       }
       if (key.name === 'mouse-click') {
-        // Toggle reasoning expansion on mouse click in the transcript
-        this.state.showReasoning = !this.state.showReasoning;
-        this.toast(this.state.showReasoning ? 'Reasoning: expanded' : 'Reasoning: collapsed', 'info', 1400);
-        this.requestRender();
+        // Toggle reasoning expansion only when the click lands on a
+        // reasoning header row ('Thought process' / 'Reasoning'); clicks
+        // elsewhere belong to text selection, not to this toggle.
+        if (this._clickHitsReasoning(key)) {
+          this.state.showReasoning = !this.state.showReasoning;
+          this.toast(this.state.showReasoning ? 'Reasoning: expanded' : 'Reasoning: collapsed', 'info', 1400);
+          this.requestRender();
+        }
         return;
       }
     }
@@ -1865,9 +1869,21 @@ export class TuiApp {
   _openLoginForProvider(provider, afterSpec) {
     const st = this.state;
     if (!provider.requiresKey && !provider.needsAccountId) {
-      // Local or keyless endpoint: just verify reachability.
-      st.overlay = null;
-      this._runAsync(this._connectLocal(provider, afterSpec));
+      // Keyless/local endpoint: an API key is optional — some gateways
+      // (auth-required proxies, paid tiers) reject keyless calls. Offer the
+      // optional-key stage; an empty entry falls back to plain verification.
+      const prev = st.overlay;
+      if (prev && prev.type === 'model') this._loginReturn = { overlay: prev };
+      st.overlay = {
+        type: 'login',
+        stage: 'optkey',
+        provider,
+        inputs: { key: '', accountId: '' },
+        busy: false,
+        error: null,
+        afterLogin: afterSpec ? { spec: afterSpec } : null,
+      };
+      this.requestRender();
       return;
     }
     const prev = st.overlay;
@@ -1963,8 +1979,13 @@ export class TuiApp {
         const provider = getProviders(this.config).find((p) => p.id === row.id);
         if (!provider) return;
         if (!provider.requiresKey && !provider.needsAccountId) {
-          this.closeLoginBack();
-          this._runAsync(this._connectLocal(provider, ov.afterLogin?.spec || null));
+          // Keyless endpoint: offer the optional-key stage instead of only
+          // verifying reachability (auth-required gateways need a key).
+          ov.stage = 'optkey';
+          ov.provider = provider;
+          ov.inputs = { key: '', accountId: '' };
+          ov.error = null;
+          this.requestRender();
         } else {
           this.startKeyStage(provider, ov.afterLogin);
         }
@@ -2093,6 +2114,14 @@ export class TuiApp {
         this.requestRender();
         return;
       }
+    }
+    if (ov.stage === 'optkey' && !key) {
+      // No key pasted: keyless providers stay keyless — just verify the
+      // endpoint (no credential is stored, nothing is overwritten).
+      const spec = ov.afterLogin?.spec || null;
+      this.state.overlay = null;
+      this._runAsync(this._connectLocal(provider, spec));
+      return;
     }
     const credential = { key, accountId };
     ov.busy = true;
@@ -2267,6 +2296,12 @@ export class TuiApp {
     }
     const action = parts[1] || 'list';
     const selector = parts[2] || null;
+    if (action === 'add') {
+      // Open the key-entry stage for ANY provider (including keyless ones,
+      // via the optional-key stage) so a key can be added in-app.
+      this._openLoginForProvider(provider, null);
+      return;
+    }
     if (action === 'list') {
       const stored = listStoredCredentials(provider);
       const env = getCredentials(provider).filter((c) => c.source.startsWith('env:'));
@@ -2539,8 +2574,18 @@ export class TuiApp {
       return;
     }
     try {
-      await writeClipboard(value);
-      this.toast(successText, 'success', 1800);
+      const res = await writeClipboard(value);
+      if (this.disposed) return;
+      if (res.native) {
+        this.toast(successText, 'success', 1800);
+      } else if (res.osc52) {
+        // The terminal was asked via OSC 52, but no native helper confirmed.
+        // Many terminals honor it; some (and tmux without set-clipboard)
+        // silently drop it — say which path was used instead of overclaiming.
+        this.toast(`${successText} (via terminal)`, 'success', 2200);
+      } else {
+        this.toast('Copy failed — no clipboard method available. Install xclip/xsel (X11) or wl-clipboard (Wayland).', 'warn', 3800);
+      }
     } catch (err) {
       this.toast(`Copy failed: ${err?.message || err}`, 'warn', 2600);
     }
@@ -2562,6 +2607,38 @@ export class TuiApp {
    * corrupt it: flush() keeps the anchor glued via _trackSelection(), and
    * release maps the pointer back into snapshot coordinates before copying.
    */
+  /**
+   * True when a click at (x, y) lands on a reasoning header row of the last
+   * rendered frame. Frame geometry: row 0 = header, then body rows; the
+   * transcript is scrolled by state.scroll from the bottom. render.js
+   * records each item's first transcript row in state._itemRows and the
+   * reasoning blocks sit at the START of an assistant item, so a click on
+   * the first 1-2 rows of an assistant item counts. Falls back to true for
+   * coordinate-less clicks (legacy X10) so old terminals keep working.
+   */
+  _clickHitsReasoning(key) {
+    if (key.x == null || key.y == null) return true;
+    const st = this.state;
+    const frame = this._lastFrame || '';
+    if (!frame) return true;
+    const lines = frame.split('\r\n');
+    const rowText = (lines[key.y] || '').replace(/\x1b\[[0-9;]*m/g, '');
+    if (/Thought process|Reasoning/.test(rowText)) return true;
+    // The header scrolled out of view or the frame is stale: fall back to
+    // item-row math. render.js records each item's first transcript row in
+    // state._itemRows and reasoning sits at the START of an assistant item,
+    // with state._viewStart = max(0, total - bodyH - scroll).
+    const itemRows = st._itemRows;
+    const find = st._find;
+    if (!itemRows || !find || !find.total) return false;
+    if (key.y < 1 || key.y > find.bodyH) return false;
+    const absRow = find.viewStart + (key.y - 1);
+    const idx = itemRows.indexOf(absRow);
+    if (idx === -1) return false;
+    const item = (st.items || [])[idx];
+    return Boolean(item && item.type === 'assistant' && item.reasoning);
+  }
+
   handleMouseSelection(key) {
     const st = this.state;
     const pt = { x: Math.max(0, key.x || 0), y: Math.max(0, key.y || 0) };
