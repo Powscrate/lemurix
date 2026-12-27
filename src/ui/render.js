@@ -277,6 +277,7 @@ function renderAssistantItem(item, W, P, theme, glyphs, state, now, sink) {
   const routed = item.routedModel && item.routedModel !== item.model && item.routedModel !== baseModelId ? sanitizeTerminal(item.routedModel) : '';
   let meta = baseModel + (routed ? ` → ${routed}` : '');
   if (item.keyLabel) meta += ` · ${sanitizeTerminal(item.keyLabel)}`;
+  if (item.side) meta += `${meta ? ' · ' : ''}side question`;
   if (!streaming && item.durationMs) meta += `${meta ? ' · ' : ''}${formatDuration(item.durationMs)}`;
   if (!streaming && item.usage) {
     const toks = item.usage.completionTokens || item.usage.totalTokens || 0;
@@ -812,7 +813,10 @@ export function computeComposer(state, contentW, P, theme, glyphs, now = Date.no
   const textW = Math.max(6, contentW - 6);
   const innerW = Math.max(8, contentW - 4);
   const rows = [];
-  let placeholder = 'Ask Lemurix to build, fix, or explain…   / commands · Alt+L lock · Shift+Tab mode';
+  // Rotate prompt suggestions every few seconds while the composer is empty.
+  const promptIdeas = ['Ask Lemurix to build, fix, or explain…', ...EXAMPLE_PROMPTS];
+  const idea = promptIdeas[Math.abs(Math.floor((now || Date.now()) / 7000)) % promptIdeas.length];
+  let placeholder = `${idea}   / commands · Alt+L lock · Shift+Tab mode`;
   if (state.overlay?.type === 'approval') placeholder = 'Waiting for your approval above…';
   else if (state.overlay) placeholder = '';
   else if (state.historySearch) placeholder = 'Search prompt history… Esc cancels';
@@ -1543,6 +1547,51 @@ export function buildHealthRows(state, health, { now = Date.now() } = {}) {
   return rows;
 }
 
+function renderThemeOverlay(state, overlay, { width, height, P, theme, glyphs }) {
+  const modalW = Math.max(48, Math.min(width - 4, 92));
+  const rows = overlay.rows || [];
+  const sel = Math.max(0, Math.min(Math.max(0, rows.length - 1), overlay.index || 0));
+  const lines = rows.map((r, i) => {
+    const selected = i === sel;
+    const marker = selected ? P.fg(theme.accent, '▸ ') : '  ';
+    const dot = P.fg(r.accent, '●');
+    const name = P.style(String(r.label).padEnd(18), selected ? { fg: theme.text, bold: true } : { fg: theme.textDim });
+    const cur = r.id === overlay.current ? P.fg(theme.green, 'current') : '';
+    return marker + dot + ' ' + name + ' ' + P.fg(theme.textFaint, r.desc) + (cur ? '  ' + cur : '');
+  });
+  const hint = P.fg(theme.textFaint, '↑↓ move · Enter apply · Esc close');
+  return boxModal({ width: modalW, title: 'Theme', rightText: P.fg(theme.textFaint, rows.length ? `${sel + 1}/${rows.length}` : ''), lines: [...lines, '', hint], P, theme, glyphs, borderColor: theme.accent });
+}
+
+function renderUsageOverlay(state, overlay, { width, height, P, theme, glyphs }) {
+  const modalW = Math.max(48, Math.min(width - 4, 92));
+  const r = overlay.report || {};
+  const lines = [];
+  if (!r.requests && !(r.byModel || []).length) {
+    lines.push('  ' + P.fg(theme.text, 'No usage recorded yet.', { bold: true }));
+    lines.push('  ' + P.fg(theme.textDim, 'Run a prompt first — totals appear here as providers report them.'));
+  } else {
+    const row = (k, v) => '  ' + P.fg(theme.textDim, k.padEnd(16)) + P.fg(theme.text, v);
+    lines.push(row('Requests', String(r.requests || 0)));
+    lines.push(row('Tokens in', formatTokens(r.promptTokens || 0)));
+    lines.push(row('Tokens out', formatTokens(r.completionTokens || 0)));
+    lines.push(row('Total tokens', formatTokens(r.totalTokens || 0)));
+    lines.push(row('User turns', String(r.userTurns || 0)));
+    lines.push(row('Tool calls', String(r.toolCalls || 0)));
+    if (r.durationMs) lines.push(row('Assistant time', formatDuration(r.durationMs)));
+    if ((r.byModel || []).length > 1) {
+      lines.push('');
+      lines.push(P.fg(theme.accent, 'BY MODEL', { bold: true }));
+      for (const m of r.byModel) {
+        lines.push('  ' + P.fg(theme.text, truncate(m.model, 34).padEnd(36)) + P.fg(theme.textFaint, `${m.requests} req · ${formatTokens(m.totalTokens)} tok`));
+      }
+    }
+  }
+  const right = P.fg(theme.textFaint, r.totalTokens ? `${formatTokens(r.totalTokens)} tok` : '');
+  const hint = P.fg(theme.textFaint, 'r refresh · Esc close');
+  return boxModal({ width: modalW, title: 'Session usage', rightText: right, lines: [...lines, '', hint], P, theme, glyphs, borderColor: theme.accent });
+}
+
 function renderRewindOverlay(state, overlay, { width, height, P, theme, glyphs }) {
   const modalW = Math.max(48, Math.min(width - 4, 92));
   const innerW = modalW - 4;
@@ -2001,6 +2050,10 @@ export function renderOverlay(state, overlay, opts) {
       return renderKeysOverlay(state, overlay, opts);
     case 'rewind':
       return renderRewindOverlay(state, overlay, opts);
+    case 'theme':
+      return renderThemeOverlay(state, overlay, opts);
+    case 'usage':
+      return renderUsageOverlay(state, overlay, opts);
     case 'sessions':
       return renderSessionsOverlay(state, overlay, opts);
     case 'diff':

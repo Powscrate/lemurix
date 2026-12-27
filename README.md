@@ -138,6 +138,9 @@ Bracketed paste is supported, including multi-line pastes into the composer. A r
 | --- | --- |
 | `/help` | Scrollable help: keys, commands, modes, internals |
 | `/rewind` | Restore tracked files to a checkpoint taken before a turn (automatic in git workspaces; untracked files untouched) |
+| `/btw <question>` | Ask a side question — a read-only subagent answers with the latest exchange as context, without touching the main conversation |
+| `/usage` | Session token usage: requests, tokens in/out, tool calls, assistant time, and a per-model breakdown |
+| `/theme [name]` | Switch color theme — `night` (default), `paper` (light), or `ocean` (deep blue); persisted in config |
 | `/model [spec]` | Open the searchable model picker (free-only `Ctrl+F`, favorites `Ctrl+B`, pin `Ctrl+T`), or set e.g. `/model groq/openai/gpt-oss-120b`, `/model auto`, `/model mistral/mistral-small-latest` |
 | `/retry` | Retry the last prompt after an error, rate limit or cancellation |
 | `/queue` | Manage queued messages (`Alt+Q`): reorder, edit, remove while the agent runs |

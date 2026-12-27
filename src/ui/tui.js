@@ -26,7 +26,7 @@ import { clearProviderCooldowns, healthSnapshot } from '../health.js';
 import { createPainter, detectColorLevel, sanitizeTerminal, stripAnsi } from '../util/ansi.js';
 import { formatTokens, truncate, estimateTokens, parseModelSpec, maskKey } from '../util/misc.js';
 import { displayPath, expandHome } from '../paths.js';
-import { THEME, getGlyphs } from './theme.js';
+import { THEME, THEME_CHOICES, getTheme, getGlyphs } from './theme.js';
 import { buildHealthRows, renderFrame, pickerFilteredEntries, filteredSessions, lastTurnFailed, EXAMPLE_PROMPTS, computeMentionMenu } from './render.js';
 import { activeMention, expandFileMentions, listWorkspaceFiles } from '../util/mentions.js';
 import { KeyStream } from './keyboard.js';
@@ -153,6 +153,50 @@ function hydrateItems(session) {
  * role tallies and instruction-file status. `reportedTokens` (the last
  * provider-reported prompt size) wins for the headline usage when present.
  */
+/** Per-session usage totals with a per-model breakdown, for /usage. */
+export function buildUsageReport({ session = null, items = [] } = {}) {
+  const messages = Array.isArray(session?.messages) ? session.messages : [];
+  const usage = session?.usage || {};
+  const byModel = new Map();
+  let userTurns = 0;
+  let assistantMsgs = 0;
+  let toolCalls = 0;
+  for (const m of messages) {
+    if (!m || typeof m !== 'object') continue;
+    if (m.role === 'user') {
+      userTurns++;
+    } else if (m.role === 'assistant') {
+      assistantMsgs++;
+      toolCalls += Array.isArray(m.tool_calls) ? m.tool_calls.length : 0;
+      const u = m.usage || {};
+      const key = m.model || 'unknown';
+      const cur = byModel.get(key) || { model: key, requests: 0, promptTokens: 0, completionTokens: 0, totalTokens: 0 };
+      cur.requests++;
+      cur.promptTokens += u.promptTokens || 0;
+      cur.completionTokens += u.completionTokens || 0;
+      cur.totalTokens += u.totalTokens || (u.promptTokens || 0) + (u.completionTokens || 0);
+      byModel.set(key, cur);
+    }
+  }
+  let durationMs = 0;
+  for (const it of items || []) {
+    if (it?.type === 'assistant' && it.durationMs) durationMs += it.durationMs;
+  }
+  const promptTokens = usage.promptTokens || 0;
+  const completionTokens = usage.completionTokens || 0;
+  return {
+    requests: usage.requests || assistantMsgs,
+    promptTokens,
+    completionTokens,
+    totalTokens: usage.totalTokens || promptTokens + completionTokens,
+    userTurns,
+    assistantMsgs,
+    toolCalls,
+    durationMs,
+    byModel: [...byModel.values()].sort((a, b) => b.totalTokens - a.totalTokens),
+  };
+}
+
 export function buildContextReport({ cwd, mode = 'ask', modelSpec = 'auto', session = null, limit = 0, reportedTokens = 0, theme = THEME } = {}) {
   const system = buildSystemPrompt({ cwd, mode, modelSpec });
   const instructions = readProjectInstructions(cwd);
@@ -345,7 +389,7 @@ export class TuiApp {
     this.cwd = cwd;
     this.ui = ui;
     this.P = createPainter(detectColorLevel(process.stdout));
-    this.theme = THEME;
+    this.theme = getTheme(this.config?.ui?.theme) || THEME;
     const useAscii = Boolean(this.flags.ascii || config.ui?.ascii);
     this.ascii = useAscii;
     this.glyphs = getGlyphs({ ui: { ascii: useAscii } });
@@ -867,6 +911,8 @@ export class TuiApp {
       if (ov.type === 'health') return this.handleHealthKey(key);
       if (ov.type === 'keys') return this.handleKeysKey(key);
       if (ov.type === 'rewind') return this.handleRewindKey(key);
+      if (ov.type === 'theme') return this.handleThemeKey(key);
+      if (ov.type === 'usage') return this.handleUsageKey(key);
       if (ov.type === 'diff') return this.handleDiffKey(key);
       if (ov.type === 'context') return this.handleContextKey(key);
       if (ov.type === 'tasks') return this.handleTasksKey(key);
@@ -2024,6 +2070,9 @@ export class TuiApp {
       case 'rewind':
         this.openRewindOverlay();
         break;
+      case 'btw':
+        await this.handleBtwCommand(args);
+        break;
       case 'queue':
         this.openQueueOverlay();
         break;
@@ -2095,11 +2144,17 @@ export class TuiApp {
       case 'status':
         this.handleStatusInfo();
         break;
+      case 'usage':
+        this.openUsageOverlay();
+        break;
       case 'verbose':
         this.toggleVerboseAll();
         break;
       case 'think':
         this.toggleReasoningAll();
+        break;
+      case 'theme':
+        this.handleThemeCommand(args);
         break;
       case 'copy':
         this.copyLastAnswer();
@@ -2783,6 +2838,89 @@ export class TuiApp {
     this.requestRender();
   }
 
+  applyTheme(name, { silent = false } = {}) {
+    const wanted = String(name || '').trim().toLowerCase();
+    const theme = getTheme(wanted);
+    if (!theme) {
+      if (!silent) this.toast(`Unknown theme "${truncate(wanted, 24)}" — try night, paper or ocean.`, 'warn', 3000);
+      return false;
+    }
+    this.theme = theme;
+    this.config.ui = { ...(this.config.ui || {}), theme: wanted };
+    try {
+      saveConfig(this.config);
+    } catch (err) {
+      if (!silent) this.toast('Could not save theme: ' + err.message, 'warn', 3000);
+    }
+    this.state.config = this.config;
+    const choice = THEME_CHOICES.find((c) => c.id === wanted);
+    if (!silent) this.toast(`Theme: ${choice?.label || wanted}`, 'success', 2000);
+    this.requestRender();
+    return true;
+  }
+
+  handleThemeCommand(args) {
+    const name = args.trim();
+    if (!name) {
+      const current = getTheme(this.config?.ui?.theme) ? String(this.config.ui.theme).toLowerCase() : 'night';
+      this.state.overlay = {
+        type: 'theme',
+        rows: THEME_CHOICES.map((c) => ({ ...c })),
+        index: Math.max(0, THEME_CHOICES.findIndex((c) => c.id === current)),
+        current,
+      };
+      this.requestRender();
+      return;
+    }
+    this.applyTheme(name);
+  }
+
+  handleThemeKey(key) {
+    const ov = this.state.overlay;
+    if (!ov || ov.type !== 'theme') return;
+    const k = key.name;
+    const rows = ov.rows || [];
+    const clamp = () => { ov.index = Math.max(0, Math.min(Math.max(0, rows.length - 1), ov.index || 0)); };
+    if (k === 'escape' || k === 'ctrl-c' || (k === 'text' && key.text.trim().toLowerCase() === 'q')) {
+      this.state.overlay = null;
+      this.requestRender();
+      return;
+    }
+    if (k === 'up' || k === 'wheel-up' || k === 'history-prev') { ov.index = (ov.index || 0) - 1; clamp(); }
+    else if (k === 'down' || k === 'wheel-down' || k === 'history-next') { ov.index = (ov.index || 0) + 1; clamp(); }
+    else if (k === 'enter') {
+      const row = rows[Math.max(0, Math.min(rows.length - 1, ov.index || 0))];
+      this.state.overlay = null;
+      if (row) this.applyTheme(row.id);
+      return;
+    } else return;
+    this.requestRender();
+  }
+
+  openUsageOverlay() {
+    this.state.overlay = {
+      type: 'usage',
+      report: buildUsageReport({ session: this.session, items: this.state.items }),
+    };
+    this.requestRender();
+  }
+
+  handleUsageKey(key) {
+    const ov = this.state.overlay;
+    if (!ov || ov.type !== 'usage') return;
+    const k = key.name;
+    if (k === 'escape' || k === 'ctrl-c' || (k === 'text' && key.text.trim().toLowerCase() === 'q')) {
+      this.state.overlay = null;
+      this.requestRender();
+      return;
+    }
+    if (k === 'text' && key.text === 'r') {
+      ov.report = buildUsageReport({ session: this.session, items: this.state.items });
+      this.toast('Usage refreshed', 'info', 1200);
+      this.requestRender();
+    }
+  }
+
   async handleKeysCommand(args) {
     const parts = args.trim().split(/\s+/).filter(Boolean);
     const providers = getProviders(this.config).filter((p) => !p.invalid);
@@ -2873,6 +3011,99 @@ export class TuiApp {
       this.toast(err.message || String(err), 'error', 3600);
       return false;
     }
+  }
+
+  /**
+   * /btw <question>: a read-only side agent answers in a throwaway session
+   * (seeded with a digest of the latest exchange for context) without
+   * touching the main conversation history.
+   */
+  async handleBtwCommand(args) {
+    const st = this.state;
+    const question = args.trim();
+    if (!question) {
+      this.toast('Usage: /btw <question>', 'warn', 2400);
+      return;
+    }
+    if (st.running || st.compacting) {
+      this.toast('Agent is busy — wait for the current run to finish.', 'warn', 2800);
+      return;
+    }
+    st.items.push({ type: 'notice', level: 'info', text: `Side question: ${truncate(question, 120)}` });
+    const item = {
+      type: 'assistant', id: `side-${Date.now().toString(36)}`, text: '', reasoning: '',
+      streaming: true, hasToolCalls: false, model: st.modelSpec, side: true, startedAt: Date.now(),
+    };
+    st.items.push(item);
+    const ac = new AbortController();
+    st.runAbort = ac;
+    st.running = true;
+    st.scroll = 0;
+    this.requestRender();
+    try {
+      const res = await this._runSideAgent({ question, onText: (t) => { item.text = t; this.requestRender(); } });
+      if (this.disposed) return;
+      item.text = res?.text || item.text || '';
+      item.usage = res?.usage || null;
+      if (res?.spec) item.model = res.spec;
+      if (!res?.ok && !item.text) {
+        const idx = st.items.indexOf(item);
+        if (idx >= 0) st.items.splice(idx, 1);
+        st.items.push({ type: 'notice', level: 'error', text: 'Side question failed or was cancelled.' });
+      }
+    } catch (err) {
+      if (!this.disposed) {
+        const idx = st.items.indexOf(item);
+        if (idx >= 0) st.items.splice(idx, 1);
+        st.items.push({ type: 'notice', level: 'error', text: `Side question failed: ${sanitizeTerminal(err?.message || String(err))}` });
+      }
+    } finally {
+      item.streaming = false;
+      if (!this.disposed) {
+        st.running = false;
+        st.runAbort = null;
+        this.drainQueue();
+        this.requestRender();
+      }
+    }
+  }
+
+  async _runSideAgent({ question, onText = () => {} }) {
+    const st = this.state;
+    const items = st.items || [];
+    const lastUser = [...items].reverse().find((i) => i.type === 'user');
+    const lastAsst = [...items].reverse().find((i) => i.type === 'assistant' && !i.side);
+    const digest = [
+      lastUser ? `User asked: ${truncate(String(lastUser.text || ''), 600)}` : '',
+      lastAsst ? `Assistant replied: ${truncate(String(lastAsst.text || ''), 1200)}` : '',
+    ].filter(Boolean).join('\n');
+    const prompt = `Answer this side question directly and briefly. You may use the read-only tools to check facts; do not modify anything.\n\nQuestion: ${question}${digest ? `\n\nRecent conversation (for reference only):\n${digest}` : ''}`;
+    const session = newSession({ cwd: this.cwd, model: st.modelSpec, mode: st.mode });
+    let text = '';
+    const res = await runAgent({
+      prompt,
+      session,
+      store: null,
+      config: this.config,
+      permissions: this.permissions,
+      workspace: this.cwd,
+      emit: (ev) => {
+        if (ev?.type === 'text_delta' && ev.delta) {
+          text += ev.delta;
+          onText(text);
+        }
+      },
+      signal: st.runAbort?.signal,
+      modelSpec: st.modelSpec,
+      catalog: st.catalog || null,
+      maxSteps: 8,
+      allowedTools: ['read_file', 'list_dir', 'glob', 'grep'],
+    });
+    if (!text) {
+      const last = [...session.messages].reverse().find((m) => m.role === 'assistant');
+      text = String(last?.content || '');
+    }
+    return { text, ok: res?.ok !== false, usage: res?.usage || null, spec: res?.spec || null };
   }
 
   handleExport(args) {
