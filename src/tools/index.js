@@ -174,7 +174,24 @@ export async function executeTool(name, args, ctx) {
   try {
     const res = await tool.execute(args, ctx);
     if (typeof res === 'string') return { ok: true, content: res, meta: {}, isError: false };
-    return { ok: true, content: res.output, meta: res.meta || {}, isError: false };
+    const isError = Boolean(res.isError);
+    const meta = res.meta || {};
+    let content = res.output || '';
+    // The model only receives tool content, not the result object's flags.
+    // Make nonzero exits, timeouts and start failures explicit to the model.
+    if (isError && !/^Error:/.test(content)) {
+      const reason = meta.failedToStart
+        ? 'command could not be started'
+        : meta.timedOut
+          ? 'command timed out'
+          : meta.aborted
+            ? 'command was cancelled'
+            : meta.exitCode != null
+              ? `command exited with code ${meta.exitCode}`
+              : 'tool failed';
+      content = `Error: ${reason}.\n${content}`;
+    }
+    return { ok: !isError, content, meta, isError };
   } catch (err) {
     if (err instanceof ToolError) return { ok: false, content: `Error: ${err.message}`, isError: true };
     if (err?.name === 'AbortError' || err?.code === 'aborted' || ctx.signal?.aborted) {

@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { VERSION } from '../version.js';
 import { loadConfig } from '../config.js';
-import { authFilePermissions, getCredential, providerConfigured } from '../auth.js';
+import { authFilePermissions, getCredential, getCredentials, providerConfigured, recordCredentialFailure, recordCredentialSuccess } from '../auth.js';
 import { configDir, configFile, dataDir } from '../paths.js';
 import { getProviders } from '../providers/registry.js';
 import { validateCredential, streamChat } from '../providers/client.js';
@@ -73,7 +73,7 @@ export async function runChecks({ deep = false } = {}) {
     const deepCatalog = deep ? await getCatalog(config, { refresh: false }) : null;
     const results = await Promise.all(
       providers.map(async (provider) => {
-        const credential = getCredential(provider);
+        let credential = getCredential(provider);
         const configured = providerConfigured(provider);
         const base = { provider: provider.id };
         if (provider.local) {
@@ -84,19 +84,40 @@ export async function runChecks({ deep = false } = {}) {
         if (provider.requiresKey && !configured) {
           return { ...base, status: 'info', detail: `not connected · ${provider.tierLabel}${provider.keysUrl ? ' · ' + provider.keysUrl : ''}`, hint: `Connect with \`lemurix login ${provider.id}\`.` };
         }
-        const v = await validateCredential(provider, credential, { timeoutMs: 10_000 });
-        const src = credential.source === 'stored' ? 'stored key' : credential.envVar ? `env ${credential.envVar}` : 'no key';
+        // Validate every stored/env key so a bad key hiding behind a good
+        // one (or vice versa) is visible. Labels only — never key material.
+        const credentials = getCredentials(provider);
+        const keyLabel = (c) => (c.envVar ? `env ${c.envVar}` : c.keyCount > 1 ? `key ${c.keyIndex}${c.label ? ` (${c.label})` : ''}` : 'stored key');
+        const keyResults = [];
+        for (const cred of credentials) {
+          const rv = await validateCredential(provider, cred, { timeoutMs: 10_000 });
+          if (rv.ok) recordCredentialSuccess(provider, cred);
+          else if (rv.code === 'auth_error' || rv.code === 'rate_limited') recordCredentialFailure(provider, cred, { code: rv.code });
+          keyResults.push({ cred, v: rv });
+        }
+        const okResults = keyResults.filter((r) => r.v.ok);
+        const first = okResults[0] || keyResults[0];
+        const v = first?.v || { ok: false, code: 'config_error', error: 'no usable key' };
+        credential = first?.cred || credential;
+        const multi = credentials.length > 1;
+        const src = multi ? `${keyLabel(credential)} (${okResults.length}/${credentials.length} keys valid)` : keyLabel(credential);
+        const keyFailures = keyResults
+          .filter((r) => !r.v.ok)
+          .map((r) => `${keyLabel(r.cred)}: ${truncate(String(r.v.error || r.v.code || 'failed'), 80)}`)
+          .join('; ');
+        const okStatus = okResults.length === keyResults.length ? 'ok' : 'warn';
+        const badKeysHint = multi && keyFailures ? `Bad keys: ${keyFailures}. Manage them with \`lemurix keys ${provider.id}\`.` : '';
         if (v.ok) {
           const apiNote = provider.id === 'mistral' ? ' · API usage needs credits/plan' : '';
           const baseDetail = `connected via ${src} · ${v.modelCount} model${v.modelCount === 1 ? '' : 's'} · ${Math.round(v.latencyMs)}ms${apiNote}`;
-          if (!deep) return { ...base, status: 'ok', detail: baseDetail };
+          if (!deep) return { ...base, status: okStatus, detail: baseDetail, hint: badKeysHint || undefined };
           // Deep probe: one tiny real chat completion using the configured
           // model (when it belongs to this provider) or the recommended model.
           const models = deepCatalog?.byProvider?.[provider.id]?.models || [];
           let pickId = null;
           if (config.model && config.model !== 'auto' && config.model.startsWith(`${provider.id}/`)) pickId = config.model.slice(provider.id.length + 1);
           if (!pickId) pickId = (models.find((m) => m.recommended) || models[0])?.id || null;
-          if (!pickId) return { ...base, status: 'ok', detail: `${baseDetail} · deep chat skipped (no model in catalog)` };
+          if (!pickId) return { ...base, status: okStatus, detail: `${baseDetail} · deep chat skipped (no model in catalog)`, hint: badKeysHint || undefined };
           const spec = `${provider.id}/${pickId}`;
           const t0 = Date.now();
           try {
@@ -111,9 +132,11 @@ export async function runChecks({ deep = false } = {}) {
             });
             const ms = Date.now() - t0;
             recordModelSuccess(spec, { latencyMs: ms });
-            return { ...base, status: 'ok', detail: `${baseDetail} · deep chat OK (${pickId}, ${ms}ms)` };
+            recordCredentialSuccess(provider, credential);
+            return { ...base, status: okStatus, detail: `${baseDetail} · deep chat OK (${pickId}, ${ms}ms)`, hint: badKeysHint || undefined };
           } catch (err) {
             recordModelFailure(spec, err);
+            recordCredentialFailure(provider, credential, err);
             const reason = truncate(err?.message || String(err), 150);
             const status = ['rate_limited', 'tier_not_allowed', 'payment_required', 'oauth_timeout'].includes(err?.code) ? 'warn' : 'fail';
             return {

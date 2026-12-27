@@ -1,5 +1,5 @@
 import { loadConfig } from '../config.js';
-import { getCredential, providerConfigured } from '../auth.js';
+import { getCredential, getCredentials, listStoredCredentials, providerConfigured } from '../auth.js';
 import { getProviders } from '../providers/registry.js';
 import { getCatalog } from '../providers/catalog.js';
 import { THEME, providerColor, tierColor } from '../ui/theme.js';
@@ -8,15 +8,24 @@ import { withSpinner } from './util.js';
 
 export function providerState(provider, res) {
   const cred = getCredential(provider);
+  const credentials = getCredentials(provider);
+  const stored = listStoredCredentials(provider);
   const configured = providerConfigured(provider);
+  const keyInfo = {
+    credential,
+    credentialCount: credentials.length,
+    storedKeyCount: stored.length,
+    activeKeyId: cred.credentialId || null,
+    activeKeyLabel: cred.label || null,
+  };
   if (provider.local) {
     const online = res?.models?.length > 0 && res?.source !== 'offline';
-    return { state: online ? 'connected' : 'offline', credential: cred, sourceLabel: online ? (res.source === 'live' ? 'local server' : 'local server (cached)') : 'not running' };
+    return { state: online ? 'connected' : 'offline', ...keyInfo, sourceLabel: online ? (res.source === 'live' ? 'local server' : 'local server (cached)') : 'not running' };
   }
-  if (!configured) return { state: 'unconfigured', credential: cred, sourceLabel: 'not connected' };
-  if (!provider.requiresKey) return { state: 'connected', credential: cred, sourceLabel: 'no key needed' };
-  const src = cred.source === 'stored' ? 'stored key' : `env ${cred.envVar}`;
-  return { state: 'connected', credential: cred, sourceLabel: src };
+  if (!configured) return { state: 'unconfigured', ...keyInfo, sourceLabel: 'not connected' };
+  if (!provider.requiresKey) return { state: 'connected', ...keyInfo, sourceLabel: 'no key needed' };
+  const src = cred.source === 'stored' ? `stored key${stored.length > 1 ? ` (${stored.length} stored)` : ''}` : `env ${cred.envVar}`;
+  return { state: 'connected', ...keyInfo, sourceLabel: src };
 }
 
 export async function cmdProviders(parsed, ui) {
@@ -42,6 +51,10 @@ export async function cmdProviders(parsed, ui) {
           state: r.state,
           configured: providerConfigured(r.provider),
           credentialSource: r.credential.source,
+          credentialCount: r.credentialCount,
+          storedKeyCount: r.storedKeyCount,
+          activeKeyId: r.activeKeyId,
+          activeKeyLabel: r.activeKeyLabel,
           baseUrl: r.provider.baseUrl,
           models: { count: r.res.models?.length || 0, source: r.res.source, error: r.res.error || null },
           keysUrl: r.provider.keysUrl || null,

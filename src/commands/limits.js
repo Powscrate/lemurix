@@ -1,5 +1,5 @@
 import { loadConfig } from '../config.js';
-import { getCredential, providerConfigured } from '../auth.js';
+import { getCredentials, providerConfigured } from '../auth.js';
 import { getProvider, getProviders, resolveBaseUrl } from '../providers/registry.js';
 import { fetchOpenRouterKeyInfo } from '../providers/client.js';
 import { THEME } from '../ui/theme.js';
@@ -46,38 +46,76 @@ export async function cmdLimits(parsed, ui) {
   const config = loadConfig();
   const provider = getProvider('openrouter', config) || getProviders(config).find((p) => p.id === 'openrouter');
   if (!provider) throw new CliError('OpenRouter is disabled in your config.');
-  const credential = getCredential(provider);
-  if (!providerConfigured(provider) || !credential.key) {
+  const credentials = getCredentials(provider).filter((credential) => credential.key);
+  if (!providerConfigured(provider) || !credentials.length) {
     throw new CliError('OpenRouter is not connected. Run `lemurix login openrouter` first.', 2);
   }
-  let info;
-  try {
-    info = await withSpinner(ui, 'Fetching OpenRouter limits', () => fetchOpenRouterKeyInfo(credential, { baseUrl: resolveBaseUrl(provider, credential) }));
-  } catch (err) {
-    throw new CliError(`Could not fetch OpenRouter limits: ${err.message}`);
+
+  const attempts = [];
+  for (const credential of credentials) {
+    try {
+      const info = await withSpinner(ui, `Fetching OpenRouter limits for ${credential.label || credential.credentialId}`, () =>
+        fetchOpenRouterKeyInfo(credential, { baseUrl: resolveBaseUrl(provider, credential) }),
+      );
+      attempts.push({ credential, info });
+    } catch (err) {
+      attempts.push({ credential, error: err });
+    }
   }
+  const successful = attempts.filter((attempt) => attempt.info);
+  if (!successful.length) {
+    const detail = attempts.map((attempt) => `${attempt.credential.label || attempt.credential.credentialId}: ${attempt.error?.message || 'unknown error'}`).join('; ');
+    throw new CliError(`Could not fetch OpenRouter limits: ${detail}`);
+  }
+
   if (parsed.flags.json) {
-    ui.out(JSON.stringify({ provider: 'openrouter', ...info }, null, 2));
+    if (attempts.length === 1 && attempts[0].info) {
+      const { credential, info } = attempts[0];
+      ui.out(JSON.stringify({ provider: 'openrouter', credential: { id: credential.credentialId, label: credential.label }, ...info }, null, 2));
+    } else {
+      ui.out(
+        JSON.stringify(
+          {
+            provider: 'openrouter',
+            credentials: attempts.map((attempt) => ({
+              credential: { id: attempt.credential.credentialId, label: attempt.credential.label },
+              ...(attempt.info ? attempt.info : { error: attempt.error?.message || 'unknown error' }),
+            })),
+          },
+          null,
+          2,
+        ),
+      );
+    }
     return;
   }
+
   ui.out('');
   ui.out('  ' + ui.gradient('OpenRouter limits', { span: 20 }) + P.fg(THEME.textFaint, '  ·  live from /api/v1/key'));
   ui.out('');
-  for (const line of formatOpenRouterLimits(info)) {
-    const idx = line.indexOf(':');
-    const label = idx > 0 ? line.slice(0, idx + 1) : '';
-    const value = idx > 0 ? line.slice(idx + 1) : line;
-    const reached = /LIMIT REACHED/.test(line);
-    for (const row of wraps((label ? P.fg(THEME.textDim, label) : '') + P.fg(reached ? THEME.yellow : THEME.text, value), Math.min(ui.width() - 4, 100))) {
-      ui.out('  ' + row);
+  for (const attempt of attempts) {
+    const name = attempt.credential.label || attempt.credential.credentialId;
+    if (!attempt.info) {
+      ui.out('  ' + P.fg(THEME.yellow, `! ${name}: ${attempt.error?.message || 'could not fetch limits'}`));
+      continue;
     }
-  }
-  const warning = openRouterLimitsWarning(info);
-  if (warning) {
+    if (attempts.length > 1) ui.out('  ' + P.fg(THEME.text, `${name} (${attempt.credential.credentialId})`));
+    for (const line of formatOpenRouterLimits(attempt.info)) {
+      const idx = line.indexOf(':');
+      const label = idx > 0 ? line.slice(0, idx + 1) : '';
+      const value = idx > 0 ? line.slice(idx + 1) : line;
+      const reached = /LIMIT REACHED/.test(line);
+      for (const row of wraps((label ? P.fg(THEME.textDim, label) : '') + P.fg(reached ? THEME.yellow : THEME.text, value), Math.min(ui.width() - 4, 100))) {
+        ui.out('  ' + row);
+      }
+    }
+    const warning = openRouterLimitsWarning(attempt.info);
+    if (warning) {
+      ui.out('');
+      for (const row of wraps(P.fg(THEME.yellow, warning), Math.min(ui.width() - 4, 100))) ui.out('  ' + P.fg(THEME.yellow, '! ') + row);
+    }
     ui.out('');
-    for (const row of wraps(P.fg(THEME.yellow, warning), Math.min(ui.width() - 4, 100))) ui.out('  ' + P.fg(THEME.yellow, '! ') + row);
   }
-  ui.out('');
   ui.out('  ' + P.fg(THEME.textFaint, 'Only OpenRouter exposes live quota info via API; other providers show usage in their dashboards.'));
   ui.out('');
 }

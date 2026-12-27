@@ -4,7 +4,7 @@ import { saveConfig, effectiveMode } from '../config.js';
 import { getProviders, getProvider, resolveBaseUrl } from '../providers/registry.js';
 import { getCatalog, modelsForProvider } from '../providers/catalog.js';
 import { modelSupportsTools } from '../providers/registry.js';
-import { getCredential, providerConfigured, removeStoredCredential, setStoredCredential } from '../auth.js';
+import { addStoredCredential, getCredential, getCredentials, listStoredCredentials, providerConfigured, removeStoredCredential, setActiveCredential } from '../auth.js';
 import { validateCredential, streamChat, fetchOpenRouterKeyInfo } from '../providers/client.js';
 import { openRouterOAuth } from '../providers/oauth.js';
 import { formatOpenRouterLimits, openRouterLimitsWarning } from '../commands/limits.js';
@@ -14,7 +14,7 @@ import { PermissionManager, MODE_INFO, MODES, nextMode, normalizeMode } from '..
 import { SessionStore, newSession, sessionToMarkdown } from '../session.js';
 import { healthSnapshot } from '../health.js';
 import { createPainter, detectColorLevel, sanitizeTerminal } from '../util/ansi.js';
-import { formatTokens, truncate, estimateTokens, parseModelSpec } from '../util/misc.js';
+import { formatTokens, truncate, estimateTokens, parseModelSpec, maskKey } from '../util/misc.js';
 import { displayPath, expandHome } from '../paths.js';
 import { THEME, getGlyphs } from './theme.js';
 import { renderFrame, pickerFilteredEntries, filteredSessions } from './render.js';
@@ -92,6 +92,8 @@ function hydrateItems(session) {
         streaming: false,
         model: m.model || '',
         routedModel: m.routedModel || null,
+        credentialId: m.credentialId || null,
+        keyLabel: m.keyLabel || null,
         durationMs: m.durationMs,
         usage: m.usage,
         hasToolCalls: tcs.length > 0,
@@ -109,8 +111,8 @@ function hydrateItems(session) {
       }
       const name = m.name || tc?.function?.name || 'tool';
       const content = String(m.content ?? '');
-      const isErr = content.startsWith('Error:');
-      const denied = isErr && /Permission denied|blocked by Lemurix|Plan mode is read-only|not connected|No interactive approver/.test(content);
+      const isErr = Boolean(m.isError) || content.startsWith('Error:');
+      const denied = Boolean(m.denied) || (isErr && /Permission denied|blocked by Lemurix|Plan mode is read-only|not connected|No interactive approver/.test(content));
       items.push({
         type: 'tool',
         id: m.tool_call_id,
@@ -235,14 +237,14 @@ export class TuiApp {
     this._resolveDone = null;
 
     const modelSpec = (typeof this.flags.model === 'string' && this.flags.model) || config.model || 'auto';
-    const mode = normalizeMode(
-      effectiveMode(config, {
-        mode: typeof this.flags.mode === 'string' ? this.flags.mode : undefined,
-        auto: this.flags.auto,
-        ask: this.flags.ask,
-        plan: this.flags.plan,
-      }),
-    );
+    const requestedMode = effectiveMode(config, {
+      mode: typeof this.flags.mode === 'string' ? this.flags.mode : undefined,
+      auto: this.flags.auto,
+      ask: this.flags.ask,
+      plan: this.flags.plan,
+    });
+    if (!MODES.includes(requestedMode)) throw new CliError(`Invalid mode "${requestedMode}" in config. Use: ask, auto, plan.`, 2);
+    const mode = normalizeMode(requestedMode);
 
     let session = null;
     let pendingToast = null;
@@ -1059,6 +1061,9 @@ export class TuiApp {
       case 'logout':
         await this.handleLogoutCommand(args);
         break;
+      case 'keys':
+        await this.handleKeysCommand(args);
+        break;
       case 'mode':
         this.handleModeCommand(args);
         break;
@@ -1427,7 +1432,7 @@ export class TuiApp {
     if (v.ok || !['auth_error', 'config_error'].includes(v.code)) {
       // Success, or a non-auth issue (offline, no credits, rate limit): save and tell the user.
       try {
-        setStoredCredential(provider.id, { key, ...(accountId ? { accountId } : {}) });
+        addStoredCredential(provider.id, { key, ...(accountId ? { accountId } : {}) });
       } catch (err) {
         ov.error = 'Could not save credentials: ' + err.message;
         this.requestRender();
@@ -1541,27 +1546,78 @@ export class TuiApp {
   }
 
   async handleLogoutCommand(args) {
-    const a = args.trim();
+    const [providerArg, selector = null] = args.trim().split(/\s+/, 2);
     const providers = getProviders(this.config).filter((p) => !p.invalid);
-    if (!a) {
-      const stored = providers.filter((p) => getCredential(p).source === 'stored').map((p) => p.id);
-      this.toast(stored.length ? `Stored keys: ${stored.join(', ')} — use /logout <provider>` : 'No stored keys. (Environment variables are not managed here.)', 'info', 4000);
+    if (!providerArg) {
+      const stored = providers.filter((p) => listStoredCredentials(p).length > 0).map((p) => p.id);
+      this.toast(stored.length ? `Stored keys: ${stored.join(', ')} — use /logout <provider> [key-id-or-label]` : 'No stored keys. (Environment variables are not managed here.)', 'info', 4000);
       return;
     }
-    const provider = findProvider(providers, a);
+    const provider = findProvider(providers, providerArg);
     if (!provider) {
-      this.toast(`Unknown provider "${truncate(a, 24)}"`, 'warn', 2400);
+      this.toast(`Unknown provider "${truncate(providerArg, 24)}"`, 'warn', 2400);
       return;
     }
-    const had = removeStoredCredential(provider.id);
+    const had = removeStoredCredential(provider.id, selector);
     const remaining = getCredential(provider);
     await this.refreshProviderModels(provider, { refresh: false });
     if (this.disposed) return;
     if (had) {
-      this.toast(`Removed stored key for ${provider.name}${remaining.source.startsWith('env:') ? ` · ${remaining.envVar} is still set` : ''}`, 'success', 3600);
+      this.toast(`Removed ${selector ? 'selected stored key' : 'all stored keys'} for ${provider.name}${remaining.source.startsWith('env:') ? ` · ${remaining.envVar} is still set` : ''}`, 'success', 3600);
     } else {
-      this.toast(`No stored key for ${provider.name}`, 'info', 2400);
+      this.toast(`No stored key${selector ? ' matching that selector' : ''} for ${provider.name}`, 'info', 2400);
     }
+  }
+
+  async handleKeysCommand(args) {
+    const parts = args.trim().split(/\s+/).filter(Boolean);
+    const providers = getProviders(this.config).filter((p) => !p.invalid);
+    if (!parts.length) {
+      const lines = providers.filter((p) => listStoredCredentials(p).length || getCredentials(p).some((c) => c.source.startsWith('env:'))).map((p) => {
+        const stored = listStoredCredentials(p);
+        const active = getCredential(p);
+        return `${p.id}: ${stored.length} stored key${stored.length === 1 ? '' : 's'}${active.source === 'stored' ? ` · active ${active.label}` : active.source.startsWith('env:') ? ` · ${active.envVar}` : ''}`;
+      });
+      this.state.items.push({ type: 'notice', level: 'info', text: lines.length ? ['Credentials (masked):', ...lines, '', 'Use /keys <provider> to list; /keys <provider> use <id> to activate.'].join('\n') : 'No stored or environment credentials.' });
+      this.requestRender();
+      return;
+    }
+    const provider = findProvider(providers, parts[0]);
+    if (!provider) {
+      this.toast(`Unknown provider "${truncate(parts[0], 24)}"`, 'warn', 2400);
+      return;
+    }
+    const action = parts[1] || 'list';
+    const selector = parts[2] || null;
+    if (action === 'list') {
+      const stored = listStoredCredentials(provider);
+      const env = getCredentials(provider).filter((c) => c.source.startsWith('env:'));
+      const lines = [
+        `${provider.name} credentials (never show raw keys):`,
+        ...stored.map((entry) => `${entry.active ? '*' : '-'} ${entry.label} [${entry.id}] ${entry.maskedKey}${entry.accountId ? ` · account ${entry.accountId}` : ''}`),
+        ...env.map((entry) => `- ${entry.label} [${entry.credentialId}] ${maskKey(entry.key)} · environment`),
+      ];
+      this.state.items.push({ type: 'notice', level: 'info', text: lines.join('\n') });
+      this.requestRender();
+      return;
+    }
+    if (action === 'use' && selector) {
+      try {
+        const entry = setActiveCredential(provider.id, selector);
+        await this.refreshProviderModels(provider, { refresh: false });
+        this.toast(`Active ${provider.name} key: ${entry.label}`, 'success', 2600);
+      } catch (err) {
+        this.toast(err.message || String(err), 'warn', 3200);
+      }
+      return;
+    }
+    if ((action === 'rm' || action === 'remove') && selector) {
+      const removed = removeStoredCredential(provider.id, selector);
+      await this.refreshProviderModels(provider, { refresh: false });
+      this.toast(removed ? `Removed stored key from ${provider.name}` : `No stored key matching that selector for ${provider.name}`, removed ? 'success' : 'info', 2600);
+      return;
+    }
+    this.toast('Usage: /keys <provider> [list|use <id-or-label>|rm <id-or-label>]; /login <provider> adds a key.', 'warn', 4200);
   }
 
   newSessionAction() {
@@ -1743,6 +1799,14 @@ export class TuiApp {
       `Session: ${s?.id || '—'} · ${sanitizeTerminal(s?.title || 'New session')}`,
       `Workspace: ${this.cwd}`,
       `Model: ${st.modelSpec}${st.lastUsedSpec ? ` (last used ${st.lastUsedSpec})` : ''}`,
+      ...(() => {
+        const provider = st.lastUsedSpec ? getProvider(st.lastUsedSpec.split('/')[0], this.config) : null;
+        if (!provider) return [];
+        const credentials = getCredentials(provider);
+        if (credentials.length < 2) return [];
+        const active = getCredential(provider);
+        return [`Credentials: ${credentials.length} keys · active ${active.label || active.credentialId} (automatic rotation)`];
+      })(),
       `Mode: ${MODE_INFO[st.mode].label} — ${MODE_INFO[st.mode].description}`,
       `Access: ${[this.cwd, ...this.permissions.extraRoots].map((r) => displayPath(r)).join(' · ')}`,
       `Context: ~${formatTokens(st.context.tokens)} / ${formatTokens(st.context.limit)} tokens`,
@@ -2406,6 +2470,8 @@ export class TuiApp {
           reasoning: '',
           streaming: true,
           model: ev.spec,
+          credentialId: ev.credentialId || null,
+          keyLabel: ev.keyLabel || null,
           startedAt: Date.now(),
           phase: 'thinking',
           hasToolCalls: false,
@@ -2432,7 +2498,15 @@ export class TuiApp {
         break;
       }
       case 'request_reset': {
-        st.items = st.items.filter((it) => !(it.type === 'assistant' && it.id === st.currentStreamId && it.streaming));
+        const current = st.items.find((it) => it.type === 'assistant' && it.id === st.currentStreamId && it.streaming);
+        if (current && ev.reason !== 'Cancelled' && (current.text || current.reasoning)) {
+          // Never duplicate or hide partial output when a stream fails. The
+          // turn can still be retried from the final user message.
+          current.streaming = false;
+          current.error = true;
+        } else {
+          st.items = st.items.filter((it) => !(it.type === 'assistant' && it.id === st.currentStreamId && it.streaming));
+        }
         st.currentStreamId = null;
         st.activeSpec = null;
         this.requestRender();
@@ -2444,6 +2518,8 @@ export class TuiApp {
           it.durationMs = ev.durationMs;
           it.usage = ev.usage;
           it.routedModel = ev.resolvedModel || null;
+          it.credentialId = ev.credentialId || it.credentialId || null;
+          it.keyLabel = ev.keyLabel || it.keyLabel || null;
         }
         this.requestRender();
         break;
@@ -2460,6 +2536,8 @@ export class TuiApp {
         it.streaming = false;
         it.model = msg.model || it.model;
         it.routedModel = msg.routedModel || null;
+        it.credentialId = msg.credentialId || it.credentialId || null;
+        it.keyLabel = msg.keyLabel || it.keyLabel || null;
         it.durationMs = msg.durationMs || it.durationMs;
         it.usage = msg.usage || it.usage;
         it.hasToolCalls = Boolean(msg.tool_calls?.length);

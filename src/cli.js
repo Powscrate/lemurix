@@ -10,7 +10,7 @@ import { SessionError } from './session.js';
 import { AuthError } from './auth.js';
 import { MODES } from './permissions.js';
 
-const SUBCOMMANDS = new Set(['run', 'chat', 'tui', 'resume', 'models', 'providers', 'login', 'logout', 'config', 'sessions', 'doctor', 'limits', 'help', 'version']);
+const SUBCOMMANDS = new Set(['run', 'chat', 'tui', 'resume', 'models', 'providers', 'login', 'logout', 'keys', 'config', 'sessions', 'doctor', 'limits', 'help', 'version']);
 const VALUE_FLAGS = {
   model: 'model',
   mode: 'mode',
@@ -18,6 +18,8 @@ const VALUE_FLAGS = {
   session: 'session',
   provider: 'provider',
   key: 'key',
+  id: 'id',
+  label: 'label',
   'account-id': 'accountId',
   'max-steps': 'maxSteps',
   temperature: 'temperature',
@@ -125,8 +127,9 @@ function helpText(ui) {
   row(`${BIN_NAME} run [prompt...]`, 'Same as above; supports --json for NDJSON events');
   row(`${BIN_NAME} models [--free] [--all]`, 'List models; --free shows only genuinely free models; refreshes live');
   row(`${BIN_NAME} providers`, 'Show providers, status, free notes and signup links');
-  row(`${BIN_NAME} login [provider]`, 'Connect a provider (hidden key prompt; validates the key)');
-  row(`${BIN_NAME} logout <provider>`, 'Remove a stored key');
+  row(`${BIN_NAME} login [provider]`, 'Connect a provider or add another key (validates the key)');
+  row(`${BIN_NAME} keys <provider> [list|use|rm|add]`, 'Manage masked provider credentials and active key');
+  row(`${BIN_NAME} logout <provider> [key]`, 'Remove one stored key, or all keys for the provider');
   row(`${BIN_NAME} config [list|get|set|path]`, 'View or change settings (e.g. mode, model, autoOrder)');
   row(`${BIN_NAME} sessions [list|show|rm]`, 'List, inspect or delete saved sessions');
   row(`${BIN_NAME} doctor [--deep]`, 'Diagnose setup and keys; --deep sends a tiny live chat probe per provider');
@@ -180,6 +183,10 @@ async function dispatch(parsed, ui) {
     ui.out(helpText(ui));
     return;
   }
+  // Reject an invalid mode before touching the workspace, catalogs, or network.
+  if (flags.mode !== undefined && flags.mode !== true && !MODES.includes(String(flags.mode))) {
+    throw new CliError(`Invalid --mode "${flags.mode}". Use: ask, auto, plan.`, 2);
+  }
   switch (parsed.command) {
     case 'login': {
       const { cmdLogin } = await import('./commands/login.js');
@@ -189,6 +196,11 @@ async function dispatch(parsed, ui) {
     case 'logout': {
       const { cmdLogout } = await import('./commands/login.js');
       await cmdLogout(parsed, ui);
+      return;
+    }
+    case 'keys': {
+      const { cmdKeys } = await import('./commands/keys.js');
+      await cmdKeys(parsed, ui);
       return;
     }
     case 'models': {

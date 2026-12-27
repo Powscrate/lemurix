@@ -1,6 +1,6 @@
 import { loadConfig } from '../config.js';
 import { getProviders, resolveBaseUrl } from '../providers/registry.js';
-import { getCredential, providerConfigured, removeStoredCredential, setStoredCredential } from '../auth.js';
+import { addStoredCredential, getCredential, listStoredCredentials, providerConfigured, removeStoredCredential } from '../auth.js';
 import { validateCredential } from '../providers/client.js';
 import { THEME, tierColor } from '../ui/theme.js';
 import { renderBox, wraps } from '../ui/log.js';
@@ -102,7 +102,7 @@ export async function cmdLogin(parsed, ui) {
         if (err instanceof CliError) throw err;
         throw new CliError(`OpenRouter browser sign-in failed: ${err.message}`);
       }
-      setStoredCredential(provider.id, { key });
+      addStoredCredential(provider.id, { key, label: parsed.flags.label || 'OpenRouter key' });
       const validation = await withSpinner(ui, 'Checking your OpenRouter key', () => validateCredential(provider, { key, accountId: '' }));
       ui.out('');
       ui.out(P.fg(THEME.green, `  ${ui.glyphs.check} Signed in to OpenRouter`) + P.fg(THEME.textDim, ' — key stored locally with 0600 permissions.'));
@@ -119,27 +119,41 @@ export async function cmdLogin(parsed, ui) {
 
   let key = typeof parsed.flags.key === 'string' ? parsed.flags.key.trim() : '';
   let accountId = typeof parsed.flags.accountId === 'string' ? parsed.flags.accountId.trim() : '';
+  // Read piped input exactly once. In particular, providers that also require
+  // an account ID must not consume stdin a second time while looking for a key.
+  const stdinLines = !process.stdin.isTTY
+    ? (await readStdin()).split(/\r?\n/).map((line) => line.trim()).filter(Boolean)
+    : [];
+  let keyFromStdin = false;
+  let keyFromEnvironment = false;
+  const envKey = (provider.envKeys || []).map((name) => (process.env[name] || '').trim()).find(Boolean) || '';
 
   if (provider.needsAccountId) {
     if (!accountId) accountId = (process.env[provider.accountIdEnv || ''] || '').trim();
     if (!accountId && process.stdin.isTTY) {
       accountId = await promptLine(P.fg(THEME.accent, `${ui.glyphs.pointer} `) + P.fg(THEME.textDim, 'Account ID: '));
     }
-    if (!process.stdin.isTTY || (!accountId && process.env[provider.accountIdEnv] === undefined)) {
-      // Non-TTY: read piped lines once (key on line 1, account id on line 2,
-      // or just the account id when --key was supplied).
-      let lines = [];
-      if (!process.stdin.isTTY) {
-        lines = (await readStdin()).split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
-      }
-      if (lines.length === 1) {
-        if (key) accountId = accountId || lines[0];
-        else {
-          key = key || lines[0];
+    if (!process.stdin.isTTY) {
+      // Non-TTY: key on line 1 and account ID on line 2. With --key, one line
+      // is the account ID; with --account-id, one line is the key.
+      if (stdinLines.length >= 2) {
+        key = key || stdinLines[0];
+        accountId = accountId || stdinLines[1];
+        keyFromStdin = !key || stdinLines[0] === key;
+      } else if (stdinLines.length === 1) {
+        if (key && !accountId) accountId = stdinLines[0];
+        else if (accountId && !key) {
+          key = stdinLines[0];
+          keyFromStdin = true;
+        } else if (!key && !accountId && envKey) {
+          // An environment key can be paired with an account ID without
+          // asking the user to paste the same environment secret again.
+          accountId = stdinLines[0];
+          keyFromEnvironment = true;
+        } else {
+          key = stdinLines[0];
+          keyFromStdin = true;
         }
-      } else if (lines.length >= 2) {
-        key = key || lines[0];
-        accountId = accountId || lines[1];
       }
       if (!accountId) throw new CliError(`An Account ID is required for ${provider.name}. Pass --account-id <id> or set ${provider.accountIdEnv || 'the account id env var'}.`);
     }
@@ -147,7 +161,8 @@ export async function cmdLogin(parsed, ui) {
 
   if (!key) {
     if (!process.stdin.isTTY) {
-      key = (await readStdin()).trim();
+      if (keyFromEnvironment) key = envKey;
+      else if (!keyFromStdin && stdinLines.length) key = stdinLines[0];
     } else {
       const hint = provider.keysUrl ? P.fg(THEME.textFaint, ` (paste it here — input is hidden)`) : '';
       key = await promptSecret(P.fg(THEME.accent, `${ui.glyphs.pointer} `) + P.fg(THEME.text, `Paste your ${provider.name} API key`) + hint + P.fg(THEME.textFaint, ': '));
@@ -164,7 +179,7 @@ export async function cmdLogin(parsed, ui) {
     }
   }
 
-  setStoredCredential(provider.id, { key, ...(accountId ? { accountId } : {}) });
+  addStoredCredential(provider.id, { key, ...(accountId ? { accountId } : {}), label: parsed.flags.label || undefined });
   ui.out(P.fg(THEME.green, `  ${ui.glyphs.check} Saved ${provider.name} key`) + P.fg(THEME.textDim, ' (stored locally with 0600 permissions).'));
   if (!validation.ok) {
     ui.out(P.fg(THEME.yellow, `  ! Saved, but the key could not be verified right now: ${validation.error}`));
@@ -192,22 +207,23 @@ export async function cmdLogout(parsed, ui) {
   const providers = getProviders(config);
   const requested = parsed.positionals[0];
   if (!requested) {
-    const configured = providers.filter((p) => p.requiresKey || p.needsAccountId).filter((p) => getCredential(p).source === 'stored');
+    const configured = providers.filter((p) => listStoredCredentials(p).length > 0);
     if (!configured.length) {
       ui.out(P.fg(THEME.textDim, 'No stored provider keys to remove. (Keys from environment variables are not touched.)'));
       return;
     }
     ui.out('Stored keys: ' + configured.map((p) => p.id).join(', '));
-    throw new CliError('Specify a provider: lemurix logout <provider>', 2);
+    throw new CliError('Specify a provider: lemurix logout <provider> [key-id-or-label]', 2);
   }
   const provider = findProvider(providers, requested);
   if (!provider) throw new CliError(`Unknown provider "${requested}".`);
-  const had = removeStoredCredential(provider.id);
+  const selector = parsed.positionals[1] || null;
+  const had = removeStoredCredential(provider.id, selector);
   const remaining = getCredential(provider);
   if (!had) {
-    ui.out(P.fg(THEME.yellow, `No stored key for ${provider.id}.`));
+    ui.out(P.fg(THEME.yellow, selector ? `No stored key matching the selector for ${provider.id}.` : `No stored key for ${provider.id}.`));
   } else {
-    ui.out(P.fg(THEME.green, `${ui.glyphs.check} Removed the stored key for ${provider.name}.`));
+    ui.out(P.fg(THEME.green, `${ui.glyphs.check} Removed ${selector ? 'the selected stored key' : 'all stored keys'} for ${provider.name}.`));
   }
   if (remaining.source.startsWith('env:')) {
     ui.out(P.fg(THEME.textDim, `Note: ${remaining.envVar} is still set in your environment and will be used.`));

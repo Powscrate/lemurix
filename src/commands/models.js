@@ -1,6 +1,7 @@
 import { loadConfig } from '../config.js';
 import { getProviders, isFreeModel } from '../providers/registry.js';
 import { getCatalog } from '../providers/catalog.js';
+import { getCredentials } from '../auth.js';
 import { THEME, modelBadge, providerColor, tierColor } from '../ui/theme.js';
 import { wraps } from '../ui/log.js';
 import { CliError, findProvider, formatContext, parseLimit, withSpinner } from './util.js';
@@ -137,8 +138,10 @@ export async function cmdModels(parsed, ui) {
       const shown = limit ? res.models.slice(0, limit) : res.models;
       const cols = computeModelCols(shown);
       ui.out('');
+      const keyCount = getCredentials(provider).length;
+      const keyNote = keyCount > 1 ? ` · ${keyCount} keys (auto-rotates)` : '';
       ui.out(
-        `  ${P.fg(providerColor(provider.id), ui.glyphs.brand)} ${P.fg(providerColor(provider.id), provider.name, { bold: true })} ${P.fg(THEME.textFaint, '·')} ${P.fg(tierColor(provider.tier), provider.tierLabel)} ${P.fg(THEME.textFaint, '·')} ${P.fg(THEME.textDim, `${res.models.length} model${res.models.length === 1 ? '' : 's'}, ${describeSource(res)}`)}`,
+        `  ${P.fg(providerColor(provider.id), ui.glyphs.brand)} ${P.fg(providerColor(provider.id), provider.name, { bold: true })} ${P.fg(THEME.textFaint, '·')} ${P.fg(tierColor(provider.tier), provider.tierLabel)} ${P.fg(THEME.textFaint, '·')} ${P.fg(THEME.textDim, `${res.models.length} model${res.models.length === 1 ? '' : 's'}, ${describeSource(res)}${keyNote}`)}`,
       );
       if (res.error) ui.out('    ' + P.fg(THEME.yellow, `! ${res.error}`));
       for (const m of shown) ui.out(modelLine(ui, provider, m, cols));
