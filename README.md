@@ -124,6 +124,7 @@ Click-free approval modal: **←/→** choose, **Enter** confirm, **1/2/3** quic
 | In model picker: `Ctrl+F` / `Ctrl+B` / `Ctrl+T` | Toggle free-only filter · toggle favorites-only filter · pin/unpin the selected model (`★`) |
 | `Ctrl+O` · click a tool block | Expand/collapse tool output — clicking a tool toggles only that tool, `Ctrl+O` toggles all (on the OpenRouter login screen it starts browser sign-in instead) |
 | `Ctrl+T` · click a thought block | Expand/collapse model reasoning — clicking a thought toggles only that thought, `Ctrl+T` toggles all |
+| Click answer header · click a past message · double-click | Click an answer's header to copy it · click a past message's header to load it into the composer and branch the conversation on send (`Esc` cancels) · double-click selects a word, triple-click the whole line |
 | `Ctrl+L` | Force a full redraw |
 | `Ctrl+U`, `Ctrl+W`, `Ctrl+A/E`, `Ctrl+K`, word keys | Standard line editing (also works in overlays) |
 
@@ -140,7 +141,7 @@ Bracketed paste is supported, including multi-line pastes into the composer. A r
 | `/limits` | Live OpenRouter usage + free daily request quota (with a warning when nearly/fully used) |
 | `/login [provider]` | Connect a provider inside the TUI (hidden input, live key validation, optional Account ID step) |
 | `/logout [provider] [key]` | Remove one stored key by id/label, or all keys for a provider (environment variables are not touched) |
-| `/keys [provider]` | Open the credentials overlay — masked keys grouped by provider: `u` make active · `x` remove · `a` add a key (also `/keys <provider> add\|use <id>\|rm <id>`) |
+| `/keys [provider]` | Open the credentials overlay — masked keys grouped by provider, with active/env/cooling badges (incl. the failure reason): `Enter` validate live · `u` make active · `x` remove · `a` add a key (also `/keys <provider> add\|use <id>\|rm <id>`) |
 | `/mode [ask\|auto\|plan]` | Change mode; no argument cycles |
 | `/new` (alias `/clear`) | Fresh session |
 | `/resume [id]` | Open the session picker for this folder, or resume by id/prefix |

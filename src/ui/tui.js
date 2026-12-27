@@ -6,7 +6,7 @@ import { saveConfig, effectiveMode } from '../config.js';
 import { getProviders, getProvider, resolveBaseUrl } from '../providers/registry.js';
 import { getCatalog, modelsForProvider } from '../providers/catalog.js';
 import { modelSupportsTools } from '../providers/registry.js';
-import { addStoredCredential, getCredential, getCredentials, listStoredCredentials, providerConfigured, removeStoredCredential, setActiveCredential } from '../auth.js';
+import { addStoredCredential, getCredential, getCredentials, listStoredCredentials, providerConfigured, recordCredentialFailure, recordCredentialSuccess, removeStoredCredential, setActiveCredential } from '../auth.js';
 import { validateCredential, streamChat, fetchOpenRouterKeyInfo } from '../providers/client.js';
 import { openRouterOAuth } from '../providers/oauth.js';
 import { formatOpenRouterLimits, openRouterLimitsWarning } from '../commands/limits.js';
@@ -107,6 +107,7 @@ function hydrateItems(session) {
         durationMs: m.durationMs,
         usage: m.usage,
         hasToolCalls: tcs.length > 0,
+        expanded: m.reasoningExpanded,
         at: m.at || Date.now(),
       });
     } else if (m.role === 'tool') {
@@ -136,6 +137,7 @@ function hydrateItems(session) {
         durationMs: m.meta?.durationMs || 0,
         content,
         meta: m.meta || {},
+        expanded: m.detailsExpanded,
         liveOutput: '',
       });
     }
@@ -829,16 +831,23 @@ export class TuiApp {
         if (target) {
           const item = (this.state.items || [])[target.index];
           if (item) {
-            const current = target.kind === 'reasoning'
-              ? (item.expanded ?? this.state.showReasoning)
-              : (item.expanded ?? this.state.verboseTools);
-            item.expanded = !current;
-            this.toast(
-              target.kind === 'reasoning'
-                ? (item.expanded ? 'Reasoning expanded' : 'Reasoning collapsed')
-                : (item.expanded ? 'Details expanded' : 'Details collapsed'),
-              'info', 1200);
-            this.requestRender();
+            if (target.kind === 'user') {
+              this._beginEditFromMessage(target.index);
+            } else if (target.kind === 'copy') {
+              this._runAsync(this.copyToClipboard(item.text || '', 'Copied answer'));
+            } else {
+              const current = target.kind === 'reasoning'
+                ? (item.expanded ?? this.state.showReasoning)
+                : (item.expanded ?? this.state.verboseTools);
+              item.expanded = !current;
+              this._persistExpandedItem(target.index, target.kind);
+              this.toast(
+                target.kind === 'reasoning'
+                  ? (item.expanded ? 'Reasoning expanded' : 'Reasoning collapsed')
+                  : (item.expanded ? 'Details expanded' : 'Details collapsed'),
+                'info', 1200);
+              this.requestRender();
+            }
           }
         }
         return;
@@ -992,6 +1001,10 @@ export class TuiApp {
         inp.value = inp.value.slice(0, mentionMenu.mention.start) + inp.value.slice(inp.cursor);
         inp.cursor = mentionMenu.mention.start;
         st.mentionIndex = 0;
+        this.requestRender();
+      } else if (st.editBranch) {
+        st.editBranch = null;
+        this.toast('Edit cancelled — history unchanged.', 'info', 1800);
         this.requestRender();
       } else if (st.input.value) {
         this.clearInput();
@@ -1442,6 +1455,120 @@ export class TuiApp {
   // Undo last exchange (/undo)
   // -------------------------------------------------------------------------
 
+  /**
+   * Persist one item's click-toggle state onto its backing session message
+   * (reasoningExpanded / detailsExpanded) so a resumed session restores the
+   * same expanded/collapsed view. Best-effort: the ordinal match is verified
+   * against item content / tool call id, so an aborted partial turn can
+   * never shift flags onto the wrong message.
+   */
+  _persistExpandedItem(itemIndex, kind, save = true) {
+    const done = this._applyExpandedToMessage(itemIndex, kind);
+    if (done && save) {
+      try { this.store.save(this.session); } catch { /* best effort */ }
+    }
+    return done;
+  }
+
+  _persistAllExpanded() {
+    const st = this.state;
+    let changed = false;
+    (st.items || []).forEach((item, idx) => {
+      if (item.type === 'assistant' && item.reasoning && item.expanded !== undefined) {
+        changed = this._applyExpandedToMessage(idx, 'reasoning') || changed;
+      } else if (item.type === 'tool' && item.expanded !== undefined) {
+        changed = this._applyExpandedToMessage(idx, 'tool') || changed;
+      }
+    });
+    if (changed) {
+      try { this.store.save(this.session); } catch { /* best effort */ }
+    }
+  }
+
+  _applyExpandedToMessage(itemIndex, kind) {
+    const st = this.state;
+    const item = (st.items || [])[itemIndex];
+    if (!item || !this.session) return false;
+    const isReasoning = kind === 'reasoning';
+    const role = isReasoning ? 'assistant' : 'tool';
+    const field = isReasoning ? 'reasoningExpanded' : 'detailsExpanded';
+    const itemType = isReasoning ? 'assistant' : 'tool';
+    let ordinal = -1;
+    let count = 0;
+    for (let i = 0; i <= itemIndex; i++) {
+      if (st.items[i].type === itemType) ordinal = count++;
+    }
+    if (ordinal < 0) return false;
+    const msgs = this.session.messages || [];
+    let seen = -1;
+    for (const m of msgs) {
+      if (m.role !== role || ++seen !== ordinal) continue;
+      if (isReasoning) {
+        if (String(m.content || '') !== String(item.text || '')) return false;
+      } else if (item.callId && m.tool_call_id !== item.callId) {
+        return false;
+      }
+      if (item.expanded === undefined) delete m[field];
+      else m[field] = Boolean(item.expanded);
+      return true;
+    }
+    return false;
+  }
+
+  /**
+   * Branch editing: clicking a past user message's header loads it into the
+   * composer. Nothing is truncated until the edited text is actually sent
+   * (submitInput calls _applyEditBranch), so abandoning the edit — Esc, or
+   * clearing the composer — leaves history intact.
+   */
+  _beginEditFromMessage(itemIndex) {
+    const st = this.state;
+    if (st.running || st.compacting) {
+      this.toast('Agent is busy — press Esc to cancel first.', 'warn', 2200);
+      return;
+    }
+    const item = (st.items || [])[itemIndex];
+    if (!item || item.type !== 'user') return;
+    st.editBranch = { itemIndex };
+    const prompt = String(item.text || '');
+    st.input.value = prompt;
+    st.input.cursor = prompt.length;
+    st.input.historyIndex = -1;
+    st.input.draft = '';
+    st.selection = null;
+    st.scroll = 0;
+    this.toast('Editing this message — sending replaces everything after it. Esc cancels.', 'info', 3400);
+    this.requestRender();
+  }
+
+  /** Apply a pending branch edit: drop every message/item from the branched user turn onward. */
+  _applyEditBranch() {
+    const st = this.state;
+    const branch = st.editBranch;
+    st.editBranch = null;
+    if (!branch || !this.session) return;
+    const itemIndex = branch.itemIndex;
+    const items = st.items || [];
+    if (!items[itemIndex] || items[itemIndex].type !== 'user') return;
+    let ordinal = -1;
+    let count = 0;
+    for (let i = 0; i <= itemIndex; i++) {
+      if (items[i].type === 'user') ordinal = count++;
+    }
+    if (ordinal < 0) return;
+    const msgs = this.session.messages || [];
+    let seen = -1;
+    let msgIdx = -1;
+    for (let i = 0; i < msgs.length; i++) {
+      if (msgs[i].role === 'user' && ++seen === ordinal) { msgIdx = i; break; }
+    }
+    if (msgIdx >= 0) this.session.messages = msgs.slice(0, msgIdx);
+    st.items = items.slice(0, itemIndex);
+    try { st.context.tokens = messagesTokens(this.session.messages); } catch { /* best effort */ }
+    st.scroll = 0;
+    st.selection = null;
+  }
+
   undoLastExchange() {
     const st = this.state;
     if (st.running || st.compacting) {
@@ -1472,6 +1599,7 @@ export class TuiApp {
     if (itemIdx >= 0) st.items = st.items.slice(0, itemIdx);
     st.scroll = 0;
     st.selection = null;
+    st.editBranch = null;
     // Restore the undone prompt (as typed, before @mention expansion).
     const prompt = String(undone.displayText || undone.content || '');
     st.input.value = prompt;
@@ -1658,6 +1786,7 @@ export class TuiApp {
         inp.history.push(text);
         if (inp.history.length > 100) inp.history.shift();
       }
+      st.editBranch = null;
       st.queued.push(text);
       inp.value = '';
       inp.cursor = 0;
@@ -1692,6 +1821,7 @@ export class TuiApp {
       await this.runSlash(text);
       return;
     }
+    this._applyEditBranch();
     await this.startAgentTurn(text);
   }
 
@@ -2318,13 +2448,14 @@ export class TuiApp {
           kind: 'cred', providerId: provider.id, source: 'stored', id: e.id,
           label: e.label, maskedKey: e.maskedKey, accountId: e.accountId || '',
           active: Boolean(e.active), envVar: '', coolingUntil: e.cooldownUntil || 0,
+          lastErrorCode: e.lastErrorCode || '',
         });
       }
       for (const e of env) {
         rows.push({
           kind: 'cred', providerId: provider.id, source: 'env', id: e.credentialId,
           label: e.label, maskedKey: maskKey(e.key), accountId: e.accountId || '',
-          active: false, envVar: e.envVar || '', coolingUntil: 0,
+          active: false, envVar: e.envVar || '', coolingUntil: 0, lastErrorCode: '',
         });
       }
     }
@@ -2353,6 +2484,11 @@ export class TuiApp {
     ov.index = Math.max(0, Math.min(Math.max(0, credRows.length - 1), ov.index || 0));
   }
 
+  /** Live key-validation seam for the keys overlay (Enter). */
+  async _validateKey(provider, credential) {
+    return validateCredential(provider, credential, { timeoutMs: 12_000 });
+  }
+
   _selectedKeyRow() {
     const ov = this.state.overlay;
     if (!ov || ov.type !== 'keys') return null;
@@ -2378,7 +2514,41 @@ export class TuiApp {
     else if (k === 'pagedown') move(10);
     else if (k === 'home') move(-9999);
     else if (k === 'end') move(9999);
-    else if (k === 'text' && key.text === 'r') {
+    else if (k === 'enter') {
+      const row = this._selectedKeyRow();
+      const provider = row ? getProviders(this.config).find((p) => p.id === row.providerId) : null;
+      if (!row || !provider || ov.validating) return;
+      const cred = getCredentials(provider).find((c) => c.credentialId === row.id
+        && (row.source === 'env' ? c.source.startsWith('env:') : c.source === 'stored'));
+      if (!cred) {
+        this.toast('That credential is no longer available.', 'warn', 2200);
+        return;
+      }
+      ov.validating = `${row.source}:${row.id}`;
+      this.requestRender();
+      this._runAsync((async () => {
+        let v;
+        try {
+          v = await this._validateKey(provider, { key: cred.key || '', accountId: cred.accountId || '' });
+        } catch (err) {
+          v = { ok: false, code: 'network_error', error: err?.message || String(err) };
+        }
+        if (this.disposed || this.state.overlay !== ov) return;
+        ov.validating = null;
+        try {
+          if (v.ok) recordCredentialSuccess(provider, cred);
+          else recordCredentialFailure(provider, cred, v);
+        } catch { /* best effort */ }
+        this._rebuildKeysOverlay();
+        this.toast(
+          v.ok
+            ? `${provider.name} key valid · ${v.modelCount || 0} models · ${Math.round(v.latencyMs || 0)}ms`
+            : `${provider.name} key check failed: ${v.error || v.code || 'unknown error'}`,
+          v.ok ? 'success' : 'warn', 3800);
+        this.requestRender();
+      })());
+      return;
+    } else if (k === 'text' && key.text === 'r') {
       this._rebuildKeysOverlay();
       this.toast('Credentials refreshed', 'info', 1200);
     } else if (k === 'text' && key.text === 'a') {
@@ -2500,6 +2670,7 @@ export class TuiApp {
     this.state.currentStreamId = null;
     this.state.lastUsedSpec = null;
     this._loginReturn = null;
+    this.state.editBranch = null;
     this.updateContextLimit();
     this.toast('New session started', 'success', 1800);
     this.requestRender();
@@ -2511,6 +2682,7 @@ export class TuiApp {
       s.cwd = this.cwd;
       this.session = s;
       this.state.items = hydrateItems(s);
+      this.state.editBranch = null;
       this.state.input.history = historyFromSession(s);
       this.state.input.historyIndex = -1;
       this.state.overlay = null;
@@ -2796,6 +2968,7 @@ export class TuiApp {
     for (const item of st.items || []) {
       if (item.type === 'assistant' && item.reasoning) item.expanded = st.showReasoning;
     }
+    this._persistAllExpanded();
     this.toast(st.showReasoning ? 'Reasoning: expanded' : 'Reasoning: collapsed', 'info', 1400);
   }
 
@@ -2806,6 +2979,7 @@ export class TuiApp {
     for (const item of st.items || []) {
       if (item.type === 'tool') item.expanded = st.verboseTools;
     }
+    this._persistAllExpanded();
     this.toast(st.verboseTools ? 'Tool output: expanded' : 'Tool output: collapsed', 'info', 1400);
   }
 
@@ -2826,11 +3000,25 @@ export class TuiApp {
         // scrolling stream; it falls back to press-time coordinates.
         detached: !anchorText.trim(),
       };
+      // Double-click selects a word, triple-click the whole line. The
+      // streak derives from the last completed plain click (see mouse-up
+      // below); a drag breaks the chain.
+      const now = Date.now();
+      const lc = this._dblClick;
+      const fresh = lc && now - lc.t <= 450 && lc.x === pt.x && lc.y === pt.y;
+      const streak = fresh ? Math.min(3, lc.streak + 1) : 1;
+      this._gesture = { x: pt.x, y: pt.y, streak, dragged: false };
+      if (streak >= 2) this._applyClickSelect(st.selection, pt, streak === 2 ? 'word' : 'line');
       this.requestRender();
       return;
     }
-    if (!st.selection) return;
-    st.selection.head = pt;
+    if (!st.selection) { this._gesture = null; return; }
+    // Only actual drag motion marks the gesture as dragged, and an
+    // undragged release must not shrink a double/triple-click word/line
+    // selection back to the click cell.
+    if (key.name === 'mouse-drag' && this._gesture) this._gesture.dragged = true;
+    const keepHead = st.selection.keep && key.name === 'mouse-up' && this._gesture && !this._gesture.dragged;
+    if (!keepHead) st.selection.head = pt;
     this.requestRender();
     if (key.name !== 'mouse-up') return;
     const selState = st.selection;
@@ -2841,7 +3029,7 @@ export class TuiApp {
     const dy = selState.anchor.y - origin.y;
     const snapHead = { x: selState.head.x, y: Math.max(0, selState.head.y - dy) };
     const sel = normalizedSelection(origin, snapHead);
-    const clicked = sel.x0 === sel.x1 && sel.y0 === sel.y1;
+    const clicked = !selState.keep && sel.x0 === sel.x1 && sel.y0 === sel.y1;
     const text = clicked ? '' : selectionTextFromLines(selState.snapshot || this._frameLines(), sel);
     if (!clicked && text.trim()) {
       this._runAsync(this.copyToClipboard(text, `Copied ${text.length} chars`));
@@ -2851,6 +3039,38 @@ export class TuiApp {
       st.selection = null;
       this.requestRender();
     }
+    // Maintain the double/triple-click chain: an undragged press+release
+    // continues it (with this gesture's streak); a drag breaks it.
+    const g = this._gesture;
+    this._gesture = null;
+    if (g && !g.dragged) {
+      this._dblClick = { x: g.x, y: g.y, t: Date.now(), streak: g.streak };
+    } else {
+      this._dblClick = null;
+    }
+  }
+
+  /** Expand a fresh click selection to the word or line under the cursor. */
+  _applyClickSelect(sel, pt, mode) {
+    const rowText = sel.anchorText || '';
+    if (!rowText.trim()) return;
+    if (mode === 'line') {
+      sel.anchor = { x: 0, y: pt.y };
+      sel.origin = { x: 0, y: pt.y };
+      sel.head = { x: Math.max(0, rowText.length - 1), y: pt.y };
+    } else {
+      if (pt.x >= rowText.length || rowText[pt.x] === ' ') return;
+      let s0 = pt.x;
+      let e0 = pt.x;
+      while (s0 > 0 && rowText[s0 - 1] !== ' ') s0--;
+      while (e0 < rowText.length - 1 && rowText[e0 + 1] !== ' ') e0++;
+      sel.anchor = { x: s0, y: pt.y };
+      sel.origin = { x: s0, y: pt.y };
+      sel.head = { x: e0, y: pt.y };
+      sel.anchorPrefix = rowText.slice(0, s0 + 1);
+    }
+    sel.keep = true;
+    sel.detached = false;
   }
 
   /** Re-anchor an active selection after a frame rewrite (streaming, spinners). */

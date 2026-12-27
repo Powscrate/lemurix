@@ -2249,3 +2249,198 @@ test('tui: tasks overlay navigates, opens output, and kills via x', async () => 
     restore();
   }
 });
+
+
+test('ux: clicking a past user header loads it for edit-and-resend branching', async () => {
+  const { app, restore } = isolatedTui();
+  try {
+    app._needsProviderSetup = () => false;
+    app.state.items = [
+      { type: 'user', text: 'first prompt', at: Date.now() },
+      { type: 'assistant', id: 'a1', text: 'first answer', reasoning: '', streaming: false, hasToolCalls: false },
+      { type: 'user', text: 'second prompt', at: Date.now() },
+      { type: 'assistant', id: 'a2', text: 'second answer', reasoning: '', streaming: false, hasToolCalls: false },
+    ];
+    app.session = { messages: [
+      { role: 'user', content: 'first prompt' },
+      { role: 'assistant', content: 'first answer' },
+      { role: 'user', content: 'second prompt' },
+      { role: 'assistant', content: 'second answer' },
+    ] };
+    const render = () => {
+      const frame = renderFrame(app.state, { width: 100, height: 30, P: createPainter(3), now: Date.now() });
+      app._lastLines = frame.split('\r\n');
+      return frame.split('\r\n').map((l) => stripAnsi(l));
+    };
+    const editRowsOf = (lines) => lines.map((l, i) => (l.includes('click to edit') ? i : -1)).filter((i) => i >= 0);
+    let lines = render();
+    assert.equal(editRowsOf(lines).length, 2, 'both user headers advertise click-to-edit');
+
+    // Click the SECOND user header: loads into composer, history untouched until send.
+    app.onKey({ name: 'mouse-click', x: 4, y: editRowsOf(lines)[1] });
+    assert.equal(app.state.input.value, 'second prompt', 'prompt loaded into the composer');
+    assert.deepEqual(app.state.editBranch, { itemIndex: 2 });
+    assert.equal(app.session.messages.length, 4, 'history untouched before send');
+    assert.equal(app.state.items.length, 4);
+
+    // Esc cancels the branch; history still intact.
+    app.onKey({ name: 'escape' });
+    assert.equal(app.state.editBranch, null, 'Esc cancels the pending branch');
+    assert.equal(app.session.messages.length, 4);
+
+    // Click again, revise the text, send: branch applies and history is replaced from that turn.
+    lines = render();
+    app.onKey({ name: 'mouse-click', x: 4, y: editRowsOf(lines)[1] });
+    assert.ok(app.state.editBranch, 'branch re-armed');
+    app.state.input.value = 'second prompt, revised';
+    app.state.input.cursor = app.state.input.value.length;
+    let sent = null;
+    app.startAgentTurn = async (t) => { sent = t; };
+    await app.submitInput();
+    assert.equal(sent, 'second prompt, revised');
+    assert.equal(app.session.messages.length, 2, 'messages from the branch point onward dropped');
+    assert.equal(app.session.messages[1].content, 'first answer');
+    assert.equal(app.state.items.length, 2, 'transcript items from the branch point onward dropped');
+    assert.equal(app.state.editBranch, null, 'branch consumed by the send');
+  } finally {
+    restore();
+  }
+});
+
+test('ux: thought/tool expansion persists onto session messages and survives reload', () => {
+  const { app, restore } = isolatedTui();
+  try {
+    app.state.items = [
+      { type: 'user', text: 'go', at: Date.now() },
+      { type: 'assistant', id: 'a1', text: 'answer text', reasoning: 'deep thought', streaming: false, hasToolCalls: true },
+      { type: 'tool', id: 't1', callId: 'call-1', name: 'read_file', summary: 'src/x.js', status: 'ok', meta: { kind: 'read' }, durationMs: 3, content: 'line one\nline two', liveOutput: '' },
+    ];
+    app.session = { messages: [
+      { role: 'user', content: 'go' },
+      { role: 'assistant', content: 'answer text', reasoning: 'deep thought', tool_calls: [{ id: 'call-1', function: { name: 'read_file', arguments: '{}' } }] },
+      { role: 'tool', tool_call_id: 'call-1', name: 'read_file', content: 'line one\nline two' },
+    ] };
+    app.store = { save: () => {}, load: () => null, list: () => [] };
+    const render = () => {
+      const frame = renderFrame(app.state, { width: 100, height: 30, P: createPainter(3), now: Date.now() });
+      app._lastLines = frame.split('\r\n');
+      return frame.split('\r\n').map((l) => stripAnsi(l));
+    };
+    let lines = render();
+    const headRow = lines.findIndex((l) => l.includes('Thought process'));
+    assert.ok(headRow >= 0);
+    app.onKey({ name: 'mouse-click', x: 4, y: headRow });
+    assert.equal(app.state.items[1].expanded, true, 'thought expanded by click');
+    assert.equal(app.session.messages[1].reasoningExpanded, true, 'flag persisted to the assistant message');
+
+    lines = render();
+    const toolRow = lines.findIndex((l) => l.includes('read_file'));
+    assert.ok(toolRow >= 0);
+    app.onKey({ name: 'mouse-click', x: 4, y: toolRow });
+    assert.equal(app.state.items[2].expanded, true, 'tool expanded by click');
+    assert.equal(app.session.messages[2].detailsExpanded, true, 'flag persisted to the tool message');
+
+    // Reloading the session rebuilds items with the same expanded view.
+    assert.ok(app.loadSession(app.session));
+    assert.equal(app.state.items[1].expanded, true, 'thought restored expanded after reload');
+    assert.equal(app.state.items[2].expanded, true, 'tool details restored expanded after reload');
+  } finally {
+    restore();
+  }
+});
+
+test('ux: double-click selects a word, triple-click selects the line', () => {
+  const { app, restore } = isolatedTui();
+  try {
+    app.state.items = [
+      { type: 'user', text: 'say something worth copying', at: Date.now() },
+      { type: 'assistant', id: 'a1', text: 'the deploy key is hunter2 ok', reasoning: '', streaming: false, hasToolCalls: false },
+    ];
+    const frame = renderFrame(app.state, { width: 100, height: 30, P: createPainter(3), now: Date.now() });
+    app._lastLines = frame.split('\r\n');
+    const plainLines = frame.split('\r\n').map((l) => stripAnsi(l));
+    const row = plainLines.findIndex((l) => l.includes('hunter2'));
+    const x0 = plainLines[row].indexOf('hunter2');
+    assert.ok(row >= 0 && x0 >= 0, 'fixture rendered');
+    let copied = null;
+    app.copyToClipboard = async (text) => { copied = text; };
+    const click = (x, y) => {
+      app.onKey({ name: 'mouse-down', x, y });
+      app.onKey({ name: 'mouse-up', x, y });
+    };
+    click(x0 + 2, row);
+    assert.equal(copied, null, 'single click copies nothing');
+    assert.equal(app.state.selection, null, 'single click leaves no selection');
+    click(x0 + 2, row);
+    assert.equal(copied, 'hunter2', 'double-click copies the word under the cursor');
+    assert.ok(app.state.selection, 'word selection stays highlighted');
+    click(x0 + 2, row);
+    assert.equal(copied.trim(), plainLines[row].trim(), 'triple-click copies the whole line');
+  } finally {
+    restore();
+  }
+});
+
+test('ux: clicking an assistant header copies that answer', () => {
+  const { app, restore } = isolatedTui();
+  try {
+    app.state.items = [
+      { type: 'user', text: 'q', at: Date.now() },
+      { type: 'assistant', id: 'a1', text: 'first answer body', reasoning: 'hidden thought', streaming: false, hasToolCalls: false },
+      { type: 'assistant', id: 'a2', text: 'second answer body', reasoning: '', streaming: false, hasToolCalls: false },
+    ];
+    const frame = renderFrame(app.state, { width: 100, height: 30, P: createPainter(3), now: Date.now() });
+    app._lastLines = frame.split('\r\n');
+    const lines = frame.split('\r\n').map((l) => stripAnsi(l));
+    const copyRow = lines.findIndex((l) => l.includes('click to copy'));
+    assert.ok(copyRow >= 0, 'answer header advertises click-to-copy');
+    let copied = null;
+    app.copyToClipboard = async (t) => { copied = t; };
+    app.onKey({ name: 'mouse-click', x: 4, y: copyRow });
+    assert.equal(copied, 'first answer body', 'first answer header copies the first answer');
+    assert.equal(app.state.items[1].expanded, undefined, 'copy click does not toggle the thought block');
+  } finally {
+    restore();
+  }
+});
+
+test('tui: /keys shows the cooling reason and Enter validates a key live', async () => {
+  const { app, restore } = isolatedTui();
+  try {
+    const { addStoredCredential, loadAuth, saveAuth, listStoredCredentials } = await import('../src/auth.js');
+    const added = addStoredCredential('groq', { key: 'gsk-validate-me-123456', label: 'Main key' });
+    const auth = loadAuth();
+    const entry = auth.providers.groq.keys.find((k) => k.id === added.id);
+    entry.lastErrorCode = 'auth_error';
+    entry.cooldownUntil = Date.now() + 60_000;
+    saveAuth(auth);
+    await app.runSlash('/keys groq');
+    assert.equal(app.state.overlay?.type, 'keys', '/keys <provider> opens the overlay focused on it');
+    let frame = renderFrame(app.state, { width: 100, height: 30, P: createPainter(3), now: Date.now() });
+    let text = stripAnsi(frame);
+    assert.match(text, /cooling \(rejected\)/, 'cooling badge explains why the key is quarantined');
+    assert.match(text, /Main key/);
+
+    // Deferred validation: checking indicator while in flight, success clears error state.
+    let resolveV;
+    app._validateKey = () => new Promise((res) => { resolveV = res; });
+    app.onKey({ name: 'enter' });
+    frame = renderFrame(app.state, { width: 100, height: 30, P: createPainter(3), now: Date.now() });
+    assert.match(stripAnsi(frame), /checking…/, 'validation in progress is shown on the row');
+    resolveV({ ok: true, modelCount: 3, latencyMs: 42 });
+    await new Promise((r) => setTimeout(r, 10));
+    let stored = listStoredCredentials({ id: 'groq' });
+    assert.equal(stored[0].lastErrorCode, null, 'successful validation clears the recorded error');
+    assert.equal(stored[0].cooldownUntil, 0, 'successful validation clears the cooldown');
+
+    // A failed validation records the error (and its quarantine) again.
+    app._validateKey = async () => ({ ok: false, code: 'auth_error', error: 'bad key' });
+    app.onKey({ name: 'enter' });
+    await new Promise((r) => setTimeout(r, 10));
+    stored = listStoredCredentials({ id: 'groq' });
+    assert.equal(stored[0].lastErrorCode, 'auth_error', 'failed validation is recorded on the key');
+    assert.ok(stored[0].cooldownUntil > Date.now(), 'failed validation quarantines the key');
+  } finally {
+    restore();
+  }
+});
