@@ -79,7 +79,7 @@ export async function runChecks({ deep = false } = {}) {
         if (provider.local) {
           const v = await validateCredential(provider, credential, { timeoutMs: 3500 });
           if (v.ok) return { ...base, status: 'ok', detail: `local server reachable · ${v.modelCount} model${v.modelCount === 1 ? '' : 's'}${providerConfigured(provider) ? '' : ''}` };
-          return { ...base, status: 'info', detail: `not running at ${provider.baseUrl.replace(/\/v1$/, '')} (optional)`, hint: provider.id === 'ollama' ? 'Start with `ollama serve`, then `ollama pull qwen3-coder`.' : 'Start the local server in LM Studio.' };
+          return { ...base, status: 'info', detail: `not running at ${provider.baseUrl.replace(/\/v1$/, '')} (optional)`, hint: provider.startHint || 'Start the local server.' };
         }
         if (provider.requiresKey && !configured) {
           return { ...base, status: 'info', detail: `not connected · ${provider.tierLabel}${provider.keysUrl ? ' · ' + provider.keysUrl : ''}`, hint: `Connect with \`lemurix login ${provider.id}\`.` };

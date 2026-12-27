@@ -26,7 +26,7 @@ import { findProvider, CliError } from '../commands/util.js';
 import { providerState } from '../commands/providers.js';
 import { summarizeToolCall } from '../tools/index.js';
 import { writeClipboard } from './clipboard.js';
-import { copyLines, copySelectionText, copyVisibleLines, lastAssistantText, transcriptPlainText } from './copy.js';
+import { copyLines, copySelectionText, copyVisibleLines, lastAssistantText, normalizedSelection, selectionTextFromLines, transcriptPlainText } from './copy.js';
 
 const INIT_PROMPT =
   'Analyze this repository and create a concise LEMURIX.md file at the workspace root with project conventions for future AI coding sessions. Include: project overview and purpose, tech stack and key dependencies, directory structure highlights, build/test/lint commands, code style and conventions, architecture notes, and any gotchas. Inspect the relevant files first (README, manifests, configs, entry points). Keep it practical and under about 80 lines. If LEMURIX.md already exists, improve it rather than discarding useful content.';
@@ -300,6 +300,7 @@ export class TuiApp {
       pickerMemory: null,
       fileIndex: null,
       mentionIndex: 0,
+      selection: null,
       scroll: 0,
       toast: null,
       running: false,
@@ -338,7 +339,7 @@ export class TuiApp {
     const out = process.stdout;
     // Enable SGR mouse reporting so the mouse wheel scrolls the transcript
     // instead of being translated to Up/Down arrow keys by the terminal.
-    out.write('\x1b[?1049h\x1b[?25l\x1b[?2004h' + (this.mouseEnabled ? '\x1b[?1000h\x1b[?1006h' : '') + '\x1b[2J\x1b[H');
+    out.write('\x1b[?1049h\x1b[?25l\x1b[?2004h' + (this.mouseEnabled ? '\x1b[?1000h\x1b[?1002h\x1b[?1006h' : '') + '\x1b[2J\x1b[H');
     inp.setRawMode(true);
     inp.resume();
     inp.setEncoding('utf8');
@@ -420,7 +421,7 @@ export class TuiApp {
       /* ignore */
     }
     try {
-      out.write('\x1b[?2004l' + (this.mouseEnabled ? '\x1b[?1006l\x1b[?1000l' : '') + '\x1b[0m\x1b[?25h\x1b[?1049l');
+      out.write('\x1b[?2004l' + (this.mouseEnabled ? '\x1b[?1006l\x1b[?1002l\x1b[?1000l' : '') + '\x1b[0m\x1b[?25h\x1b[?1049l');
     } catch {
       /* ignore */
     }
@@ -481,6 +482,7 @@ export class TuiApp {
     const width = Math.max(20, process.stdout.columns || 100);
     const height = Math.max(8, process.stdout.rows || 30);
     const frame = renderFrame(this.state, { width, height, P: this.P, theme: this.theme, glyphs: this.glyphs, now: Date.now() });
+    this._lastLines = frame.split('\r\n');
     try {
       process.stdout.write('\x1b[?2026h\x1b[H' + frame + '\x1b[?2026l');
     } catch {
@@ -623,6 +625,15 @@ export class TuiApp {
     if (key.name === 'ctrl-l') {
       this.flush();
       return;
+    }
+    if (key.name === 'mouse-down' || key.name === 'mouse-drag' || key.name === 'mouse-up') {
+      return this.handleMouseSelection(key);
+    }
+    // Any keyboard input (including wheel scroll) invalidates a mouse
+    // selection: the frame content is about to change under it.
+    if (this.state.selection) {
+      this.state.selection = null;
+      this.requestRender();
     }
     const ov = this.state.overlay;
     if (ov?.type === 'model' && (key.name === 'ctrl-g' || key.name === 'alt-m')) {
@@ -1973,6 +1984,41 @@ export class TuiApp {
     }
   }
 
+  _frameLines() {
+    if (Array.isArray(this._lastLines) && this._lastLines.length) return this._lastLines;
+    const width = Math.max(20, process.stdout.columns || 100);
+    const height = Math.max(8, process.stdout.rows || 30);
+    const frame = renderFrame(this.state, { width, height, P: this.P, theme: this.theme, glyphs: this.glyphs, now: Date.now() });
+    this._lastLines = frame.split('\r\n');
+    return this._lastLines;
+  }
+
+  /** Mouse-drag text selection over the rendered frame; copies on release. */
+  handleMouseSelection(key) {
+    const st = this.state;
+    const pt = { x: Math.max(0, key.x || 0), y: Math.max(0, key.y || 0) };
+    if (key.name === 'mouse-down') {
+      st.selection = { anchor: pt, head: pt };
+      this.requestRender();
+      return;
+    }
+    if (!st.selection) return;
+    st.selection.head = pt;
+    this.requestRender();
+    if (key.name !== 'mouse-up') return;
+    const sel = normalizedSelection(st.selection.anchor, st.selection.head);
+    const clicked = sel.x0 === sel.x1 && sel.y0 === sel.y1;
+    const text = clicked ? '' : selectionTextFromLines(this._frameLines(), sel);
+    if (!clicked && text.trim()) {
+      this._runAsync(this.copyToClipboard(text, `Copied ${text.length} chars`));
+      // Keep the highlight (like a terminal selection) until the next
+      // click or keypress clears it.
+    } else {
+      st.selection = null;
+      this.requestRender();
+    }
+  }
+
   copyLastAnswer() {
     const text = lastAssistantText(this.state);
     if (!text) {
@@ -2501,6 +2547,36 @@ export class TuiApp {
   // Agent turn
   // -------------------------------------------------------------------------
 
+  /**
+   * Local servers started after Lemurix launched (or still starting) show as
+   * offline with no models, which silently excludes them from auto mode.
+   * Re-probe just those providers before a turn so Ollama/LM Studio/etc.
+   * join the chain as soon as they appear.
+   */
+  async refreshOfflineLocals() {
+    const cat = this.state.catalog;
+    if (!cat?.providers) return;
+    const stale = cat.providers.filter((provider) => {
+      if (!provider.local || provider.invalid) return false;
+      const res = cat.byProvider[provider.id];
+      return !res || res.source === 'offline' || !(res.models || []).length;
+    });
+    if (!stale.length) return;
+    const signal = typeof AbortSignal !== 'undefined' && AbortSignal.timeout ? AbortSignal.timeout(4000) : undefined;
+    await Promise.all(
+      stale.map(async (provider) => {
+        try {
+          const res = await modelsForProvider(provider, this.config, { refresh: true, signal });
+          if (!this.disposed) cat.byProvider[provider.id] = res;
+        } catch {
+          /* still offline; the turn proceeds without it */
+        }
+      }),
+    );
+    this.state.context.limit = contextLimitFor(this.state.catalog, this.state.modelSpec, this.state.lastUsedSpec, this.config.autoOrder);
+    this.requestRender();
+  }
+
   async startAgentTurn(promptText, { displayText = null, appendUserItem = true, appendSessionUser = true } = {}) {
     const st = this.state;
     if (st.running || st.compacting || this.disposed) return;
@@ -2532,6 +2608,7 @@ export class TuiApp {
     st.runAbort = ac;
     this.requestRender();
     try {
+      await this.refreshOfflineLocals();
       const res = await runAgent({
         prompt: appendSessionUser ? promptText : null,
         displayText: appendSessionUser ? shownText : null,
@@ -2669,6 +2746,8 @@ export class TuiApp {
   }
 
   onAgentEvent(ev) {
+    // Streaming output rewrites the frame under any mouse selection.
+    if (this.state.selection && (ev.type === 'text_delta' || ev.type === 'reasoning_delta')) this.state.selection = null;
     if (this.disposed) return;
     const st = this.state;
     switch (ev.type) {

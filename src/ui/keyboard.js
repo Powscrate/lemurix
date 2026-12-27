@@ -187,13 +187,21 @@ export class KeyStream {
           this._scheduleEscape();
           return;
         }
-        // SGR mouse report: ESC [ < b ; x ; y M/m — only the wheel is used.
+        // SGR mouse report: ESC [ < b ; x ; y M/m — wheel + left-button
+        // press/drag/release for transcript text selection (coords 0-based).
         const mouse = /^\x1b\[<(\d+);(\d+);(\d+)([Mm])/.exec(this.buf);
         if (mouse) {
           this.buf = this.buf.slice(mouse[0].length);
           const button = Number(mouse[1]);
+          const mx = Math.max(0, Number(mouse[2]) - 1);
+          const my = Math.max(0, Number(mouse[3]) - 1);
           if (mouse[4] === 'M' && button === 64) this._emit({ name: 'wheel-up' });
           else if (mouse[4] === 'M' && button === 65) this._emit({ name: 'wheel-down' });
+          else if ((button & 3) === 0) {
+            if (mouse[4] === 'm') this._emit({ name: 'mouse-up', x: mx, y: my });
+            else if (button & 32) this._emit({ name: 'mouse-drag', x: mx, y: my });
+            else this._emit({ name: 'mouse-down', x: mx, y: my });
+          }
           continue;
         }
         // Legacy X10 mouse report: ESC [ M + 3 bytes (some terminals still send

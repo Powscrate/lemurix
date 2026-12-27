@@ -1,9 +1,9 @@
 import { MODE_INFO } from '../permissions.js';
 import { displayPath, shortPath } from '../paths.js';
-import { padAnsi, sanitizeTerminal, stringWidth, truncateAnsi, wrapAnsi } from '../util/ansi.js';
+import { applyAnsiBg, padAnsi, sanitizeTerminal, stringWidth, truncateAnsi, wrapAnsi } from '../util/ansi.js';
 import { formatDuration, formatTokens, parseModelSpec, relativeTime, truncate } from '../util/misc.js';
 import { THEME, MODE_COLORS, providerColor, modelBadge, getGlyphs } from './theme.js';
-import { copyVisibleLines, copySelectionText } from './copy.js';
+import { copyVisibleLines, copySelectionText, normalizedSelection } from './copy.js';
 import { renderMarkdown } from './markdown.js';
 import { gradientText, gradientColorAt, renderLogo } from './logo.js';
 import { renderBox } from './log.js';
@@ -1357,6 +1357,7 @@ function renderHelpOverlay(state, overlay, { width, height, P, theme, glyphs }) 
   row('Alt+Y', 'Copy the last assistant answer');
   row('Alt+1…3', 'Insert an example prompt from the home screen into the composer');
   row('Alt+Q', 'Manage queued messages while the agent runs (↑↓ select, Shift+↑↓ reorder, Enter edit, ⌫ remove)');
+  row('Mouse drag', 'Select transcript text with the mouse — release copies it (Shift+drag bypasses to your terminal’s own selection)');
   row('@path', 'Attach a workspace file to your prompt — Tab completes it, contents are attached on send');
   row('F1', 'Open this help screen');
   row('Ctrl+R', 'Search prompt history (reverse-i-search)');
@@ -1575,7 +1576,20 @@ export function renderFrame(state, { width, height, P, theme = THEME, glyphs = g
   lines.push(fit(footer, width));
   // Guarantee exact height.
   while (lines.length < height) lines.push(' '.repeat(width));
-  return lines.slice(0, height).join('\r\n');
+  const finalLines = lines.slice(0, height);
+  // Mouse text selection highlight (rows are absolute frame rows).
+  if (state.selection) {
+    const sel = normalizedSelection(state.selection.anchor, state.selection.head);
+    const bgSeq = P.bg(theme.accentSoft, '');
+    if (bgSeq) {
+      for (let y = sel.y0; y <= sel.y1 && y < finalLines.length; y++) {
+        const from = y === sel.y0 ? sel.x0 : 0;
+        const to = y === sel.y1 ? sel.x1 + 1 : width;
+        finalLines[y] = applyAnsiBg(finalLines[y], from, to, bgSeq);
+      }
+    }
+  }
+  return finalLines.join('\r\n');
 }
 
 export { fit, wrapStyled, shortPath, getGlyphs };

@@ -660,11 +660,11 @@ test('render: approval overlay shows preview, warning, buttons and border', () =
 });
 
 test('render: help and sessions overlays render and scroll', () => {
-  const help = frameLines(baseState({ overlay: { type: 'help', scroll: 0 } }), { height: 36 });
+  const help = frameLines(baseState({ overlay: { type: 'help', scroll: 0 } }), { height: 38 });
   assert.match(help.text, /Help/);
   assert.match(help.text, /Keyboard/);
   assert.match(help.text, /Slash commands/);
-  const helpMid = frameLines(baseState({ overlay: { type: 'help', scroll: 30 } }), { height: 30 });
+  const helpMid = frameLines(baseState({ overlay: { type: 'help', scroll: 32 } }), { height: 30 });
   assert.match(helpMid.text, /Permission modes/);
   const helpBottom = frameLines(baseState({ overlay: { type: 'help', scroll: 9999 } }), { height: 28 });
   assert.match(helpBottom.text, /How Lemurix works/);
@@ -1330,6 +1330,87 @@ test('ux: typing @ builds the file index and Tab completes the mention', () => {
     app.onKey({ name: 'tab' });
     assert.equal(app.state.input.value, '@src/auth.js ');
     assert.equal(app.state.input.cursor, '@src/auth.js '.length);
+  } finally {
+    restore();
+  }
+});
+
+test('keyboard: SGR mouse press/drag/release parse with 0-based coords', () => {
+  const keys = [];
+  const ks = new KeyStream({ onKey: (k) => keys.push(k), escDelayMs: 10 });
+  ks.feed('\x1b[<0;5;3M'); // left press at (5,3) 1-based
+  ks.feed('\x1b[<32;7;3M'); // motion with button held (cb 32)
+  ks.feed('\x1b[<0;9;4m'); // release (m)
+  ks.feed('\x1b[<2;1;1M'); // right press: ignored for selection
+  ks.destroy();
+  assert.deepEqual(
+    keys.map((k) => [k.name, k.x, k.y]),
+    [
+      ['mouse-down', 4, 2],
+      ['mouse-drag', 6, 2],
+      ['mouse-up', 8, 3],
+    ],
+  );
+});
+
+test('ansi: sliceAnsiText and applyAnsiBg work by visible cell', async () => {
+  const { sliceAnsiText, applyAnsiBg } = await import('../src/util/ansi.js');
+  const line = '\x1b[38;2;236;233;224mhello \x1b[38;2;255;176;0mworld\x1b[0m !';
+  assert.equal(sliceAnsiText(line, 0, 5), 'hello');
+  assert.equal(sliceAnsiText(line, 6, 11), 'world');
+  assert.equal(sliceAnsiText(line, 3, 9), 'lo wor');
+  assert.equal(sliceAnsiText(line, 0, Infinity), 'hello world !');
+  const hl = applyAnsiBg(line, 6, 11, '\x1b[48;2;92;67;15m');
+  assert.equal(stripAnsi(hl), stripAnsi(line), 'highlighting does not change visible text');
+  assert.ok(hl.includes('48;2;92;67;15'), 'background applied to the range');
+  assert.ok(hl.includes('\x1b[49m'), 'background restored after the range');
+});
+
+test('render: mouse selection highlights the selected cells', () => {
+  const st = baseState({
+    items: [{ type: 'assistant', id: 'a1', text: 'hello copying world', reasoning: '', streaming: false, hasToolCalls: false }],
+    selection: { anchor: { x: 0, y: 1 }, head: { x: 40, y: 3 } },
+  });
+  const f = frameLines(st, { height: 24, level: 3 });
+  assert.ok(f.frame.includes('48;2;92;67;15'), 'selection uses the accentSoft background');
+  const plain = frameLines(baseState({ items: st.items }), { height: 24, level: 3 });
+  assert.ok(!plain.frame.includes('48;2;92;67;15'), 'no highlight without a selection');
+});
+
+test('ux: mouse drag copies the selected transcript text; plain click does not', () => {
+  const { app, restore } = isolatedTui();
+  try {
+    app.state.items = [
+      { type: 'user', text: 'say something worth copying', at: Date.now() },
+      { type: 'assistant', id: 'a1', text: 'the deploy key is hunter2 ok', reasoning: '', streaming: false, hasToolCalls: false },
+    ];
+    const P = createPainter(3);
+    const frame = renderFrame(app.state, { width: 100, height: 30, P, now: Date.now() });
+    app._lastLines = frame.split('\r\n');
+    const plainLines = frame.split('\r\n').map((l) => stripAnsi(l));
+    const row = plainLines.findIndex((l) => l.includes('hunter2'));
+    assert.ok(row >= 0, 'fixture text rendered');
+    const x0 = plainLines[row].indexOf('hunter2');
+    let copied = null;
+    app.copyToClipboard = async (text) => { copied = text; };
+    app.onKey({ name: 'mouse-down', x: x0, y: row });
+    app.onKey({ name: 'mouse-drag', x: x0 + 4, y: row });
+    assert.ok(app.state.selection, 'selection active while dragging');
+    app.onKey({ name: 'mouse-up', x: x0 + 6, y: row });
+    assert.equal(copied, 'hunter2');
+    assert.ok(app.state.selection, 'highlight kept after release (terminal-style)');
+
+    copied = null;
+    app.onKey({ name: 'mouse-down', x: x0, y: row });
+    app.onKey({ name: 'mouse-up', x: x0, y: row });
+    assert.equal(copied, null, 'plain click copies nothing');
+    assert.equal(app.state.selection, null, 'plain click clears the selection');
+
+    app.onKey({ name: 'mouse-down', x: x0, y: row });
+    app.onKey({ name: 'mouse-up', x: x0 + 6, y: row });
+    assert.equal(copied, 'hunter2');
+    app.onKey({ name: 'text', text: 'x' });
+    assert.equal(app.state.selection, null, 'typing clears the selection');
   } finally {
     restore();
   }
