@@ -681,3 +681,28 @@ test('health: v2 migration clears poisoned local model_not_found cooldowns only'
     else process.env.LEMURIX_CACHE_DIR = prev;
   }
 });
+
+test('health: clearProviderCooldowns clears only that provider and keeps history', async () => {
+  const { recordModelFailure, recordModelSuccess, clearProviderCooldowns, healthSnapshot } = await import('../src/health.js');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lemurix-health-clear-'));
+  const prev = process.env.LEMURIX_CACHE_DIR;
+  process.env.LEMURIX_CACHE_DIR = dir;
+  try {
+    const now = Date.now();
+    recordModelSuccess('groq/llama-3.3-70b', { now: now - 1000 });
+    recordModelFailure('groq/llama-3.3-70b', { code: 'rate_limited', message: '429' }, { now });
+    recordModelFailure('groq/retired-x', { code: 'model_not_found', message: 'gone' }, { now });
+    recordModelFailure('gemini/gemini-2.5-flash', { code: 'rate_limited', message: '429' }, { now });
+    assert.equal(clearProviderCooldowns('groq', { now }), 2, 'both groq cooldowns cleared');
+    const snap = healthSnapshot({ now });
+    assert.equal(snap.cooldowns['groq/llama-3.3-70b'], undefined);
+    assert.equal(snap.cooldowns['groq/retired-x'], undefined);
+    assert.ok(snap.cooldowns['gemini/gemini-2.5-flash'] > now, 'other provider untouched');
+    assert.equal(snap.models['groq/llama-3.3-70b'].failCount, 1, 'failure history kept (now degraded, not sidelined)');
+    assert.equal(clearProviderCooldowns('groq', { now }), 0, 'second clear is a no-op');
+    assert.equal(clearProviderCooldowns('nope-provider', { now }), 0);
+  } finally {
+    if (prev === undefined) delete process.env.LEMURIX_CACHE_DIR;
+    else process.env.LEMURIX_CACHE_DIR = prev;
+  }
+});

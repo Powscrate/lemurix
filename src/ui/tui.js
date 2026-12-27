@@ -12,12 +12,12 @@ import { resolveCandidates } from '../providers/router.js';
 import { runAgent } from '../agent/loop.js';
 import { PermissionManager, MODE_INFO, MODES, nextMode, normalizeMode } from '../permissions.js';
 import { SessionStore, newSession, sessionToMarkdown } from '../session.js';
-import { healthSnapshot } from '../health.js';
-import { createPainter, detectColorLevel, sanitizeTerminal } from '../util/ansi.js';
+import { clearProviderCooldowns, healthSnapshot } from '../health.js';
+import { createPainter, detectColorLevel, sanitizeTerminal, stripAnsi } from '../util/ansi.js';
 import { formatTokens, truncate, estimateTokens, parseModelSpec, maskKey } from '../util/misc.js';
 import { displayPath, expandHome } from '../paths.js';
 import { THEME, getGlyphs } from './theme.js';
-import { renderFrame, pickerFilteredEntries, filteredSessions, lastTurnFailed, EXAMPLE_PROMPTS, computeMentionMenu } from './render.js';
+import { buildHealthRows, renderFrame, pickerFilteredEntries, filteredSessions, lastTurnFailed, EXAMPLE_PROMPTS, computeMentionMenu } from './render.js';
 import { activeMention, expandFileMentions, listWorkspaceFiles } from '../util/mentions.js';
 import { KeyStream } from './keyboard.js';
 import * as Ed from './editor.js';
@@ -483,6 +483,7 @@ export class TuiApp {
     const height = Math.max(8, process.stdout.rows || 30);
     const frame = renderFrame(this.state, { width, height, P: this.P, theme: this.theme, glyphs: this.glyphs, now: Date.now() });
     this._lastLines = frame.split('\r\n');
+    this._trackSelection();
     try {
       process.stdout.write('\x1b[?2026h\x1b[H' + frame + '\x1b[?2026l');
     } catch {
@@ -555,6 +556,7 @@ export class TuiApp {
     this.state.readyCount = this.state.chips.filter((c) => c.state === 'connected').length;
     this.updateContextLimit();
     if (this.state.overlay?.type === 'model') this.rebuildModelOverlay();
+    if (this.state.overlay?.type === 'health') this._rebuildHealthOverlay();
     this.requestRender();
   }
 
@@ -657,6 +659,9 @@ export class TuiApp {
       if (key.name === 'alt-s' && !this.state.running && !this.state.compacting && !this.state.historySearch) {
         return this.openSessionsOverlay();
       }
+      if (key.name === 'alt-h' && !this.state.historySearch) {
+        return this.openHealthOverlay();
+      }
       if (key.name === 'alt-c' && !this.state.historySearch) {
         return this.openCopyOverlay();
       }
@@ -692,6 +697,7 @@ export class TuiApp {
       if (ov.type === 'model') return this.handleModelKey(key);
       if (ov.type === 'login') return this.handleLoginKey(key);
       if (ov.type === 'help') return this.handleHelpKey(key);
+      if (ov.type === 'health') return this.handleHealthKey(key);
       if (ov.type === 'sessions') return this.handleSessionsKey(key);
       if (ov.type === 'copy') return this.handleCopyKey(key);
       if (ov.type === 'queue') return this.handleQueueKey(key);
@@ -1208,6 +1214,9 @@ export class TuiApp {
         break;
       case 'providers':
         this.handleProvidersInfo();
+        break;
+      case 'health':
+        this.openHealthOverlay();
         break;
       case 'limits':
         await this.handleLimitsCommand();
@@ -1993,12 +2002,30 @@ export class TuiApp {
     return this._lastLines;
   }
 
-  /** Mouse-drag text selection over the rendered frame; copies on release. */
+  /**
+   * Mouse-drag text selection over the rendered frame; copies on release.
+   * The selection is anchored to a snapshot of the press-time frame plus the
+   * anchor row's text, so streaming output scrolling the transcript cannot
+   * corrupt it: flush() keeps the anchor glued via _trackSelection(), and
+   * release maps the pointer back into snapshot coordinates before copying.
+   */
   handleMouseSelection(key) {
     const st = this.state;
     const pt = { x: Math.max(0, key.x || 0), y: Math.max(0, key.y || 0) };
     if (key.name === 'mouse-down') {
-      st.selection = { anchor: pt, head: pt };
+      const lines = this._frameLines();
+      const anchorText = stripAnsi(lines[pt.y] || '');
+      st.selection = {
+        anchor: { ...pt },
+        head: { ...pt },
+        origin: { ...pt },
+        snapshot: lines,
+        anchorText,
+        anchorPrefix: anchorText.slice(0, pt.x + 1),
+        // A blank anchor row has no fingerprint to track through a
+        // scrolling stream; it falls back to press-time coordinates.
+        detached: !anchorText.trim(),
+      };
       this.requestRender();
       return;
     }
@@ -2006,9 +2033,16 @@ export class TuiApp {
     st.selection.head = pt;
     this.requestRender();
     if (key.name !== 'mouse-up') return;
-    const sel = normalizedSelection(st.selection.anchor, st.selection.head);
+    const selState = st.selection;
+    const origin = selState.origin || selState.anchor;
+    // Streaming may have scrolled the content since the press: undo the
+    // anchor's drift (anchor.y - origin.y) to map the head back into the
+    // snapshot's coordinate space.
+    const dy = selState.anchor.y - origin.y;
+    const snapHead = { x: selState.head.x, y: Math.max(0, selState.head.y - dy) };
+    const sel = normalizedSelection(origin, snapHead);
     const clicked = sel.x0 === sel.x1 && sel.y0 === sel.y1;
-    const text = clicked ? '' : selectionTextFromLines(this._frameLines(), sel);
+    const text = clicked ? '' : selectionTextFromLines(selState.snapshot || this._frameLines(), sel);
     if (!clicked && text.trim()) {
       this._runAsync(this.copyToClipboard(text, `Copied ${text.length} chars`));
       // Keep the highlight (like a terminal selection) until the next
@@ -2016,6 +2050,34 @@ export class TuiApp {
     } else {
       st.selection = null;
       this.requestRender();
+    }
+  }
+
+  /** Re-anchor an active selection after a frame rewrite (streaming, spinners). */
+  _trackSelection() {
+    const sel = this.state.selection;
+    if (!sel || sel.detached || !sel.anchorText || !Array.isArray(this._lastLines)) return;
+    let found = -1;
+    let best = Infinity;
+    for (let y = 0; y < this._lastLines.length; y++) {
+      if (stripAnsi(this._lastLines[y] || '') !== sel.anchorText) continue;
+      const d = Math.abs(y - sel.anchor.y);
+      if (d < best) { best = d; found = y; }
+    }
+    if (found < 0 && sel.anchorPrefix && sel.anchorPrefix.length >= 12) {
+      // The anchor row itself is the growing stream line: its prefix is
+      // stable even though appended text changed the full row.
+      for (let y = 0; y < this._lastLines.length; y++) {
+        if (!stripAnsi(this._lastLines[y] || '').startsWith(sel.anchorPrefix)) continue;
+        const d = Math.abs(y - sel.anchor.y);
+        if (d < best) { best = d; found = y; }
+      }
+    }
+    if (found < 0) { sel.detached = true; return; } // anchor scrolled off-screen
+    const dy = found - sel.anchor.y;
+    if (dy !== 0) {
+      sel.anchor.y = found;
+      sel.head.y = Math.max(0, sel.head.y + dy);
     }
   }
 
@@ -2121,6 +2183,87 @@ export class TuiApp {
     else if (k === 'pagedown') ov.scroll = (ov.scroll || 0) + 12;
     else if (k === 'home') ov.scroll = 0;
     else if (k === 'end') ov.scroll = 99_999;
+    else return;
+    this.requestRender();
+  }
+
+  openHealthOverlay() {
+    this.state.overlay = { type: 'health', index: 0, scroll: 0, rows: [] };
+    this._rebuildHealthOverlay();
+    this.requestRender();
+  }
+
+  _rebuildHealthOverlay() {
+    const ov = this.state.overlay;
+    if (!ov || ov.type !== 'health') return;
+    ov.rows = buildHealthRows(this.state, healthSnapshot(), { P: this.P, theme: this.theme, glyphs: this.glyphs, now: Date.now() });
+    const count = ov.rows.filter((r) => r.kind === 'provider').length;
+    ov.index = Math.max(0, Math.min(Math.max(0, count - 1), ov.index || 0));
+  }
+
+  _healthSelectedProviderId() {
+    const ov = this.state.overlay;
+    if (!ov || ov.type !== 'health') return null;
+    const ids = (ov.rows || []).filter((r) => r.kind === 'provider').map((r) => r.providerId);
+    if (!ids.length) return null;
+    return ids[Math.max(0, Math.min(ids.length - 1, ov.index || 0))] || null;
+  }
+
+  _healthProviderName(providerId) {
+    return this.state.catalog?.providers.find((p) => p.id === providerId)?.name
+      || (this.state.chips || []).find((c) => c.id === providerId)?.name
+      || providerId;
+  }
+
+  handleHealthKey(key) {
+    const ov = this.state.overlay;
+    if (!ov || ov.type !== 'health') return;
+    const k = key.name;
+    const count = (ov.rows || []).filter((r) => r.kind === 'provider').length;
+    const move = (d) => { ov.index = Math.max(0, Math.min(Math.max(0, count - 1), (ov.index || 0) + d)); };
+    if (k === 'escape' || k === 'ctrl-c' || (k === 'text' && key.text.trim().toLowerCase() === 'q')) {
+      this.state.overlay = null;
+      this.requestRender();
+      return;
+    }
+    if (k === 'text' && key.text === 'r') {
+      this._rebuildHealthOverlay();
+      this.toast('Provider health refreshed', 'info', 1200);
+      this._runAsync(this.loadCatalog({ refresh: true, silent: true }));
+      this.requestRender();
+      return;
+    }
+    if (k === 'text' && key.text === 'x') {
+      const pid = this._healthSelectedProviderId();
+      const name = this._healthProviderName(pid);
+      const cleared = pid ? clearProviderCooldowns(pid) : 0;
+      this._rebuildHealthOverlay();
+      this.toast(
+        cleared
+          ? `Cleared ${cleared} cooldown(s) for ${name} — those models may fail again immediately`
+          : `No active cooldowns for ${name}`,
+        cleared ? 'success' : 'warn',
+        2600,
+      );
+      this.requestRender();
+      return;
+    }
+    if (k === 'enter') {
+      const pid = this._healthSelectedProviderId();
+      if (!pid) return;
+      const chip = (this.state.chips || []).find((c) => c.id === pid);
+      const provider = this.state.catalog?.providers.find((p) => p.id === pid);
+      if (chip?.state === 'unconfigured') this.toast(`Connect it with /login ${pid}`, 'info', 2200);
+      else if (chip?.state === 'offline' && provider?.startHint) this.toast(provider.startHint, 'info', 2800);
+      else this.toast(`${this._healthProviderName(pid)}: press x to clear any cooldowns`, 'info', 2200);
+      return;
+    }
+    if (k === 'up' || k === 'wheel-up' || k === 'history-prev') move(-1);
+    else if (k === 'down' || k === 'wheel-down' || k === 'history-next') move(1);
+    else if (k === 'pageup') move(-10);
+    else if (k === 'pagedown') move(10);
+    else if (k === 'home') move(-9999);
+    else if (k === 'end') move(9999);
     else return;
     this.requestRender();
   }
@@ -2746,8 +2889,9 @@ export class TuiApp {
   }
 
   onAgentEvent(ev) {
-    // Streaming output rewrites the frame under any mouse selection.
-    if (this.state.selection && (ev.type === 'text_delta' || ev.type === 'reasoning_delta')) this.state.selection = null;
+    // Streaming deltas rewrite the frame under any mouse selection, but the
+    // selection now tracks its anchor row (see _trackSelection) and copies
+    // from its press-time snapshot, so it survives the stream untouched.
     if (this.disposed) return;
     const st = this.state;
     switch (ev.type) {

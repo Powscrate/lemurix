@@ -333,7 +333,7 @@ test('render: slash command menu appears only for a bare slash query and selects
   assert.match(f.text, /\/help/);
   assert.match(f.text, /\/model/);
   // selected row follows slashIndex; selecting a command far down scrolls it into view
-  const stLast = baseState({ input: { value: '/', cursor: 1, history: [], historyIndex: -1, draft: '' }, slashIndex: 21 });
+  const stLast = baseState({ input: { value: '/', cursor: 1, history: [], historyIndex: -1, draft: '' }, slashIndex: 22 });
   assert.match(frameLines(stLast, { height: 44 }).text, /❯ \/quit/);
   const st2 = baseState({ input: { value: '/m', cursor: 2, history: [], historyIndex: -1, draft: '' }, slashIndex: 1 });
   const comp = computeComposer(st2, 90, createPainter(0), THEME, getGlyphs(st2.config));
@@ -661,11 +661,11 @@ test('render: approval overlay shows preview, warning, buttons and border', () =
 });
 
 test('render: help and sessions overlays render and scroll', () => {
-  const help = frameLines(baseState({ overlay: { type: 'help', scroll: 0 } }), { height: 38 });
+  const help = frameLines(baseState({ overlay: { type: 'help', scroll: 0 } }), { height: 40 });
   assert.match(help.text, /Help/);
   assert.match(help.text, /Keyboard/);
   assert.match(help.text, /Slash commands/);
-  const helpMid = frameLines(baseState({ overlay: { type: 'help', scroll: 32 } }), { height: 30 });
+  const helpMid = frameLines(baseState({ overlay: { type: 'help', scroll: 36 } }), { height: 30 });
   assert.match(helpMid.text, /Permission modes/);
   const helpBottom = frameLines(baseState({ overlay: { type: 'help', scroll: 9999 } }), { height: 28 });
   assert.match(helpBottom.text, /How Lemurix works/);
@@ -1512,6 +1512,144 @@ test('ux: mouse drag performs a real clipboard copy (OSC52 bytes + native helper
     }
     ks.destroy();
     fs.rmSync(binDir, { recursive: true, force: true });
+    restore();
+  }
+});
+
+test('ux: mouse selection survives streaming deltas and viewport scroll', async () => {
+  const { app, restore } = isolatedTui();
+  const prevEnv = { TMUX: process.env.TMUX, STY: process.env.STY };
+  const origWrite = process.stdout.write;
+  const capture = (fn) => { process.stdout.write = () => true; try { fn(); } finally { process.stdout.write = origWrite; } };
+  try {
+    delete app.flush; // real flush so selection tracking runs
+    delete process.env.TMUX; delete process.env.STY;
+    const F = (n) => ({ type: 'assistant', id: 'f' + n, text: 'filler line number ' + n, reasoning: '', streaming: false, hasToolCalls: false });
+    app.state.items = [
+      F(0),
+      { type: 'assistant', id: 'a1', text: 'the deploy key is hunter2 ok', reasoning: '', streaming: false, hasToolCalls: false },
+      F(1), F(2), F(3),
+    ];
+    capture(() => app.flush());
+    const plain1 = app._lastLines.map(stripAnsi);
+    const row1 = plain1.findIndex((l) => l.includes('hunter2'));
+    assert.ok(row1 > 0, 'fixture text rendered');
+    const x0 = plain1[row1].indexOf('hunter2');
+    let copied = null;
+    app.copyToClipboard = async (text) => { copied = text; };
+    app.onKey({ name: 'mouse-down', x: x0, y: row1 });
+    app.onKey({ name: 'mouse-drag', x: x0 + 3, y: row1 });
+    assert.ok(app.state.selection, 'selection active');
+    app.onAgentEvent({ type: 'text_delta', delta: '++' });
+    assert.ok(app.state.selection, 'streaming delta does not clear the selection');
+    app.onAgentEvent({ type: 'reasoning_delta', delta: '++' });
+    assert.ok(app.state.selection, 'reasoning delta does not clear the selection');
+    // Stream growth overflows the viewport and scrolls the transcript up.
+    app.state.items.push({ type: 'assistant', id: 'live', text: 'word '.repeat(220), reasoning: '', streaming: true, hasToolCalls: false });
+    capture(() => app.flush());
+    const row2 = app._lastLines.map(stripAnsi).findIndex((l) => l.includes('hunter2'));
+    assert.ok(row2 >= 0 && row2 < row1, `scroll shifted hunter2 up (${row1} -> ${row2})`);
+    assert.equal(app.state.selection.anchor.y, row2, 'anchor tracked the scroll');
+    app.flush = () => {};
+    app.onKey({ name: 'mouse-up', x: x0 + 6, y: row2 });
+    await delay(20);
+    assert.equal(copied, 'hunter2', 'release at the moved position copies the selected text');
+  } finally {
+    process.stdout.write = origWrite;
+    for (const [k, v] of Object.entries(prevEnv)) {
+      if (v === undefined) delete process.env[k]; else process.env[k] = v;
+    }
+    restore();
+  }
+});
+
+test('health dashboard: buildHealthRows buckets providers by live health', async () => {
+  const { buildHealthRows } = await import('../src/ui/render.js');
+  const now = Date.now();
+  const state = {
+    chips: [
+      { id: 'groq', name: 'Groq', state: 'connected' },
+      { id: 'cerebras', name: 'Cerebras', state: 'connected' },
+      { id: 'ollama', name: 'Ollama', state: 'offline' },
+      { id: 'deepseek', name: 'DeepSeek', state: 'unconfigured' },
+    ],
+    catalog: {
+      providers: [
+        { id: 'groq', name: 'Groq', tierLabel: 'Free tier' },
+        { id: 'cerebras', name: 'Cerebras', tierLabel: 'Free tier' },
+        { id: 'ollama', name: 'Ollama', tierLabel: 'Local', local: true, startHint: 'ollama serve' },
+        { id: 'deepseek', name: 'DeepSeek', tierLabel: 'Pay as you go' },
+      ],
+      byProvider: {
+        groq: { models: [{ id: 'a', free: true }, { id: 'b' }] },
+        cerebras: { models: [{ id: 'c' }] },
+        ollama: { models: [] },
+        deepseek: { models: [] },
+      },
+    },
+  };
+  const health = {
+    models: {
+      'groq/llama-3.3-70b': { ok: false, lastErrorCode: 'rate_limited', lastError: '429', lastFailAt: now - 1000, failCount: 1, cooldownUntil: now + 240_000 },
+      'cerebras/glm-4.7': { ok: false, lastErrorCode: 'model_not_found', lastError: 'gone', lastFailAt: now - 3_600_000, failCount: 2, cooldownUntil: 0 },
+      'cerebras/llama-3.3-70b': { ok: true, lastOkAt: now - 120_000, okCount: 3 },
+    },
+    statuses: {
+      'groq/llama-3.3-70b': { status: 'failed', cooldownUntil: now + 240_000, lastErrorCode: 'rate_limited' },
+      'cerebras/glm-4.7': { status: 'degraded' },
+      'cerebras/llama-3.3-70b': { status: 'ok' },
+    },
+    cooldowns: { 'groq/llama-3.3-70b': now + 240_000 },
+  };
+  const rows = buildHealthRows(state, health, { now });
+  const byId = Object.fromEntries(rows.filter((r) => r.kind === 'provider').map((r) => [r.providerId, r]));
+  assert.equal(byId.groq.bucket, 'cooling');
+  assert.equal(byId.cerebras.bucket, 'degraded');
+  assert.equal(byId.ollama.bucket, 'offline');
+  assert.equal(byId.deepseek.bucket, 'unconfigured');
+  assert.match(byId.groq.meta, /releases in 4m/);
+  assert.match(byId.ollama.meta, /ollama serve/);
+  assert.ok(rows.some((r) => r.kind === 'detail' && r.text.includes('groq/llama-3.3-70b') && r.text.includes('rate_limited')), 'cooling detail names the spec and code');
+  assert.deepEqual(rows.find((r) => r.kind === 'summary').counts, { cooling: 1, degraded: 1, offline: 1, unconfigured: 1 });
+});
+
+test('ux: Alt+H and /health open the provider health dashboard; x clears cooldowns', async () => {
+  const { app, restore } = isolatedTui();
+  try {
+    const { recordModelFailure } = await import('../src/health.js');
+    const now = Date.now();
+    recordModelFailure('groq/llama-3.3-70b', { code: 'rate_limited', message: '429 slow down' }, { now });
+    app.state.chips = [
+      { id: 'groq', name: 'Groq', state: 'connected' },
+      { id: 'ollama', name: 'Ollama', state: 'offline' },
+    ];
+    app.state.catalog = {
+      providers: [
+        { id: 'groq', name: 'Groq', tierLabel: 'Free tier' },
+        { id: 'ollama', name: 'Ollama', tierLabel: 'Local', local: true, startHint: 'ollama serve' },
+      ],
+      byProvider: { groq: { models: [{ id: 'x' }] }, ollama: { models: [] } },
+    };
+    app.onKey({ name: 'alt-h' });
+    assert.equal(app.state.overlay?.type, 'health', 'Alt+H opens the dashboard');
+    assert.equal(app._healthSelectedProviderId(), 'groq', 'cooling provider is selected first');
+    const frame = stripAnsi(renderFrame(app.state, { width: 100, height: 30, P: createPainter(0), now: Date.now() }));
+    assert.ok(frame.includes('Provider health') && frame.includes('COOLING DOWN') && frame.includes('releases in'), 'dashboard renders the cooling state');
+    app.onKey({ name: 'down' });
+    assert.equal(app._healthSelectedProviderId(), 'ollama', 'down moves the highlight');
+    app.onKey({ name: 'up' });
+    app.onKey({ name: 'text', text: 'x' });
+    await delay(20);
+    assert.equal(
+      app.state.overlay.rows.find((r) => r.kind === 'provider' && r.providerId === 'groq').bucket,
+      'degraded',
+      'x cleared the cooldown; failure history remains as degraded',
+    );
+    app.onKey({ name: 'escape' });
+    assert.equal(app.state.overlay, null, 'Esc closes the dashboard');
+    await app.runSlash('/health');
+    assert.equal(app.state.overlay?.type, 'health', '/health reopens the dashboard');
+  } finally {
     restore();
   }
 });

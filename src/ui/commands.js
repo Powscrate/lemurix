@@ -14,6 +14,7 @@ export const TUI_COMMANDS = [
   { name: 'export', args: '[file]', desc: 'Save this conversation as Markdown' },
   { name: 'add-dir', args: '<path>', desc: 'Allow tools to access another folder this session' },
   { name: 'providers', args: '', desc: 'Show provider status and setup hints' },
+  { name: 'health', args: '', desc: 'Provider health dashboard — cooldowns, degraded models, offline locals' },
   { name: 'limits', args: '', desc: 'Show live OpenRouter usage and free daily quota' },
   { name: 'status', args: '', desc: 'Show session, model, mode and usage' },
   { name: 'verbose', args: '', desc: 'Toggle expanded tool output' },
