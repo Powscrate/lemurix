@@ -124,8 +124,10 @@ Click-free approval modal: **←/→** choose, **Enter** confirm, **1/2/3** quic
 | In model picker: `Ctrl+F` / `Ctrl+B` / `Ctrl+T` | Toggle free-only filter · toggle favorites-only filter · pin/unpin the selected model (`★`) |
 | `Ctrl+O` · click a tool block | Expand/collapse tool output — clicking a tool toggles only that tool, `Ctrl+O` toggles all (on the OpenRouter login screen it starts browser sign-in instead) |
 | `Ctrl+T` · click a thought block | Expand/collapse model reasoning — clicking a thought toggles only that thought, `Ctrl+T` toggles all |
+| `!<command>` | Run a shell command directly without a model call — output joins the conversation as context (blocked in Plan mode and for catastrophic commands; `Esc` aborts) |
+| Scrollbar click | Click the transcript scrollbar track (above/below the thumb) to page toward older / newer entries |
 | Click answer header · click a past message · double-click | Click an answer's header to copy it · click a past message's header to load it into the composer and branch the conversation on send (`Esc` cancels) · double-click selects a word, triple-click the whole line |
-| `Ctrl+L` | Force a full redraw |
+| `Ctrl+L` | Force a full redraw and jump to the latest output |
 | `Ctrl+U`, `Ctrl+W`, `Ctrl+A/E`, `Ctrl+K`, word keys | Standard line editing (also works in overlays) |
 
 Bracketed paste is supported, including multi-line pastes into the composer. A right-edge scrollbar, footer elapsed time (`◆ 42s`) and `N queued` badge keep long runs readable. When the transcript is scrolled up the footer shows `↑ N lines · PgDn/End to follow`; sending a message jumps back to the latest output.
@@ -135,6 +137,7 @@ Bracketed paste is supported, including multi-line pastes into the composer. A r
 | Command | What it does |
 | --- | --- |
 | `/help` | Scrollable help: keys, commands, modes, internals |
+| `/rewind` | Restore tracked files to a checkpoint taken before a turn (automatic in git workspaces; untracked files untouched) |
 | `/model [spec]` | Open the searchable model picker (free-only `Ctrl+F`, favorites `Ctrl+B`, pin `Ctrl+T`), or set e.g. `/model groq/openai/gpt-oss-120b`, `/model auto`, `/model mistral/mistral-small-latest` |
 | `/retry` | Retry the last prompt after an error, rate limit or cancellation |
 | `/queue` | Manage queued messages (`Alt+Q`): reorder, edit, remove while the agent runs |
