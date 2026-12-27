@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
-import { spawnSync } from 'node:child_process';
+import { spawnSync, execFile } from 'node:child_process';
 import { saveConfig, effectiveMode } from '../config.js';
 import { getProviders, getProvider, resolveBaseUrl } from '../providers/registry.js';
 import { getCatalog, modelsForProvider } from '../providers/catalog.js';
@@ -14,7 +14,8 @@ import { resolveCandidates } from '../providers/router.js';
 import { runAgent } from '../agent/loop.js';
 import { buildSystemPrompt, listInstructionFiles, readProjectInstructions, rememberNote } from '../agent/prompt.js';
 import { messagesTokens } from '../agent/context.js';
-import { getToolSchemas } from '../tools/index.js';
+import { getToolSchemas, executeTool } from '../tools/index.js';
+import { classifyCommand } from '../tools/shell.js';
 import {
   listBackgroundTasks, getBackgroundTask, killBackgroundTask,
   clearFinishedBackgroundTasks, drainCompletedNotifications, formatBackgroundTask,
@@ -763,6 +764,9 @@ export class TuiApp {
 
   _handleKey(key) {
     if (key.name === 'ctrl-l') {
+      // Redraw and jump back to the latest output.
+      this.state.scroll = 0;
+      this.state.selection = null;
       this.flush();
       return;
     }
@@ -827,6 +831,8 @@ export class TuiApp {
         // that thought, a tool header/output toggles that tool's details.
         // Clicks anywhere else (or without coordinates, e.g. legacy X10
         // reports) must not change anything here.
+        const sbPage = this._scrollbarPage(key);
+        if (sbPage) { this.scrollBy(sbPage); return; }
         const target = this._toggleTargetAt(key);
         if (target) {
           const item = (this.state.items || [])[target.index];
@@ -860,6 +866,7 @@ export class TuiApp {
       if (ov.type === 'help') return this.handleHelpKey(key);
       if (ov.type === 'health') return this.handleHealthKey(key);
       if (ov.type === 'keys') return this.handleKeysKey(key);
+      if (ov.type === 'rewind') return this.handleRewindKey(key);
       if (ov.type === 'diff') return this.handleDiffKey(key);
       if (ov.type === 'context') return this.handleContextKey(key);
       if (ov.type === 'tasks') return this.handleTasksKey(key);
@@ -1569,6 +1576,91 @@ export class TuiApp {
     st.selection = null;
   }
 
+  /** Run git in the workspace; resolves stdout, or null on any failure. */
+  _git(args) {
+    return new Promise((resolve) => {
+      execFile('git', ['-C', this.cwd, ...args], { encoding: 'utf8', timeout: 20_000, maxBuffer: 1_048_576 }, (err, stdout) => {
+        resolve(err ? null : String(stdout || ''));
+      });
+    });
+  }
+
+  /**
+   * Snapshot tracked files before an agent turn (`git stash create` makes
+   * a commit object without touching the worktree or index). Returns the
+   * hash, or null outside a git repo / on a clean tree. Keeps the last 20.
+   */
+  async _createCheckpoint(prompt) {
+    try {
+      const inside = await this._git(['rev-parse', '--is-inside-work-tree']);
+      if (!inside || !inside.trim()) return null;
+      const out = await this._git(['stash', 'create', '-m', 'lemurix checkpoint']);
+      const hash = (out || '').trim().split('\n')[0];
+      if (!/^[0-9a-f]{7,64}$/i.test(hash) || !this.session) return null;
+      const list = [...(this.session.checkpoints || []), { hash, at: Date.now(), prompt: truncate(String(prompt || ''), 80) }];
+      this.session.checkpoints = list.slice(-20);
+      try { this.store.save(this.session); } catch { /* best effort */ }
+      return hash;
+    } catch {
+      return null;
+    }
+  }
+
+  /** Restore tracked files to a checkpoint (untracked files untouched). */
+  async _restoreCheckpoint(hash) {
+    const out = await this._git(['checkout', hash, '--', '.']);
+    return out !== null;
+  }
+
+  openRewindOverlay() {
+    const rows = [...(this.session?.checkpoints || [])].reverse();
+    this.state.overlay = { type: 'rewind', rows, index: 0, scroll: 0, armed: null };
+    this.requestRender();
+  }
+
+  handleRewindKey(key) {
+    const ov = this.state.overlay;
+    if (!ov || ov.type !== 'rewind') return;
+    const k = key.name;
+    const rows = ov.rows || [];
+    const clamp = () => { ov.index = Math.max(0, Math.min(Math.max(0, rows.length - 1), ov.index || 0)); };
+    if (k === 'escape' || k === 'ctrl-c' || (k === 'text' && key.text.trim().toLowerCase() === 'q')) {
+      this.state.overlay = null;
+      this.requestRender();
+      return;
+    }
+    if (k === 'up' || k === 'wheel-up' || k === 'history-prev') { ov.index = (ov.index || 0) - 1; ov.armed = null; clamp(); }
+    else if (k === 'down' || k === 'wheel-down' || k === 'history-next') { ov.index = (ov.index || 0) + 1; ov.armed = null; clamp(); }
+    else if (k === 'pageup') { ov.index = (ov.index || 0) - 10; ov.armed = null; clamp(); }
+    else if (k === 'pagedown') { ov.index = (ov.index || 0) + 10; ov.armed = null; clamp(); }
+    else if (k === 'home') { ov.index = 0; ov.armed = null; clamp(); }
+    else if (k === 'end') { ov.index = rows.length - 1; ov.armed = null; clamp(); }
+    else if (k === 'enter') {
+      const row = rows[Math.max(0, Math.min(rows.length - 1, ov.index || 0))];
+      if (!row) return;
+      if (ov.armed !== row.hash) {
+        ov.armed = row.hash;
+        this.toast('Press Enter again to restore tracked files to this checkpoint.', 'warn', 3200);
+        this.requestRender();
+        return;
+      }
+      this.state.overlay = null;
+      this.requestRender();
+      this._runAsync((async () => {
+        const ok = await this._restoreCheckpoint(row.hash);
+        if (this.disposed) return;
+        this.toast(
+          ok
+            ? 'Files restored to checkpoint — untracked files untouched. Review with /diff.'
+            : 'Restore failed — the working tree may have conflicts. Check git status.',
+          ok ? 'success' : 'error', 4200);
+        this.requestRender();
+      })());
+      return;
+    } else return;
+    this.requestRender();
+  }
+
   undoLastExchange() {
     const st = this.state;
     if (st.running || st.compacting) {
@@ -1741,7 +1833,10 @@ export class TuiApp {
   abortRun() {
     const st = this.state;
     if (st.overlay?.type === 'queue') st.overlay = null;
-    if (st.runAbort) {
+    if (this._shellAbort) {
+      this._shellAbort.abort();
+      this.toast('Cancelling shell command…', 'warn', 1400);
+    } else if (st.runAbort) {
       st.runAbort.abort();
       const dropped = (st.queued || []).length;
       st.queued = [];
@@ -1766,6 +1861,63 @@ export class TuiApp {
     if (st.modelSpec && st.modelSpec !== 'auto') return false;
     const chips = st.chips || [];
     return chips.length > 0 && chips.every((c) => c.state !== 'connected');
+  }
+
+  /**
+   * `!command` direct shell: runs a user-typed command without the model
+   * and appends the call + output to the session, so the next turn can
+   * see what happened. Blocked in Plan mode and by the catastrophic
+   * classifier; Esc aborts via abortRun.
+   */
+  async runDirectShell(command) {
+    const st = this.state;
+    if (!this.session) this.session = newSession({ cwd: this.cwd, model: st.modelSpec, mode: st.mode });
+    const id = `sh${Date.now().toString(36)}${Math.floor(Math.random() * 1e4).toString(36)}`;
+    const item = {
+      type: 'tool', id, callId: id, name: 'run_command',
+      summary: `$ ${command}`, status: 'running',
+      startedAt: Date.now(), durationMs: 0, content: '', liveOutput: '',
+      meta: { kind: 'command' },
+    };
+    st.items.push(item);
+    const toolMsg = { role: 'tool', tool_call_id: id, name: 'run_command', content: '', meta: { kind: 'command' }, at: Date.now() };
+    this.session.messages.push(
+      { role: 'assistant', content: '', tool_calls: [{ id, type: 'function', function: { name: 'run_command', arguments: JSON.stringify({ command }) } }] },
+      toolMsg,
+    );
+    const ac = new AbortController();
+    this._shellAbort = ac;
+    st.running = true;
+    st.scroll = 0;
+    this.requestRender();
+    const started = Date.now();
+    let res;
+    try {
+      res = await executeTool('run_command', { command }, {
+        cwd: this.cwd,
+        sessionId: this.session.id,
+        signal: ac.signal,
+        extraRoots: this.permissions?.extraRoots || [],
+        onToolOutput: ({ text }) => {
+          item.liveOutput = (item.liveOutput + text).slice(-200_000);
+          this.requestRender();
+        },
+      });
+    } catch (err) {
+      res = { ok: false, content: `Error: ${err?.message || String(err)}`, meta: {}, isError: true };
+    }
+    const durationMs = Date.now() - started;
+    this._shellAbort = null;
+    st.running = false;
+    item.status = res.isError ? 'error' : 'ok';
+    item.durationMs = durationMs;
+    item.content = res.content || '';
+    item.liveOutput = item.content;
+    item.meta = { kind: 'command', command, exitCode: res.meta?.exitCode ?? (res.isError ? 1 : 0), durationMs };
+    toolMsg.content = item.content;
+    toolMsg.meta = item.meta;
+    try { this.store.save(this.session); } catch { /* best effort */ }
+    this.requestRender();
   }
 
   async submitInput() {
@@ -1800,7 +1952,7 @@ export class TuiApp {
       this.toast('Compacting… press Esc to cancel first.', 'warn', 2000);
       return;
     }
-    if (!text.startsWith('/') && this._needsProviderSetup()) {
+    if (!text.startsWith('/') && !text.startsWith('!') && this._needsProviderSetup()) {
       // First-run dead end avoided: instead of failing the turn after the
       // user hits Enter, open provider setup and keep their typed draft.
       this.handleLoginCommand('');
@@ -1819,6 +1971,24 @@ export class TuiApp {
     st.scroll = 0;
     if (text.startsWith('/')) {
       await this.runSlash(text);
+      return;
+    }
+    if (text.startsWith('!')) {
+      const command = text.slice(1).trim();
+      if (!command) {
+        this.toast('Type a command after ! — e.g. !git status', 'warn', 2000);
+        return;
+      }
+      if (st.mode === 'plan') {
+        this.toast('Shell commands are blocked in Plan mode — press Shift+Tab to switch mode.', 'warn', 3000);
+        return;
+      }
+      const cls = classifyCommand(command);
+      if (cls.level === 'blocked') {
+        this.toast(`Blocked (${cls.reason || 'dangerous command'}): ${truncate(command, 60)}`, 'error', 3600);
+        return;
+      }
+      await this.runDirectShell(command);
       return;
     }
     this._applyEditBranch();
@@ -1850,6 +2020,9 @@ export class TuiApp {
         break;
       case 'undo':
         this.undoLastExchange();
+        break;
+      case 'rewind':
+        this.openRewindOverlay();
         break;
       case 'queue':
         this.openQueueOverlay();
@@ -2948,6 +3121,29 @@ export class TuiApp {
    * transcript row is viewStart + (y - 1). Coordinate-less clicks return
    * null — they cannot be localized to one block, so they toggle nothing.
    */
+  /**
+   * Clicking the scrollbar track pages the transcript (+10 toward older
+   * entries above the thumb, -10 toward the latest below it). Uses the
+   * same thumb geometry as renderFrame; returns 0 for non-scrollbar clicks.
+   */
+  _scrollbarPage(key) {
+    if (key.x == null || key.y == null) return 0;
+    const st = this.state;
+    if (st.overlay || !(st.maxScroll > 0)) return 0;
+    const find = st._find;
+    if (!find || !Array.isArray(this._lastLines) || !this._lastLines.length) return 0;
+    const lineLen = stripAnsi(this._lastLines[0] || '').length;
+    if (key.x < lineLen - 1) return 0;
+    if (key.y < 1 || key.y > find.bodyH) return 0;
+    const bodyH = find.bodyH;
+    const thumbH = Math.max(1, Math.min(bodyH, Math.round((bodyH / (bodyH + st.maxScroll)) * bodyH)));
+    const thumbTop = Math.round((st.scroll / st.maxScroll) * (bodyH - thumbH));
+    const row = key.y - 1;
+    if (row < thumbTop) return 10;
+    if (row >= thumbTop + thumbH) return -10;
+    return 0;
+  }
+
   _toggleTargetAt(key) {
     if (key.x == null || key.y == null) return null;
     const st = this.state;
@@ -3368,6 +3564,32 @@ export class TuiApp {
       const selNow = Math.max(0, Math.min(list.length - 1, ov.index || 0));
       const target = list[selNow];
       ov.rename = { id: target.id, value: String(target.title || ''), cursor: String(target.title || '').length };
+      this.requestRender();
+      return;
+    }
+    if (k !== 'delete') ov.confirmDelete = null;
+    if (k === 'delete' && list.length) {
+      const selNow = Math.max(0, Math.min(list.length - 1, ov.index || 0));
+      const target = list[selNow];
+      if (this.session?.id === target.id) {
+        this.toast('That is the current session — start a /new session before deleting it.', 'warn', 3200);
+        return;
+      }
+      if (ov.confirmDelete !== target.id) {
+        ov.confirmDelete = target.id;
+        this.toast(`Press Delete again to permanently delete "${truncate(String(target.title || 'Untitled'), 40)}".`, 'warn', 3200);
+        this.requestRender();
+        return;
+      }
+      ov.confirmDelete = null;
+      try {
+        this.store.delete(target.id);
+        ov.list = (ov.list || []).filter((s) => s.id !== target.id);
+        ov.index = Math.max(0, Math.min(Math.max(0, ov.list.length - 1), ov.index || 0));
+        this.toast(`Deleted session "${truncate(String(target.title || 'Untitled'), 40)}".`, 'success', 2600);
+      } catch (err) {
+        this.toast('Delete failed: ' + (err?.message || err), 'warn', 3000);
+      }
       this.requestRender();
       return;
     }
@@ -3836,6 +4058,7 @@ export class TuiApp {
     st.currentStreamId = null;
     const ac = new AbortController();
     st.runAbort = ac;
+    await this._createCheckpoint(shownText);
     this.requestRender();
     try {
       await this.refreshOfflineLocals();

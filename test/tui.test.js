@@ -334,7 +334,7 @@ test('render: slash command menu appears only for a bare slash query and selects
   assert.match(f.text, /\/help/);
   assert.match(f.text, /\/model/);
   // selected row follows slashIndex; selecting a command far down scrolls it into view
-  const stLast = baseState({ input: { value: '/', cursor: 1, history: [], historyIndex: -1, draft: '' }, slashIndex: 30 });
+  const stLast = baseState({ input: { value: '/', cursor: 1, history: [], historyIndex: -1, draft: '' }, slashIndex: 31 });
   assert.match(frameLines(stLast, { height: 44 }).text, /❯ \/quit/);
   const st2 = baseState({ input: { value: '/m', cursor: 2, history: [], historyIndex: -1, draft: '' }, slashIndex: 1 });
   const comp = computeComposer(st2, 90, createPainter(0), THEME, getGlyphs(st2.config));
@@ -665,11 +665,11 @@ test('render: help and sessions overlays render and scroll', () => {
   const help = frameLines(baseState({ overlay: { type: 'help', scroll: 0 } }), { height: 41 });
   assert.match(help.text, /Help/);
   assert.match(help.text, /Keyboard/);
-  const helpSlash = frameLines(baseState({ overlay: { type: 'help', scroll: 30 } }), { height: 41 });
+  const helpSlash = frameLines(baseState({ overlay: { type: 'help', scroll: 32 } }), { height: 41 });
   assert.match(helpSlash.text, /Slash commands/);
   assert.match(helpSlash.text, /\/diff/);
   assert.match(helpSlash.text, /\/edit/);
-  const helpMid = frameLines(baseState({ overlay: { type: 'help', scroll: 50 } }), { height: 30 });
+  const helpMid = frameLines(baseState({ overlay: { type: 'help', scroll: 54 } }), { height: 30 });
   assert.match(helpMid.text, /Permission modes/);
   const helpBottom = frameLines(baseState({ overlay: { type: 'help', scroll: 9999 } }), { height: 28 });
   assert.match(helpBottom.text, /How Lemurix works/);
@@ -2440,6 +2440,159 @@ test('tui: /keys shows the cooling reason and Enter validates a key live', async
     stored = listStoredCredentials({ id: 'groq' });
     assert.equal(stored[0].lastErrorCode, 'auth_error', 'failed validation is recorded on the key');
     assert.ok(stored[0].cooldownUntil > Date.now(), 'failed validation quarantines the key');
+  } finally {
+    restore();
+  }
+});
+
+
+test('ux: !command runs a shell command directly and feeds its output back as context', async () => {
+  const { app, restore } = isolatedTui();
+  try {
+    app.state.input.value = '!printf hello-shell';
+    app.state.input.cursor = app.state.input.value.length;
+    await app.submitInput();
+    const item = app.state.items.at(-1);
+    assert.equal(item.type, 'tool');
+    assert.equal(item.name, 'run_command');
+    assert.equal(item.status, 'ok');
+    assert.match(item.content, /hello-shell/);
+    const toolMsg = app.session.messages.at(-1);
+    assert.equal(toolMsg.role, 'tool');
+    assert.match(toolMsg.content, /hello-shell/, 'output lands in session context for the next turn');
+    assert.equal(app.state.running, false, 'shell run releases the busy state');
+
+    // Plan mode blocks direct shell.
+    const before = app.state.items.length;
+    app.state.mode = 'plan';
+    app.state.input.value = '!printf nope';
+    app.state.input.cursor = app.state.input.value.length;
+    await app.submitInput();
+    assert.equal(app.state.items.length, before, 'plan mode runs no shell command');
+    app.state.mode = 'auto';
+
+    // Catastrophic commands are refused by the classifier (fork bomb pattern).
+    app.state.input.value = '! :() { :|:& };:';
+    app.state.input.cursor = app.state.input.value.length;
+    await app.submitInput();
+    assert.equal(app.state.items.length, before, 'blocked command creates no tool item');
+  } finally {
+    restore();
+  }
+});
+
+test('rewind: checkpoint snapshots tracked state and restore rewinds files', async () => {
+  const { app, restore } = isolatedTui();
+  const { execFileSync } = await import('node:child_process');
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'lemurix-git-'));
+  try {
+    const git = (args) => execFileSync('git', ['-C', repo, ...args], { encoding: 'utf8' });
+    git(['init', '-q']);
+    git(['config', 'user.email', 't@t.t']);
+    git(['config', 'user.name', 't']);
+    fs.writeFileSync(path.join(repo, 'a.txt'), 'v1\n');
+    git(['add', '-A']);
+    git(['commit', '-qm', 'init']);
+    app.cwd = repo;
+
+    // Clean tree: nothing to snapshot. Overlay shows the empty state.
+    assert.equal(await app._createCheckpoint('clean'), null, 'clean tree creates no checkpoint');
+    app.openRewindOverlay();
+    const emptyFrame = renderFrame(app.state, { width: 100, height: 24, P: createPainter(3), now: Date.now() });
+    assert.match(stripAnsi(emptyFrame), /No checkpoints yet/);
+    app.state.overlay = null;
+
+    // Dirty tree: checkpoint captures v2; later edits rewind back to it.
+    fs.writeFileSync(path.join(repo, 'a.txt'), 'v2\n');
+    const hash = await app._createCheckpoint('edit a');
+    assert.match(hash, /^[0-9a-f]{40}$/, 'checkpoint hash created for a dirty tree');
+    assert.equal(app.session.checkpoints.length, 1);
+    fs.writeFileSync(path.join(repo, 'a.txt'), 'v3\n');
+    fs.writeFileSync(path.join(repo, 'unrelated.txt'), 'keep me\n');
+    assert.ok(await app._restoreCheckpoint(hash), 'restore succeeds');
+    assert.equal(fs.readFileSync(path.join(repo, 'a.txt'), 'utf8'), 'v2\n', 'tracked file rewound to the checkpoint');
+    assert.ok(fs.existsSync(path.join(repo, 'unrelated.txt')), 'untracked files are untouched');
+
+    // Overlay lists the checkpoint newest-first with its prompt.
+    app.openRewindOverlay();
+    assert.equal(app.state.overlay.type, 'rewind');
+    assert.equal(app.state.overlay.rows[0].hash, hash);
+    assert.equal(app.state.overlay.rows[0].prompt, 'edit a');
+  } finally {
+    restore();
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+test('ux: clicking the scrollbar track pages the transcript', () => {
+  const { app, restore } = isolatedTui();
+  try {
+    app.state.items = Array.from({ length: 40 }, (_, i) => ({
+      type: 'assistant', id: `a${i}`, text: `block ${i} with some text to render`, reasoning: '', streaming: false, hasToolCalls: false,
+    }));
+    const render = (scroll) => {
+      app.state.scroll = scroll;
+      const frame = renderFrame(app.state, { width: 100, height: 20, P: createPainter(3), now: Date.now() });
+      app._lastLines = frame.split('\r\n');
+      return frame;
+    };
+    render(0);
+    const max = app.state.maxScroll;
+    assert.ok(max > 20, `transcript overflows (maxScroll=${max})`);
+    const bodyH = app.state._find.bodyH;
+    const colX = stripAnsi(app._lastLines[0]).length - 1;
+    const mid = Math.floor(max / 2);
+    render(mid);
+    app.onKey({ name: 'mouse-click', x: colX, y: 1 });
+    assert.ok(app.state.scroll > mid, 'click above the thumb pages toward older entries');
+    const afterUp = app.state.scroll;
+    render(afterUp);
+    app.onKey({ name: 'mouse-click', x: colX, y: bodyH });
+    assert.ok(app.state.scroll < afterUp, 'click below the thumb pages toward the latest entries');
+  } finally {
+    restore();
+  }
+});
+
+test('ux: sessions overlay deletes with Delete pressed twice, never the current session', () => {
+  const { app, restore } = isolatedTui();
+  try {
+    let deleted = null;
+    app.store = {
+      save: () => {}, load: () => null, list: () => [],
+      delete: (id) => { deleted = id; return id; },
+      rename: () => {},
+    };
+    app.session = { id: 'ses_current0000', messages: [] };
+    app.state.overlay = {
+      type: 'sessions', index: 0, query: '', rename: null,
+      list: [
+        { id: 'ses_aaaaaaaaaa', title: 'Old session', updatedAt: Date.now() - 60000, messageCount: 3, model: 'auto' },
+        { id: 'ses_current0000', title: 'Current one', updatedAt: Date.now(), messageCount: 1, model: 'auto' },
+      ],
+    };
+    app.onKey({ name: 'delete' });
+    assert.equal(deleted, null, 'first Delete only arms the confirmation');
+    assert.equal(app.state.overlay.confirmDelete, 'ses_aaaaaaaaaa');
+    app.onKey({ name: 'delete' });
+    assert.equal(deleted, 'ses_aaaaaaaaaa', 'second Delete removes the session');
+    assert.equal(app.state.overlay.list.length, 1);
+    // The current session is protected.
+    app.onKey({ name: 'delete' });
+    app.onKey({ name: 'delete' });
+    assert.equal(deleted, 'ses_aaaaaaaaaa', 'current session cannot be deleted');
+    assert.equal(app.state.overlay.list.length, 1);
+  } finally {
+    restore();
+  }
+});
+
+test('ux: Ctrl+L redraws and jumps back to the latest output', () => {
+  const { app, restore } = isolatedTui();
+  try {
+    app.state.scroll = 7;
+    app.onKey({ name: 'ctrl-l' });
+    assert.equal(app.state.scroll, 0, 'Ctrl+L returns to the bottom of the transcript');
   } finally {
     restore();
   }

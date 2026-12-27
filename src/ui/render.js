@@ -151,7 +151,7 @@ export function renderFooter(state, width, P, theme, glyphs, now = Date.now()) {
     else if (ov.type === 'login') left = ov.stage === 'pick' ? '  ' + key('↑↓') + txt(' move') + dot + key('Enter') + txt(' connect') + dot + key('Esc') + txt(' close') : '  ' + key('Enter') + txt(' verify & save') + dot + key('Esc') + txt(' back');
     else if (ov.type === 'help') left = '  ' + key('↑↓ / PgUp / PgDn') + txt(' scroll') + dot + key('Esc') + txt(' close');
     else if (ov.type === 'health') left = '  ' + key('↑↓') + txt(' move') + dot + key('r') + txt(' refresh') + dot + key('x') + txt(' clear cooldowns') + dot + key('Esc') + txt(' close');
-    else if (ov.type === 'sessions') left = '  ' + key('↑↓') + txt(' move') + dot + key('type') + txt(' search') + dot + key('F2') + txt(' rename') + dot + key('Enter') + txt(' resume') + dot + key('Esc') + txt(' close');
+    else if (ov.type === 'sessions') left = '  ' + key('↑↓') + txt(' move') + dot + key('type') + txt(' search') + dot + key('F2') + txt(' rename') + dot + key('Enter') + txt(' resume') + dot + key('Del') + txt(' delete') + dot + key('Esc') + txt(' close');
     else if (ov.type === 'tasks') left = '  ' + key('↑↓') + txt(' move') + dot + key('x') + txt(' kill') + dot + key('o') + txt(' output') + dot + key('r') + txt(' refresh') + dot + key('c') + txt(' clear') + dot + key('Esc') + txt(' close');
     else if (ov.type === 'context') left = '  ' + key('↑↓ / PgUp / PgDn') + txt(' scroll') + dot + key('Esc') + txt(' close');
     else if (ov.type === 'queue') left = '  ' + key('↑↓') + txt(' select') + dot + key('Shift+↑↓') + txt(' reorder') + dot + key('Enter') + txt(' edit') + dot + key('⌫') + txt(' remove') + dot + key('Esc') + txt(' close · run continues');
@@ -1543,6 +1543,39 @@ export function buildHealthRows(state, health, { now = Date.now() } = {}) {
   return rows;
 }
 
+function renderRewindOverlay(state, overlay, { width, height, P, theme, glyphs }) {
+  const modalW = Math.max(48, Math.min(width - 4, 92));
+  const innerW = modalW - 4;
+  const rows = overlay.rows || [];
+  const visible = Math.max(3, height - 4);
+  const sel = Math.max(0, Math.min(Math.max(0, rows.length - 1), overlay.index || 0));
+  let scroll = overlay.scroll || 0;
+  if (rows.length) {
+    if (sel < scroll) scroll = sel;
+    else if (sel >= scroll + visible) scroll = sel - visible + 1;
+  }
+  scroll = Math.max(0, Math.min(Math.max(0, rows.length - visible), scroll));
+  overlay.scroll = scroll;
+  const lines = rows.length
+    ? rows.slice(scroll, scroll + visible).map((r, k) => {
+        const selected = scroll + k === sel;
+        const marker = selected ? P.fg(theme.accent, '▸ ') : '  ';
+        const when = P.fg(theme.textFaint, String(relativeTime(r.at)).padStart(9));
+        const hash = P.fg(theme.textDim, String(r.hash || '').slice(0, 8));
+        const prompt = P.style(truncate(sanitizeTerminal(r.prompt || '(no prompt)'), 44), selected ? { fg: theme.text, bold: true } : { fg: theme.textDim });
+        const armed = selected && overlay.armed === r.hash;
+        return truncateAnsi(marker + when + '  ' + hash + '  ' + prompt + (armed ? P.fg(theme.red, '  · Enter again to restore') : ''), innerW);
+      })
+    : [
+        '  ' + P.fg(theme.text, 'No checkpoints yet.', { bold: true }),
+        '  ' + P.fg(theme.textDim, 'In a git workspace, Lemurix snapshots tracked files before each turn.'),
+        '  ' + P.fg(theme.textFaint, 'Untracked files are never touched by a restore.'),
+      ];
+  const right = P.fg(theme.textFaint, rows.length ? `${sel + 1}/${rows.length} checkpoints` : '0 checkpoints');
+  const hint = wrapAnsi(P.fg(theme.textFaint, '↑↓ move · Enter restore (press twice) · Esc close'), innerW);
+  return boxModal({ width: modalW, title: 'Rewind checkpoints', rightText: right, lines: [...lines, ...hint], P, theme, glyphs, borderColor: theme.accent });
+}
+
 const KEY_ERROR_REASONS = {
   auth_error: 'rejected',
   forbidden: 'forbidden',
@@ -1896,6 +1929,10 @@ function renderSessionsOverlay(state, overlay, { width, height, P, theme, glyphs
         const block = P.level > 0 ? P.style(' ', { inverse: true }) : P.fg(theme.accent, '▏');
         const cell = P.style(view.slice(0, at), { fg: theme.accentHi, ...rowBg, bold: true }) + block + P.style(view.slice(at + 1), { fg: theme.accentHi, ...rowBg, bold: true });
         title = cell + ' '.repeat(Math.max(0, titleW - stripAnsi(cell).length));
+      } else if (overlay.confirmDelete === s.id) {
+        const armedText = ' · Del again to delete';
+        title = P.style(truncate(sanitizeTerminal(s.title || 'Untitled'), Math.max(6, titleW - armedText.length)).padEnd(Math.max(6, titleW - armedText.length)), { fg: theme.red, ...rowBg, bold: true })
+          + P.style(armedText, { fg: theme.red, ...rowBg });
       } else {
         title = P.style(truncate(sanitizeTerminal(s.title || 'Untitled'), titleW).padEnd(titleW), { fg: selected ? theme.accentHi : theme.text, ...rowBg, bold: selected });
       }
@@ -1910,7 +1947,7 @@ function renderSessionsOverlay(state, overlay, { width, height, P, theme, glyphs
   if (overlay.rename) {
     lines.push(P.fg(theme.accent, 'Renaming — Enter save · Esc cancel · ←/→ move · Ctrl+U clear'));
   } else {
-    lines.push(P.fg(theme.textFaint, '↑↓ move · type to search · F2 rename · Enter resume · Esc close'));
+    lines.push(P.fg(theme.textFaint, '↑↓ move · type to search · F2 rename · Enter resume · Del delete · Esc close'));
   }
   const searchRight = overlay.rename
     ? P.fg(theme.accent, 'editing title…')
@@ -1962,6 +1999,8 @@ export function renderOverlay(state, overlay, opts) {
       return renderHealthOverlay(state, overlay, opts);
     case 'keys':
       return renderKeysOverlay(state, overlay, opts);
+    case 'rewind':
+      return renderRewindOverlay(state, overlay, opts);
     case 'sessions':
       return renderSessionsOverlay(state, overlay, opts);
     case 'diff':
