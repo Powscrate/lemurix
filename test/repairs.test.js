@@ -225,3 +225,17 @@ test('agent: an interrupted partial stream is not silently retried on another ke
     await mock.close();
   }
 });
+
+test('providers: providerState reports the active key label without crashing', async () => {
+  const { providerState } = await import('../src/commands/providers.js');
+  tempEnv('provider-state');
+  const provider = { ...keyProvider(), tierLabel: 'Free tier' };
+  addStoredCredential('mock', { key: 'first-secret', label: 'Work' });
+  addStoredCredential('mock', { key: 'second-secret', label: 'Backup' });
+  const st = providerState(provider, undefined);
+  assert.equal(st.state, 'connected');
+  assert.equal(st.credentialCount, 2);
+  assert.equal(st.credential.key, 'second-secret', 'newest added key is active by design');
+  assert.match(st.sourceLabel, /stored key \(Backup\) · 2 stored/);
+  assert.ok(!st.sourceLabel.includes('secret'), 'label never leaks key material');
+});

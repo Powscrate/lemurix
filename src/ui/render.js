@@ -17,17 +17,23 @@ export function spinnerGlyph(glyphs, now = Date.now()) {
 }
 
 /** Pulsing accent color (amber breathing between accent and accentHi). */
-export function pulseFg(theme, now = Date.now(), a = theme.accent, b = theme.accentHi) {
+export function pulseFg(theme, now = Date.now(), a = theme.accent, b = theme.accentHi, motion = true) {
+  if (!motion) return a;
   const t = (Math.sin(now / 280) + 1) / 2;
   return gradientColorAt(t, [a, b]);
+}
+
+function motionOn(state) {
+  return state?.config?.ui?.animations !== false;
 }
 
 /** A short display string with the amber spectrum sweeping through it.
  *  Used for live status lines ("Thinking…") so the eye catches motion
  *  without any extra glyphs. Stripped text is unchanged. */
-export function shimmerText(text, P, now = Date.now()) {
+export function shimmerText(text, P, now = Date.now(), motion = true, theme = null) {
   const str = String(text ?? '');
   if (P.level === 0 || !str) return str;
+  if (!motion) return theme ? P.fg(theme.textDim, str) : str;
   const phase = (now / 1600) % 1;
   const total = Math.max(1, [...str].length);
   let out = '';
@@ -38,6 +44,20 @@ export function shimmerText(text, P, now = Date.now()) {
     x += 1;
   }
   return out;
+}
+
+/** True when the transcript ends in a failed turn (error notice or errored
+ *  assistant item) — the state where Enter-on-empty retries (/retry). */
+export function lastTurnFailed(state) {
+  const items = state?.items || [];
+  for (let i = items.length - 1; i >= 0; i--) {
+    const it = items[i];
+    if (!it) continue;
+    if (it.type === 'notice' && it.level === 'error') return true;
+    if (it.type === 'assistant') return Boolean(it.error);
+    if (it.type === 'user') return false;
+  }
+  return false;
 }
 
 function fit(line, width) {
@@ -158,7 +178,10 @@ export function renderFooter(state, width, P, theme, glyphs, now = Date.now()) {
     } else if (state.context?.tokens) {
       const pct = Math.min(100, Math.round((state.context.tokens / state.context.limit) * 100));
       const c = pct >= 85 ? theme.red : pct >= 65 ? theme.yellow : theme.textFaint;
-      right = quota + lock + P.fg(c, `ctx ${pct}% · ${formatTokens(state.context.tokens)}/${formatTokens(state.context.limit)} `);
+      const barW = 8;
+      const filled = Math.max(0, Math.min(barW, Math.round((pct / 100) * barW)));
+      const bar = width >= 80 ? P.fg(c, '▰'.repeat(filled) + '▱'.repeat(barW - filled)) + P.fg(theme.textFaint, ' ') : '';
+      right = quota + lock + bar + P.fg(c, `ctx ${pct}% · ${formatTokens(state.context.tokens)}/${formatTokens(state.context.limit)} `);
     } else if (state.readyCount !== undefined && state.readyCount !== null) {
       right = quota + (queued ? P.fg(theme.accentHi, `${queued} queued · `) : '') + lock + txt(`${state.readyCount} provider${state.readyCount === 1 ? '' : 's'} ready `);
     } else if (queued) {
@@ -194,8 +217,9 @@ export function renderFooter(state, width, P, theme, glyphs, now = Date.now()) {
     left = joinHints([key('Esc/End') + txt(' jump to latest'), key('↑↓/PgUp') + txt(' scroll')], budget);
   } else {
     const lockLabel = state.config?.fallback === false ? ' unlock' : ' lock';
+    const canRetry = lastTurnFailed(state) && !state.input?.value;
     left = joinHints([
-      key('Enter') + txt(' send'),
+      key('Enter') + txt(canRetry ? ' retry' : ' send'),
       key('/') + txt(' commands'),
       key('Ctrl+G') + txt(' models'),
       key('Shift+Tab') + txt(' mode'),
@@ -203,6 +227,7 @@ export function renderFooter(state, width, P, theme, glyphs, now = Date.now()) {
       key('Alt+Y') + txt(' copy'),
       key('Alt+L') + txt(lockLabel),
       key('Ctrl+R') + txt(' history'),
+      key('Ctrl+C') + txt(' quit'),
     ], budget);
   }
   const gap = Math.max(1, width - stringWidth(left) - stringWidth(right));
@@ -231,7 +256,7 @@ function renderUserItem(item, W, P, theme, glyphs) {
 function renderAssistantItem(item, W, P, theme, glyphs, state, now) {
   const out = [];
   const streaming = Boolean(item.streaming);
-  const spin = streaming ? P.fg(pulseFg(theme, now), spinnerGlyph(glyphs, now)) : P.fg(theme.accent, glyphs.brand);
+  const spin = streaming ? P.fg(pulseFg(theme, now, theme.accent, theme.accentHi, motionOn(state)), spinnerGlyph(glyphs, now)) : P.fg(theme.accent, glyphs.brand);
   const baseModel = sanitizeTerminal(item.model || '');
   const sep = baseModel.indexOf('/');
   const baseModelId = sep === -1 ? baseModel : baseModel.slice(sep + 1);
@@ -271,7 +296,7 @@ function renderAssistantItem(item, W, P, theme, glyphs, state, now) {
   if (showBody) {
     if (streaming) {
       const md = bodyText ? renderMarkdown(bodyText, { width: W, P, theme, glyphs }) : [];
-      if (md.length) md[md.length - 1] += P.fg(pulseFg(theme, now), P.level > 0 ? glyphs.cursor : '▏');
+      if (md.length) md[md.length - 1] += P.fg(pulseFg(theme, now, theme.accent, theme.accentHi, motionOn(state)), P.level > 0 ? glyphs.cursor : '▏');
       out.push(...md);
     } else if (bodyText.trim()) {
       out.push(...renderMarkdown(bodyText, { width: W, P, theme, glyphs }));
@@ -282,9 +307,9 @@ function renderAssistantItem(item, W, P, theme, glyphs, state, now) {
   if (streaming && !bodyText && !reasoning) {
     const elapsed = formatDuration(Math.max(0, now - (item.startedAt || now)));
     const label = `Thinking with ${truncate(item.model || 'the model', Math.max(10, W - 34))}…`;
-    out.push(`  ${P.fg(pulseFg(theme, now), spinnerGlyph(glyphs, now))} ${shimmerText(label, P, now)} ${P.fg(theme.textFaint, '· ' + elapsed)}`);
+    out.push(`  ${P.fg(pulseFg(theme, now, theme.accent, theme.accentHi, motionOn(state)), spinnerGlyph(glyphs, now))} ${shimmerText(label, P, now, motionOn(state), theme)} ${P.fg(theme.textFaint, '· ' + elapsed)}`);
   } else if (streaming && !bodyText && reasoning) {
-    out.push(`  ${P.fg(pulseFg(theme, now), spinnerGlyph(glyphs, now))} ${shimmerText('Thinking…', P, now)} ${P.fg(theme.textFaint, '· ' + formatDuration(Math.max(0, now - (item.startedAt || now))))}`);
+    out.push(`  ${P.fg(pulseFg(theme, now, theme.accent, theme.accentHi, motionOn(state)), spinnerGlyph(glyphs, now))} ${shimmerText('Thinking…', P, now, motionOn(state), theme)} ${P.fg(theme.textFaint, '· ' + formatDuration(Math.max(0, now - (item.startedAt || now))))}`);
   }
   out.push('');
   return out;
@@ -299,7 +324,7 @@ function renderToolItem(item, W, P, theme, glyphs, state, now) {
   let statusText;
   let statusW;
   if (running) {
-    icon = P.fg(pulseFg(theme, now), spinnerGlyph(glyphs, now));
+    icon = P.fg(pulseFg(theme, now, theme.accent, theme.accentHi, motionOn(state)), spinnerGlyph(glyphs, now));
     statusText = P.fg(theme.accent, 'running') + P.fg(theme.textFaint, ' ' + formatDuration(Math.max(0, now - (item.startedAt || now))));
   } else if (denied) {
     icon = P.fg(theme.yellow, glyphs.cross);
@@ -406,7 +431,7 @@ export function renderTranscript(state, W, { P, theme, glyphs, now = Date.now() 
   }
   if (state.compacting) {
     const elapsed = formatDuration(Math.max(0, now - (state.compacting.startedAt || now)));
-    out.push(`  ${P.fg(pulseFg(theme, now), spinnerGlyph(glyphs, now))} ${shimmerText('Compacting conversation…', P, now)} ${P.fg(theme.textFaint, '· ' + elapsed)}`);
+    out.push(`  ${P.fg(pulseFg(theme, now, theme.accent, theme.accentHi, motionOn(state)), spinnerGlyph(glyphs, now))} ${shimmerText('Compacting conversation…', P, now, motionOn(state), theme)} ${P.fg(theme.textFaint, '· ' + elapsed)}`);
     out.push('');
   }
   return out;
@@ -421,7 +446,7 @@ function homeChips(state, width, P, theme, glyphs, now = Date.now()) {
   if (!chips.length) return [P.fg(theme.textFaint, 'Checking providers…')];
   const tokens = chips.map((c) => {
     if (c.state === 'connected') {
-      if (state.catalogLoading) {
+      if (state.catalogLoading && motionOn(state)) {
         const dot = P.style(glyphs.bullet, { fg: pulseFg(theme, now, providerColor(c.id), theme.white), bg: theme.panelHi, bold: true });
         return P.style(' ', { bg: theme.panelHi }) + dot + P.style(` ${c.name} `, { fg: providerColor(c.id), bg: theme.panelHi, bold: true });
       }
@@ -449,6 +474,12 @@ function homeChips(state, width, P, theme, glyphs, now = Date.now()) {
   return lines;
 }
 
+export const EXAMPLE_PROMPTS = [
+  'explain this repo and list the key files',
+  'fix the failing tests',
+  'add tests for the most recent change',
+];
+
 export function renderHome(state, W, H, { P, theme, glyphs, now = Date.now() }) {
   const g = glyphs;
   const compact = H < 21 || W < 64;
@@ -457,7 +488,7 @@ export function renderHome(state, W, H, { P, theme, glyphs, now = Date.now() }) 
   // (~1.1s), then settles into the static diagonal gradient.
   if (state._homeSince == null) state._homeSince = now;
   const homeAge = now - state._homeSince;
-  const sweep = homeAge >= 0 && homeAge < 1100 ? -0.55 * (1 - homeAge / 1100) : 0;
+  const sweep = motionOn(state) && homeAge >= 0 && homeAge < 1100 ? -0.55 * (1 - homeAge / 1100) : 0;
 
   // Brand block
   if (!compact) {
@@ -510,6 +541,19 @@ export function renderHome(state, W, H, { P, theme, glyphs, now = Date.now() }) 
     }
     lines.push(P.fg(theme.textFaint, '/resume to open a saved session'));
     blocks.push({ lines, priority: 4, center: true, leftAlignAfterFirst: true });
+  }
+
+  // Example starters (first-run only; returning users see recent sessions above)
+  if (!state.sessions?.length) {
+    blocks.push({
+      lines: [
+        '',
+        P.fg(theme.textFaint, 'Try one of these — Alt+1…3 inserts it into the composer'),
+        ...EXAMPLE_PROMPTS.map((ex, i) => `${P.fg(theme.accentHi, String(i + 1), { bold: true })}  ${P.fg(theme.textDim, ex)}`),
+      ],
+      priority: 3,
+      center: true,
+    });
   }
 
   // Tip
@@ -674,7 +718,7 @@ export function computeComposer(state, contentW, P, theme, glyphs, now = Date.no
   const label = contentW >= 84 ? `${info.label} · TOOLS ONLY` : info.label;
   const queued = state.queued || [];
   const queueRight = queued.length ? P.fg(theme.accentHi, `${queued.length} queued: "${truncate(sanitizeTerminal(queued[0]), 30)}"`) : '';
-  const top = topBorder(contentW, label, queueRight, P, theme, glyphs, { borderColor, titleColor: borderColor, now: state.running || state.compacting ? now : null });
+  const top = topBorder(contentW, label, queueRight, P, theme, glyphs, { borderColor, titleColor: borderColor, now: (state.running || state.compacting) && motionOn(state) ? now : null });
   const textW = Math.max(6, contentW - 6);
   const innerW = Math.max(8, contentW - 4);
   const rows = [];
@@ -1265,6 +1309,7 @@ function renderHelpOverlay(state, overlay, { width, height, P, theme, glyphs }) 
   row('Alt+S', 'Browse and search saved sessions');
   row('Alt+C', 'Open copy viewer (select/copy any transcript text)');
   row('Alt+Y', 'Copy the last assistant answer');
+  row('Alt+1…3', 'Insert an example prompt from the home screen into the composer');
   row('F1', 'Open this help screen');
   row('Ctrl+R', 'Search prompt history (reverse-i-search)');
   row('Esc', 'Cancel a run · close overlay · clear input · jump to latest');
@@ -1294,6 +1339,8 @@ function renderHelpOverlay(state, overlay, { width, height, P, theme, glyphs }) 
   push(`  ${g.bulletList} Reading files outside this folder or credential-like files (.env, private keys, auth.json) requires approval.`);
   push(`  ${g.bulletList} Project instructions are loaded from LEMURIX.md, AGENTS.md or .lemurix/instructions.md and sent with every prompt.`);
   push(`  ${g.bulletList} Sessions are saved locally under ~/.local/share/lemurix/sessions. Resume with /resume or \`lemurix --resume\`.`);
+  push(`  ${g.bulletList} Reduced motion: \`lemurix config set ui.animations false\` freezes the spinner/shimmer/energy border for a static display.`);
+  push(`  ${g.bulletList} After a failed turn, press Enter on an empty composer (or /retry) to resend the last prompt.`);
 
   const visible = Math.max(3, height - 3);
   const maxScroll = Math.max(0, rows.length - visible);

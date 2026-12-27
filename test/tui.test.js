@@ -9,7 +9,7 @@ import * as Ed from '../src/ui/editor.js';
 import {
   renderFrame, pickerFilteredEntries, buildPickerRows, computeComposer,
   renderFooter, renderHeader, renderHistorySearch, filteredSessions,
-  spinnerGlyph, shimmerText, pulseFg,
+  spinnerGlyph, shimmerText, pulseFg, lastTurnFailed, EXAMPLE_PROMPTS,
 } from '../src/ui/render.js';
 import { createPainter, stringWidth, stripAnsi } from '../src/util/ansi.js';
 import { THEME, getGlyphs } from '../src/ui/theme.js';
@@ -664,7 +664,7 @@ test('render: help and sessions overlays render and scroll', () => {
   assert.match(help.text, /Help/);
   assert.match(help.text, /Keyboard/);
   assert.match(help.text, /Slash commands/);
-  const helpMid = frameLines(baseState({ overlay: { type: 'help', scroll: 24 } }), { height: 30 });
+  const helpMid = frameLines(baseState({ overlay: { type: 'help', scroll: 26 } }), { height: 30 });
   assert.match(helpMid.text, /Permission modes/);
   const helpBottom = frameLines(baseState({ overlay: { type: 'help', scroll: 9999 } }), { height: 28 });
   assert.match(helpBottom.text, /How Lemurix works/);
@@ -1122,6 +1122,10 @@ test('animation: orbit spinner cycles, shimmer sweeps without changing text, pul
   const c1 = pulseFg(THEME, 0).join(',');
   const c2 = pulseFg(THEME, 440).join(',');
   assert.notEqual(c1, c2, 'accent pulse breathes between shades');
+  // Reduced motion (ui.animations:false): both helpers are time-invariant.
+  assert.equal(pulseFg(THEME, 0, THEME.accent, THEME.accentHi, false), pulseFg(THEME, 5000, THEME.accent, THEME.accentHi, false));
+  assert.equal(shimmerText('Thinking…', P3, 0, false, THEME), shimmerText('Thinking…', P3, 5000, false, THEME));
+  assert.equal(stripAnsi(shimmerText('Thinking…', P3, 0, false, THEME)), 'Thinking…');
   // A running frame must visibly change between two timestamps (energy
   // border + shimmer + spinner), while remaining the same stripped text
   // apart from elapsed-time digits.
@@ -1133,4 +1137,91 @@ test('animation: orbit spinner cycles, shimmer sweeps without changing text, pul
   const f2 = renderFrame(mk(), { width: 100, height: 24, P: P3, now: 1700000000000 + 500 });
   assert.notEqual(f1, f2);
   assert.match(stripAnsi(f1), /Thinking with mock\/mock-coder…/);
+});
+
+test('keyboard: parses Alt+1..3 for example prompts', async () => {
+  const keys = [];
+  const ks = new KeyStream({ onKey: (k) => keys.push(k), escDelayMs: 12 });
+  ks.feed('\x1b1\x1b2\x1b3');
+  await delay(40);
+  assert.deepEqual(keys.map((k) => k.name), ['alt-1', 'alt-2', 'alt-3']);
+});
+
+test('render: home shows example prompts for first-run users', () => {
+  const f = frameLines(baseState(), { height: 36 });
+  for (const ex of EXAMPLE_PROMPTS) assert.ok(f.text.includes(ex), `missing example: ${ex}`);
+  assert.match(f.text, /Alt\+1…3/);
+  const returning = frameLines(baseState({ sessions: [{ id: 'ses_x', title: 'Earlier work', updatedAt: Date.now() - 1000, messageCount: 2 }] }), { height: 36 });
+  assert.ok(!returning.text.includes(EXAMPLE_PROMPTS[0]), 'returning users see sessions instead of examples');
+});
+
+test('render: footer shows a context mini-bar and Enter-retry after a failed turn', () => {
+  const glyphs = getGlyphs(baseState().config);
+  const P = createPainter(0);
+  const ok = stripAnsi(renderFooter(baseState(), 110, P, THEME, glyphs));
+  assert.match(ok, /[▰▱]{4,}/, 'context mini-bar rendered');
+  assert.match(ok, /Enter send/);
+  const failed = baseState({
+    items: [
+      { type: 'user', text: 'do the thing' },
+      { type: 'notice', level: 'error', text: 'boom' },
+    ],
+  });
+  assert.equal(lastTurnFailed(failed), true);
+  assert.equal(lastTurnFailed(baseState()), false);
+  const f = stripAnsi(renderFooter(failed, 110, P, THEME, glyphs));
+  assert.match(f, /Enter retry/);
+});
+
+test('ux: Alt+2 inserts an example prompt into the composer', () => {
+  const { app, restore } = isolatedTui();
+  try {
+    app.onKey({ name: 'alt-2' });
+    assert.equal(app.state.input.value, EXAMPLE_PROMPTS[1]);
+    assert.equal(app.state.input.cursor, EXAMPLE_PROMPTS[1].length);
+  } finally {
+    restore();
+  }
+});
+
+test('ux: sending with nothing connected opens provider setup and keeps the draft', async () => {
+  const { app, restore } = isolatedTui({
+    stateOverrides: {
+      catalogLoading: false,
+      readyCount: 0,
+      chips: [
+        { id: 'groq', name: 'Groq', state: 'unconfigured' },
+        { id: 'gemini', name: 'Gemini', state: 'unconfigured' },
+      ],
+      modelSpec: 'auto',
+    },
+  });
+  try {
+    app.state.input.value = 'hello lemurix';
+    app.state.input.cursor = 'hello lemurix'.length;
+    await app.submitInput();
+    assert.equal(app.state.overlay?.type, 'login', 'login picker opens instead of a doomed turn');
+    assert.equal(app.state.input.value, 'hello lemurix', 'typed draft survives behind the overlay');
+    assert.equal(app.session.messages.length, 0, 'no turn was started');
+  } finally {
+    restore();
+  }
+});
+
+test('ux: Enter on an empty composer retries the last failed prompt', async () => {
+  const { app, restore } = isolatedTui();
+  try {
+    app.session.messages = [{ role: 'user', content: 'do the thing' }];
+    app.state.items = [
+      { type: 'user', text: 'do the thing' },
+      { type: 'notice', level: 'error', text: 'boom' },
+    ];
+    let retriedWith = null;
+    app.startAgentTurn = async (text) => { retriedWith = text; };
+    app.onKey({ name: 'enter' });
+    await delay(30);
+    assert.equal(retriedWith, 'do the thing');
+  } finally {
+    restore();
+  }
 });
