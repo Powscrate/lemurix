@@ -239,6 +239,26 @@ export function healthCooldowns({ now = Date.now() } = {}) {
   return healthSnapshot({ now }).cooldowns;
 }
 
+/** Clear active cooldowns for every model of one provider (keeps stats). */
+export function clearProviderCooldowns(providerId, { now = Date.now() } = {}) {
+  if (!providerId) return 0;
+  const health = loadHealth();
+  let cleared = 0;
+  for (const [spec, entry] of Object.entries(health.models)) {
+    if (String(spec).split('/')[0] !== providerId) continue;
+    const hadCooldown = (typeof entry.cooldownUntil === 'number' && entry.cooldownUntil > now)
+      || Object.values(entry.credentialCooldowns || {}).some((u) => typeof u === 'number' && u > now);
+    if (!hadCooldown) continue;
+    const next = { ...entry, cooldownUntil: 0 };
+    delete next.credentialCooldowns;
+    // The failure stays visible as degraded history; only the sideline ends.
+    health.models[spec] = next;
+    cleared++;
+  }
+  if (cleared) saveHealth(health);
+  return cleared;
+}
+
 /** Clear health info (all models, or one spec). */
 export function clearModelHealth(spec = null) {
   if (!spec) {

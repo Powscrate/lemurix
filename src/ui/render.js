@@ -150,6 +150,7 @@ export function renderFooter(state, width, P, theme, glyphs, now = Date.now()) {
     else if (ov.type === 'copy') left = '  ' + key('↑↓') + txt(' move') + dot + key('Shift+↑↓') + txt(' select') + dot + key('Ctrl+A') + txt(' all') + dot + key('Enter') + txt(' copy') + dot + key('type') + txt(' filter') + dot + key('Esc') + txt(' close');
     else if (ov.type === 'login') left = ov.stage === 'pick' ? '  ' + key('↑↓') + txt(' move') + dot + key('Enter') + txt(' connect') + dot + key('Esc') + txt(' close') : '  ' + key('Enter') + txt(' verify & save') + dot + key('Esc') + txt(' back');
     else if (ov.type === 'help') left = '  ' + key('↑↓ / PgUp / PgDn') + txt(' scroll') + dot + key('Esc') + txt(' close');
+    else if (ov.type === 'health') left = '  ' + key('↑↓') + txt(' move') + dot + key('r') + txt(' refresh') + dot + key('x') + txt(' clear cooldowns') + dot + key('Esc') + txt(' close');
     else if (ov.type === 'sessions') left = '  ' + key('↑↓') + txt(' move') + dot + key('type') + txt(' search') + dot + key('Enter') + txt(' resume') + dot + key('Esc') + txt(' close');
     else if (ov.type === 'queue') left = '  ' + key('↑↓') + txt(' select') + dot + key('Shift+↑↓') + txt(' reorder') + dot + key('Enter') + txt(' edit') + dot + key('⌫') + txt(' remove') + dot + key('Esc') + txt(' close · run continues');
     else left = '  ' + key('Esc') + txt(' close');
@@ -1334,6 +1335,182 @@ function renderCopyOverlay(state, overlay, { width, height, P, theme, glyphs }) 
   return boxModal({ width: modalW, title: 'Copy text', rightText: right, lines, P, theme, glyphs, borderColor: theme.accent });
 }
 
+// ===========================================================================
+// Provider health dashboard
+// ===========================================================================
+
+function _releaseIn(ms) {
+  if (!Number.isFinite(ms) || ms < 0) return '';
+  const sec = Math.round(ms / 1000);
+  if (sec < 60) return `${sec}s`;
+  const min = Math.floor(sec / 60);
+  if (min < 60) return `${min}m`;
+  const hr = Math.floor(min / 60);
+  if (hr < 48) return `${hr}h ${min % 60}m`;
+  return `${Math.floor(hr / 24)}d ${hr % 24}h`;
+}
+
+function _healthAggregate(health, now) {
+  const perProvider = new Map();
+  const agg = (pid) => {
+    if (!perProvider.has(pid)) {
+      perProvider.set(pid, {
+        cooldowns: new Map(), // spec -> soonest release timestamp
+        degraded: [],
+        okSpecs: 0,
+        lastOkAt: 0,
+        lastFailAt: 0,
+        lastErrorCode: null,
+        lastError: null,
+      });
+    }
+    return perProvider.get(pid);
+  };
+  for (const [spec, entry] of Object.entries(health?.models || {})) {
+    const a = agg(String(spec).split('/')[0]);
+    const st = health.statuses?.[spec];
+    if (st?.status === 'ok') a.okSpecs++;
+    else if (st?.status === 'degraded') a.degraded.push({ spec, code: entry.lastErrorCode || 'error', at: entry.lastFailAt || 0 });
+    if (entry.lastOkAt) a.lastOkAt = Math.max(a.lastOkAt, entry.lastOkAt);
+    if (entry.lastFailAt && entry.lastFailAt >= a.lastFailAt) {
+      a.lastFailAt = entry.lastFailAt;
+      a.lastErrorCode = entry.lastErrorCode;
+      a.lastError = entry.lastError;
+    }
+  }
+  // Cooldowns may live on the model or on a single credential (spec::credId).
+  for (const [key, until] of Object.entries(health?.cooldowns || {})) {
+    if (typeof until !== 'number' || until <= now) continue;
+    const spec = String(key).split('::')[0];
+    const a = agg(String(spec).split('/')[0]);
+    const prev = a.cooldowns.get(spec);
+    if (!prev || until < prev) a.cooldowns.set(spec, until);
+  }
+  return perProvider;
+}
+
+/**
+ * Structured rows for the provider health dashboard. Pure function of the
+ * TUI state plus a healthSnapshot() — the renderer styles them and the key
+ * handler uses the provider rows for selection/actions.
+ */
+export function buildHealthRows(state, health, { now = Date.now() } = {}) {
+  const rows = [];
+  const catalog = state.catalog || null;
+  const providerById = new Map((catalog?.providers || []).map((p) => [p.id, p]));
+  const chips = state.chips?.length ? state.chips
+    : (catalog?.providers || []).map((p) => ({ id: p.id, name: p.shortName || p.name, state: 'unconfigured' }));
+  const aggMap = _healthAggregate(health, now);
+  const emptyAgg = { cooldowns: new Map(), degraded: [], okSpecs: 0, lastOkAt: 0, lastFailAt: 0, lastErrorCode: null, lastError: null };
+
+  const entries = chips.map((chip) => {
+    const p = providerById.get(chip.id) || {};
+    const res = catalog?.byProvider?.[chip.id];
+    const a = aggMap.get(chip.id) || emptyAgg;
+    const models = res?.models?.length || 0;
+    const free = (res?.models || []).filter((m) => m.free).length;
+    let bucket;
+    if (a.cooldowns.size) bucket = 'cooling';
+    else if (chip.state === 'connected' && a.degraded.length) bucket = 'degraded';
+    else if (chip.state === 'connected') bucket = 'ready';
+    else if (chip.state === 'offline') bucket = 'offline';
+    else bucket = 'unconfigured';
+    return { chip, p, a, models, free, bucket };
+  });
+
+  const counts = {};
+  for (const e of entries) counts[e.bucket] = (counts[e.bucket] || 0) + 1;
+  rows.push({ kind: 'summary', counts, total: entries.length });
+
+  const sections = [
+    ['cooling', 'Cooling down'],
+    ['degraded', 'Degraded'],
+    ['ready', 'Ready'],
+    ['offline', 'Offline'],
+    ['unconfigured', 'Not configured'],
+  ];
+  for (const [bucket, title] of sections) {
+    const inBucket = entries.filter((e) => e.bucket === bucket);
+    if (!inBucket.length) continue;
+    rows.push({ kind: 'section', title, bucket });
+    for (const e of inBucket) {
+      const { chip, p, a } = e;
+      let meta = '';
+      if (bucket === 'cooling') {
+        const soonest = Math.min(...a.cooldowns.values());
+        meta = `${a.cooldowns.size} cooling · next releases in ${_releaseIn(soonest - now)}`;
+      } else if (bucket === 'degraded') {
+        meta = `${a.degraded.length} degraded · last ${a.lastErrorCode || 'error'}${a.lastFailAt ? ' ' + relativeTime(a.lastFailAt, now) : ''}`;
+      } else if (bucket === 'ready') {
+        meta = `${e.models} models${e.free ? ` · ${e.free} free` : ''}${a.lastOkAt ? ` · ok ${relativeTime(a.lastOkAt, now)}` : ''}${a.okSpecs ? ` · ${a.okSpecs} healthy` : ''}`;
+      } else if (bucket === 'offline') {
+        meta = p.local ? truncate(p.startHint || 'start the local server', 52) : 'unreachable';
+      } else {
+        meta = p.tierLabel || '';
+      }
+      rows.push({ kind: 'provider', providerId: chip.id, bucket, name: chip.name || p.shortName || p.name || chip.id, meta });
+      if (bucket === 'cooling') {
+        const list = [...a.cooldowns.entries()].sort((x, y) => x[1] - y[1]);
+        for (const [spec, until] of list.slice(0, 4)) {
+          const code = health?.models?.[spec]?.lastErrorCode || 'rate_limited';
+          rows.push({ kind: 'detail', providerId: chip.id, text: `${spec} · ${code} · releases in ${_releaseIn(until - now)}` });
+        }
+        if (list.length > 4) rows.push({ kind: 'detail', providerId: chip.id, text: `+${list.length - 4} more cooling` });
+      } else if (bucket === 'degraded' && a.lastError) {
+        rows.push({ kind: 'detail', providerId: chip.id, text: `last error: ${truncate(a.lastError, 72)}` });
+      }
+    }
+  }
+  return rows;
+}
+
+function renderHealthOverlay(state, overlay, { width, height, P, theme, glyphs }) {
+  const modalW = Math.max(48, Math.min(width - 4, 92));
+  const rows = overlay.rows || [];
+  const visible = Math.max(3, height - 3);
+  const providerRowIdx = [];
+  rows.forEach((r, i) => { if (r.kind === 'provider') providerRowIdx.push(i); });
+  const selPos = Math.max(0, Math.min(providerRowIdx.length - 1, overlay.index || 0));
+  const selRow = providerRowIdx[selPos] ?? -1;
+  let scroll = overlay.scroll || 0;
+  if (selRow >= 0) {
+    if (selRow < scroll) scroll = selRow;
+    else if (selRow >= scroll + visible) scroll = selRow - visible + 1;
+  }
+  const maxScroll = Math.max(0, rows.length - visible);
+  scroll = Math.max(0, Math.min(maxScroll, scroll));
+  overlay.scroll = scroll;
+
+  const dotColor = { ready: theme.green, cooling: theme.yellow, degraded: theme.red, offline: theme.textFaint, unconfigured: theme.textFaint };
+  const fmt = (r, selected) => {
+    if (r.kind === 'summary') {
+      const c = r.counts;
+      const seg = (n, label, color) => P.fg(color, `${n} ${label}`);
+      const parts = [seg(c.ready || 0, 'ready', theme.green)];
+      if (c.cooling) parts.push(seg(c.cooling, 'cooling down', theme.yellow));
+      if (c.degraded) parts.push(seg(c.degraded, 'degraded', theme.red));
+      if (c.offline) parts.push(seg(c.offline, 'offline', theme.textFaint));
+      if (c.unconfigured) parts.push(seg(c.unconfigured, 'not configured', theme.textFaint));
+      return '  ' + parts.join(P.fg(theme.textFaint, ' · '));
+    }
+    if (r.kind === 'section') return P.fg(theme.accent, r.title.toUpperCase(), { bold: true });
+    if (r.kind === 'provider') {
+      const marker = selected ? P.fg(theme.accent, '▸ ') : '  ';
+      const dot = P.fg(dotColor[r.bucket] || theme.textFaint, r.bucket === 'unconfigured' ? '○' : '●');
+      const name = P.fg(theme.text, r.name.padEnd(22), selected ? { bold: true } : undefined);
+      return marker + dot + ' ' + name + (r.meta ? P.fg(theme.textDim, ' ' + r.meta) : '');
+    }
+    if (r.kind === 'detail') return '    ' + P.fg(theme.textDim, r.text);
+    return '';
+  };
+  const lines = rows.length
+    ? rows.slice(scroll, scroll + visible).map((r, k) => fmt(r, scroll + k === selRow))
+    : ['  No provider data yet — catalog still loading.'];
+  const right = P.fg(theme.textFaint, providerRowIdx.length ? `${selPos + 1}/${providerRowIdx.length} providers` : '');
+  const hint = P.fg(theme.textFaint, '↑↓ move · r refresh · x clear cooldowns · Esc close');
+  return boxModal({ width: modalW, title: 'Provider health', rightText: right, lines: [...lines, hint], P, theme, glyphs, borderColor: theme.accent });
+}
+
 function renderHelpOverlay(state, overlay, { width, height, P, theme, glyphs }) {
   const modalW = Math.max(48, Math.min(width - 4, 88));
   const innerW = modalW - 4;
@@ -1354,6 +1531,7 @@ function renderHelpOverlay(state, overlay, { width, height, P, theme, glyphs }) 
   row('Alt+L', 'Lock/unlock model (no automatic fallback)');
   row('Alt+S', 'Browse and search saved sessions');
   row('Alt+C', 'Open copy viewer (select/copy any transcript text)');
+  row('Alt+H', 'Provider health dashboard — cooldowns, degraded models, offline locals');
   row('Alt+Y', 'Copy the last assistant answer');
   row('Alt+1…3', 'Insert an example prompt from the home screen into the composer');
   row('Alt+Q', 'Manage queued messages while the agent runs (↑↓ select, Shift+↑↓ reorder, Enter edit, ⌫ remove)');
@@ -1484,6 +1662,8 @@ export function renderOverlay(state, overlay, opts) {
       return renderApprovalOverlay(state, overlay, opts);
     case 'help':
       return renderHelpOverlay(state, overlay, opts);
+    case 'health':
+      return renderHealthOverlay(state, overlay, opts);
     case 'sessions':
       return renderSessionsOverlay(state, overlay, opts);
     case 'copy':
