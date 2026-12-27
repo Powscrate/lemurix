@@ -12,6 +12,13 @@ import { openRouterOAuth } from '../providers/oauth.js';
 import { formatOpenRouterLimits, openRouterLimitsWarning } from '../commands/limits.js';
 import { resolveCandidates } from '../providers/router.js';
 import { runAgent } from '../agent/loop.js';
+import { buildSystemPrompt, listInstructionFiles, readProjectInstructions, rememberNote } from '../agent/prompt.js';
+import { messagesTokens } from '../agent/context.js';
+import { getToolSchemas } from '../tools/index.js';
+import {
+  listBackgroundTasks, getBackgroundTask, killBackgroundTask,
+  clearFinishedBackgroundTasks, drainCompletedNotifications, formatBackgroundTask,
+} from '../tools/background.js';
 import { PermissionManager, MODE_INFO, MODES, nextMode, normalizeMode } from '../permissions.js';
 import { SessionStore, newSession, sessionToMarkdown } from '../session.js';
 import { clearProviderCooldowns, healthSnapshot } from '../health.js';
@@ -137,6 +144,52 @@ function hydrateItems(session) {
 }
 
 /** Cheap git branch detection without spawning a subprocess. */
+/**
+ * Structured context-window report for /context: estimated segment sizes
+ * (system prompt, project instructions, tool schemas, conversation) plus
+ * role tallies and instruction-file status. `reportedTokens` (the last
+ * provider-reported prompt size) wins for the headline usage when present.
+ */
+export function buildContextReport({ cwd, mode = 'ask', modelSpec = 'auto', session = null, limit = 0, reportedTokens = 0, theme = THEME } = {}) {
+  const system = buildSystemPrompt({ cwd, mode, modelSpec });
+  const instructions = readProjectInstructions(cwd);
+  const instructionsTokens = instructions ? estimateTokens(instructions.text) : 0;
+  const systemTokens = Math.max(0, estimateTokens(system) - instructionsTokens);
+  const toolTokens = estimateTokens(getToolSchemas());
+  const messages = Array.isArray(session?.messages) ? session.messages : [];
+  const convTokens = messagesTokens(messages);
+  const byRole = { user: 0, assistant: 0, tool: 0 };
+  let images = 0;
+  for (const m of messages) {
+    if (m?.role === 'user') byRole.user += 1;
+    else if (m?.role === 'assistant') byRole.assistant += 1;
+    else if (m?.role === 'tool') byRole.tool += 1;
+    if (Array.isArray(m?.images)) images += m.images.length;
+  }
+  const computed = systemTokens + instructionsTokens + toolTokens + convTokens;
+  const used = Number(reportedTokens) > 0 ? Number(reportedTokens) : computed;
+  const segments = [
+    { label: 'System prompt', tokens: systemTokens, color: theme.accent },
+    ...(instructionsTokens ? [{ label: `Instructions (${instructions.file})`, tokens: instructionsTokens, color: theme.green }] : []),
+    { label: `Tool schemas (${getToolSchemas().length} tools)`, tokens: toolTokens, color: theme.yellow },
+    { label: 'Conversation', tokens: convTokens, color: theme.blue },
+  ];
+  return {
+    limit: Math.max(1, Number(limit) || 0),
+    used,
+    computed,
+    pct: Math.min(100, Math.round((used / Math.max(1, Number(limit) || 1)) * 100)),
+    segments,
+    messages: { count: messages.length, ...byRole, images },
+    summaryTokens: session?.summary ? estimateTokens(session.summary) : 0,
+    memory: listInstructionFiles(cwd).map((f) => ({ ...f, active: instructions?.file === f.rel })),
+  };
+}
+
+function taskBufferTruncated(task) {
+  return Boolean(task?.droppedChars > 0);
+}
+
 /** Resolve the external editor command from $VISUAL/$EDITOR (may carry args). */
 export function resolveEditorCommand(env = process.env, platform = process.platform) {
   const raw = String(env.VISUAL || env.EDITOR || '').trim();
@@ -450,6 +503,20 @@ export class TuiApp {
       if (this.disposed) return;
       if (this.state.toast && Date.now() >= this.state.toast.until) {
         this.state.toast = null;
+        this.requestRender();
+      }
+      // Background-task completions surface even between turns (the loop
+      // drains the same queue mid-turn; drainCompletedNotifications marks
+      // each task once, so whichever path runs first wins).
+      const finished = drainCompletedNotifications();
+      if (finished.length) {
+        for (const t of finished) {
+          const text = `Background task #${t.id} ${t.status}${t.exitCode !== null && t.exitCode !== undefined ? ` (exit ${t.exitCode})` : ''}: ${truncate(t.command, 70)} — /tasks to inspect`;
+          if (!this.state.running && !this.state.overlay) {
+            this.state.items.push({ type: 'notice', level: t.status === 'done' ? 'info' : 'warn', text });
+          }
+          this.toast(text, t.status === 'done' ? 'success' : 'warn', 3600);
+        }
         this.requestRender();
       }
       if (this.needsAnimation()) this.requestRender();
@@ -768,6 +835,8 @@ export class TuiApp {
       if (ov.type === 'help') return this.handleHelpKey(key);
       if (ov.type === 'health') return this.handleHealthKey(key);
       if (ov.type === 'diff') return this.handleDiffKey(key);
+      if (ov.type === 'context') return this.handleContextKey(key);
+      if (ov.type === 'tasks') return this.handleTasksKey(key);
       if (ov.type === 'sessions') return this.handleSessionsKey(key);
       if (ov.type === 'copy') return this.handleCopyKey(key);
       if (ov.type === 'queue') return this.handleQueueKey(key);
@@ -1040,6 +1109,158 @@ export class TuiApp {
       /* ignore */
     }
     if (!this.disposed) this.flush();
+  }
+
+  openContextOverlay() {
+    const st = this.state;
+    const report = buildContextReport({
+      cwd: this.cwd,
+      mode: st.mode,
+      modelSpec: st.modelSpec,
+      session: this.session,
+      limit: st.context?.limit || 0,
+      reportedTokens: st.context?.tokens || 0,
+      theme: this.theme,
+    });
+    st.overlay = { type: 'context', scroll: 0, report };
+    this.requestRender();
+  }
+
+  handleContextKey(key) {
+    const ov = this.state.overlay;
+    if (!ov || ov.type !== 'context') return;
+    const k = key.name;
+    if (k === 'escape' || k === 'ctrl-c' || k === 'enter' || (k === 'text' && key.text.trim().toLowerCase() === 'q')) {
+      this.state.overlay = null;
+      this.requestRender();
+      return;
+    }
+    const page = Math.max(1, (process.stdout.rows || 30) - 8);
+    if (k === 'up' || k === 'history-prev' || k === 'wheel-up') ov.scroll = Math.max(0, (ov.scroll || 0) - 1);
+    else if (k === 'down' || k === 'history-next' || k === 'wheel-down') ov.scroll = (ov.scroll || 0) + 1;
+    else if (k === 'pageup') ov.scroll = Math.max(0, (ov.scroll || 0) - page);
+    else if (k === 'pagedown') ov.scroll = (ov.scroll || 0) + page;
+    else if (k === 'home') ov.scroll = 0;
+    else if (k === 'end') ov.scroll = Number.MAX_SAFE_INTEGER;
+    this.requestRender();
+  }
+
+  _taskSnapshot() {
+    return listBackgroundTasks().map((t) => ({
+      id: t.id, command: t.command, cwd: t.cwd, status: t.status,
+      exitCode: t.exitCode, startedAt: t.startedAt, endedAt: t.endedAt,
+    }));
+  }
+
+  openTasksOverlay() {
+    this.state.overlay = { type: 'tasks', index: 0, tasks: this._taskSnapshot() };
+    this.requestRender();
+  }
+
+  _refreshTasksOverlay() {
+    const ov = this.state.overlay;
+    if (!ov || ov.type !== 'tasks') return;
+    ov.tasks = this._taskSnapshot();
+    ov.index = ov.tasks.length ? Math.max(0, Math.min(ov.tasks.length - 1, ov.index || 0)) : 0;
+  }
+
+  handleTasksKey(key) {
+    const ov = this.state.overlay;
+    if (!ov || ov.type !== 'tasks') return;
+    const k = key.name;
+    const tasks = ov.tasks || [];
+    if (k === 'escape' || k === 'ctrl-c') {
+      this.state.overlay = null;
+      this.requestRender();
+      return;
+    }
+    if (k === 'text' && key.text === 'r') { this._refreshTasksOverlay(); this.requestRender(); return; }
+    if (k === 'up' || k === 'history-prev' || k === 'wheel-up' || (k === 'text' && key.text === 'k')) {
+      if (tasks.length) ov.index = (ov.index - 1 + tasks.length) % tasks.length;
+      this.requestRender();
+      return;
+    }
+    if (k === 'down' || k === 'tab' || k === 'history-next' || k === 'wheel-down' || (k === 'text' && key.text === 'j')) {
+      if (tasks.length) ov.index = (ov.index + 1) % tasks.length;
+      this.requestRender();
+      return;
+    }
+    const sel = tasks.length ? tasks[Math.max(0, Math.min(tasks.length - 1, ov.index || 0))] : null;
+    if (!sel) return;
+    if (k === 'text' && key.text === 'x') {
+      const res = killBackgroundTask(sel.id);
+      this.toast(res.message, res.ok ? 'info' : 'warn', 2400);
+      this._refreshTasksOverlay();
+      this.requestRender();
+      return;
+    }
+    if (k === 'text' && key.text === 'c') {
+      const removed = clearFinishedBackgroundTasks();
+      this.toast(removed ? `Cleared ${removed} finished task${removed === 1 ? '' : 's'}.` : 'No finished tasks to clear.', 'info', 2000);
+      this._refreshTasksOverlay();
+      this.requestRender();
+      return;
+    }
+    if (k === 'text' && key.text === 'o') {
+      const live = getBackgroundTask(sel.id);
+      if (!live) { this.toast(`Task #${sel.id} is gone.`, 'warn', 2000); this._refreshTasksOverlay(); this.requestRender(); return; }
+      const lines = formatBackgroundTask(live, { tailChars: 20_000 }).split('\n');
+      this.state.overlay = {
+        type: 'diff', title: `Task #${live.id} output`, scroll: Number.MAX_SAFE_INTEGER,
+        lines, summary: '', untracked: [], truncated: taskBufferTruncated(live), freshRepo: false,
+      };
+      this.requestRender();
+    }
+  }
+
+  openMemoryOverlay() {
+    const files = listInstructionFiles(this.cwd);
+    const active = readProjectInstructions(this.cwd);
+    const lines = [];
+    for (const f of files) {
+      const mark = f.exists ? (active?.file === f.rel ? '● active' : '○ present') : '○ missing';
+      lines.push(`${mark}  ${f.rel}${f.exists ? `  (${f.bytes} bytes)` : ''}`);
+    }
+    lines.push('');
+    if (active) {
+      lines.push(`Active file: ${active.file} (first match wins; loaded into every system prompt)`);
+      lines.push('');
+      for (const line of active.text.split('\n')) lines.push(line);
+    } else {
+      lines.push('No project instructions found yet.');
+      lines.push('Create LEMURIX.md with conventions for future sessions, or run /init.');
+      lines.push('Tip: /remember <note> saves a durable note into LEMURIX.md.');
+    }
+    this.state.overlay = { type: 'diff', title: 'Project memory', scroll: 0, lines, summary: '', untracked: [], truncated: false, freshRepo: false };
+    this.requestRender();
+  }
+
+  handleRememberCommand(args) {
+    const note = String(args || '').trim();
+    if (!note) {
+      this.toast('Usage: /remember <note> — saved to project memory (LEMURIX.md).', 'warn', 2800);
+      return;
+    }
+    if (this.state.mode === 'plan') {
+      this.toast('Plan mode is read-only — switch modes (Shift+Tab) before /remember.', 'warn', 3000);
+      return;
+    }
+    try {
+      const { file, created } = rememberNote(this.cwd, note);
+      this.toast(created ? `Created ${file} with your note — applies from your next message.` : `Remembered in ${file} — applies from your next message.`, 'success', 3000);
+    } catch (err) {
+      this.toast('Could not save note: ' + (err?.message || err), 'warn', 3000);
+    }
+    this.requestRender();
+  }
+
+  handlePlanCommand() {
+    if (this.state.mode === 'plan') {
+      this.setMode('ask');
+      this.toast('Plan mode off — Ask mode: edits and commands will ask for approval.', 'info', 2800);
+    } else {
+      this.setMode('plan');
+    }
   }
 
   openDiffOverlay() {
@@ -1493,6 +1714,21 @@ export class TuiApp {
         break;
       case 'edit':
         this.openExternalEditor();
+        break;
+      case 'context':
+        this.openContextOverlay();
+        break;
+      case 'tasks':
+        this.openTasksOverlay();
+        break;
+      case 'memory':
+        this.openMemoryOverlay();
+        break;
+      case 'remember':
+        this.handleRememberCommand(args);
+        break;
+      case 'plan':
+        this.handlePlanCommand();
         break;
       case 'login':
         this.handleLoginCommand(args);

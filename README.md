@@ -173,8 +173,10 @@ Bracketed paste is supported, including multi-line pastes into the composer. A r
 | `glob` | `**`, `*`, `?`, `{a,b}`, `[abc]`; respects `.gitignore` and default ignores; optional hidden files |
 | `grep` | Regex or literal search with line numbers, optional file glob, case-insensitivity and context lines; skips binaries, huge files and credential files |
 | `run_command` | `bash -c` (or `sh`, `cmd` on Windows) with closed stdin, 120s default timeout (max 600s), streamed output, capped buffers, and whole-process-group termination on timeout/cancel |
+| `run_background` / `background_status` / `background_kill` | Start long-running work (dev servers, watchers, suites) without blocking the turn; poll status + output tail, get notified on completion, kill by id. Managed in the TUI with `/tasks` |
+| `task` | Delegate a read-only exploration to a subagent with its own context and a restricted toolset (`read_file`/`list_dir`/`glob`/`grep`); you get back a written summary, so raw searching stays out of your context |
 
-Tool output and command results are capped before being sent back to the model. Old tool outputs are trimmed when a conversation approaches the model's context window (the UI footer shows live context usage). `LEMURIX.md`, `AGENTS.md` or `.lemurix/instructions.md` is loaded into the system prompt; `LEMURIX.md` wins when several exist. Legacy `FUSE.md` and `.fusecode/instructions.md` files are still read after those, so existing projects keep working.
+Tool output and command results are capped before being sent back to the model. Old tool outputs are trimmed when a conversation approaches the model's context window (the UI footer shows live context usage; `/context` breaks the window down visually — system prompt, instructions, tool schemas, conversation — with per-message tallies). `LEMURIX.md`, `AGENTS.md` or `.lemurix/instructions.md` is loaded into the system prompt; `LEMURIX.md` wins when several exist. Legacy `FUSE.md` and `.fusecode/instructions.md` files are still read after those, so existing projects keep working. Save durable notes with `/remember <note>` (appended under "## Remembered" in the active instruction file, effective next message) and inspect them with `/memory`. Plan mode (`/plan` or Shift+Tab twice) is read-only exploration — the model can still delegate `task` subagents and read-only tools, and the footer says so while you're in it.
 
 ### Safety model
 
@@ -329,6 +331,7 @@ src/agent/
 src/tools/
   files.js               read_file, write_file, edit_file, list_dir, glob, grep
   shell.js               command risk classifier + safe-ish process-group execution
+  background.js          background task registry (run_background/status/kill)
   preview.js             unified diffs for approvals
   path-guard.js          symlink-safe path containment, sensitive-file detection
   ignore.js              .gitignore parser, default ignores, glob matching, walker

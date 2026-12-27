@@ -109,12 +109,12 @@ export function buildApprovalPreview(name, args = {}, ctx = {}) {
       };
     }
 
-    if (name === 'run_command') {
+    if (name === 'run_command' || name === 'run_background') {
       const target = resolveToolPath(cwd, args.cwd || '.', { roots });
       const rel = shortPath(target.real, cwd);
       const command = String(args.command ?? '');
       return {
-        title: 'Run command',
+        title: name === 'run_background' ? 'Run command (background)' : 'Run command',
         target: rel === '.' ? 'workspace' : rel,
         lines: [{ type: 'cmd', text: `$ ${command}` }],
         additions: 0,

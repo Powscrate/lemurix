@@ -24,6 +24,11 @@ export const TUI_COMMANDS = [
   { name: 'queue', args: '', desc: 'Manage queued messages — reorder, edit or remove them' },
   { name: 'diff', args: '', desc: 'Show working-tree changes (git diff + untracked files)' },
   { name: 'edit', args: '', desc: 'Edit the current prompt in your $EDITOR (Ctrl+X)' },
+  { name: 'context', args: '', desc: 'Context window breakdown — system prompt, tools, messages, memory' },
+  { name: 'tasks', args: '', desc: 'Background tasks — inspect output, kill, clear finished' },
+  { name: 'remember', args: '<note>', desc: 'Save a note to project memory (LEMURIX.md) for future sessions' },
+  { name: 'memory', args: '', desc: 'Show project instruction files and the active one' },
+  { name: 'plan', args: '', desc: 'Toggle Plan mode (read-only exploration)' },
   { name: 'quit', args: '', desc: 'Exit Lemurix' },
 ];
 

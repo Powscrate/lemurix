@@ -151,7 +151,9 @@ export function renderFooter(state, width, P, theme, glyphs, now = Date.now()) {
     else if (ov.type === 'login') left = ov.stage === 'pick' ? '  ' + key('↑↓') + txt(' move') + dot + key('Enter') + txt(' connect') + dot + key('Esc') + txt(' close') : '  ' + key('Enter') + txt(' verify & save') + dot + key('Esc') + txt(' back');
     else if (ov.type === 'help') left = '  ' + key('↑↓ / PgUp / PgDn') + txt(' scroll') + dot + key('Esc') + txt(' close');
     else if (ov.type === 'health') left = '  ' + key('↑↓') + txt(' move') + dot + key('r') + txt(' refresh') + dot + key('x') + txt(' clear cooldowns') + dot + key('Esc') + txt(' close');
-    else if (ov.type === 'sessions') left = '  ' + key('↑↓') + txt(' move') + dot + key('type') + txt(' search') + dot + key('Enter') + txt(' resume') + dot + key('Esc') + txt(' close');
+    else if (ov.type === 'sessions') left = '  ' + key('↑↓') + txt(' move') + dot + key('type') + txt(' search') + dot + key('F2') + txt(' rename') + dot + key('Enter') + txt(' resume') + dot + key('Esc') + txt(' close');
+    else if (ov.type === 'tasks') left = '  ' + key('↑↓') + txt(' move') + dot + key('x') + txt(' kill') + dot + key('o') + txt(' output') + dot + key('r') + txt(' refresh') + dot + key('c') + txt(' clear') + dot + key('Esc') + txt(' close');
+    else if (ov.type === 'context') left = '  ' + key('↑↓ / PgUp / PgDn') + txt(' scroll') + dot + key('Esc') + txt(' close');
     else if (ov.type === 'queue') left = '  ' + key('↑↓') + txt(' select') + dot + key('Shift+↑↓') + txt(' reorder') + dot + key('Enter') + txt(' edit') + dot + key('⌫') + txt(' remove') + dot + key('Esc') + txt(' close · run continues');
     else left = '  ' + key('Esc') + txt(' close');
     return fit(left, width);
@@ -223,7 +225,7 @@ export function renderFooter(state, width, P, theme, glyphs, now = Date.now()) {
   } else {
     const lockLabel = state.config?.fallback === false ? ' unlock' : ' lock';
     const canRetry = lastTurnFailed(state) && !state.input?.value;
-    left = joinHints([
+    const idleHints = [
       key('Enter') + txt(canRetry ? ' retry' : ' send'),
       key('/') + txt(' commands'),
       key('Ctrl+G') + txt(' models'),
@@ -233,7 +235,9 @@ export function renderFooter(state, width, P, theme, glyphs, now = Date.now()) {
       key('Alt+L') + txt(lockLabel),
       key('Ctrl+R') + txt(' history'),
       key('Ctrl+C') + txt(' quit'),
-    ], budget);
+    ];
+    if (state.mode === 'plan') idleHints.unshift(P.fg(theme.yellow, 'PLAN · read-only — /plan or Shift+Tab exits'));
+    left = joinHints(idleHints, budget);
   }
   const gap = Math.max(1, width - stringWidth(left) - stringWidth(right));
   return fit(left + ' '.repeat(gap) + right, width);
@@ -1659,7 +1663,91 @@ function renderDiffOverlay(state, overlay, { width, height, P, theme, glyphs }) 
   const shown = rows.slice(scroll, scroll + visible);
   const right = P.fg(theme.textFaint, rows.length > 1 ? `${scroll + 1}-${scroll + shown.length} of ${rows.length}` : '');
   const hint = P.fg(theme.textFaint, '↑↓ / PgUp / PgDn scroll · Home/End jump · Esc / q close');
-  return boxModal({ width: modalW, title: 'Working-tree changes', rightText: right, lines: [...shown, hint], P, theme, glyphs, borderColor: theme.accent });
+  return boxModal({ width: modalW, title: overlay.title || 'Working-tree changes', rightText: right, lines: [...shown, hint], P, theme, glyphs, borderColor: theme.accent });
+}
+
+function renderContextOverlay(state, overlay, { width, height, P, theme, glyphs }) {
+  const modalW = Math.max(48, Math.min(width - 4, 92));
+  const innerW = modalW - 4;
+  const r = overlay.report || {};
+  const limit = Math.max(1, Number(r.limit) || 1);
+  const used = Math.max(0, Number(r.used) || 0);
+  const pct = Math.min(100, Math.round((used / limit) * 100));
+  const barColor = pct >= 85 ? theme.red : pct >= 65 ? theme.yellow : theme.accent;
+  const barW = Math.min(44, Math.max(12, innerW - 18));
+  const filled = Math.max(0, Math.min(barW, Math.round((pct / 100) * barW)));
+  const rows = [];
+  rows.push(P.style('▰'.repeat(filled), { fg: barColor }) + P.fg(theme.textFaint, '▱'.repeat(barW - filled)) + '  ' + P.fg(theme.text, `${pct}% · ${formatTokens(used)} / ${formatTokens(limit)}`));
+  rows.push('');
+  const segRows = Array.isArray(r.segments) ? r.segments : [];
+  const labelW = Math.min(30, Math.max(...segRows.map((x) => String(x.label).length), 12));
+  const tokW = 10;
+  const miniW = Math.max(6, innerW - labelW - tokW - 4);
+  for (const seg of segRows) {
+    const tokens = Math.max(0, Number(seg.tokens) || 0);
+    const f = Math.max(0, Math.min(miniW, Math.round((tokens / limit) * miniW)));
+    const bar = P.style('▰'.repeat(f), { fg: seg.color || theme.accent }) + P.fg(theme.textFaint, '▱'.repeat(miniW - f));
+    rows.push(`  ${P.fg(theme.text, String(seg.label).padEnd(labelW))} ${bar} ${P.fg(theme.textDim, formatTokens(tokens).padStart(tokW))}`);
+  }
+  const m = r.messages || {};
+  rows.push('');
+  rows.push(P.fg(theme.accent, 'CONVERSATION', { bold: true }));
+  const imgNote = m.images ? ` · ${m.images} image${m.images === 1 ? '' : 's'}` : '';
+  rows.push(P.fg(theme.textDim, `  ${m.count || 0} messages · ${m.user || 0} user · ${m.assistant || 0} assistant · ${m.tool || 0} tool results${imgNote}`));
+  if (r.summaryTokens) rows.push(P.fg(theme.textDim, `  Compacted summary: ~${formatTokens(r.summaryTokens)} tokens (${r.summaryTokens >= 4000 ? 'consider /compact again soon' : 'older turns summarized'})`));
+  rows.push('');
+  rows.push(P.fg(theme.accent, 'PROJECT MEMORY', { bold: true }));
+  const mem = Array.isArray(r.memory) ? r.memory : [];
+  if (!mem.length) rows.push(P.fg(theme.textFaint, '  No instruction files found.'));
+  for (const f of mem) {
+    const mark = f.exists ? (f.active ? P.fg(theme.green, '●') : P.fg(theme.textDim, '○')) : P.fg(theme.textFaint, '○');
+    const suffix = f.exists ? ` (${formatTokens(Math.ceil(f.bytes / 4))} tok loaded${f.active ? ' · active' : ''})` : ' (not found)';
+    rows.push(`  ${mark} ${P.fg(f.exists ? theme.text : theme.textFaint, f.rel)}${P.fg(theme.textFaint, suffix)}`);
+  }
+  rows.push('');
+  rows.push(P.fg(theme.textFaint, 'Estimate only — providers count tokens exactly. /compact reclaims space; /remember <note> adds to memory.'));
+  const visible = Math.max(3, height - 3);
+  const maxScroll = Math.max(0, rows.length - visible);
+  const scroll = Math.max(0, Math.min(maxScroll, overlay.scroll || 0));
+  const shown = rows.slice(scroll, scroll + visible);
+  const right = P.fg(theme.textFaint, rows.length > visible ? `${scroll + 1}-${scroll + shown.length} of ${rows.length}` : '');
+  const hint = P.fg(theme.textFaint, '↑↓ / PgUp / PgDn scroll · Esc / q close');
+  return boxModal({ width: modalW, title: 'Context window', rightText: right, lines: [...shown, hint], P, theme, glyphs, borderColor: theme.accent });
+}
+
+function renderTasksOverlay(state, overlay, { width, height, P, theme, glyphs }) {
+  const modalW = Math.max(48, Math.min(width - 4, 96));
+  const innerW = modalW - 4;
+  const tasks = Array.isArray(overlay.tasks) ? overlay.tasks : [];
+  const running = tasks.filter((t) => t.status === 'running').length;
+  const lines = [];
+  if (!tasks.length) {
+    lines.push(P.fg(theme.textFaint, 'No background tasks yet.'));
+    lines.push(P.fg(theme.textFaint, 'The agent starts them with run_background — dev servers, watchers, long test suites.'));
+  } else {
+    const sel = Math.max(0, Math.min(tasks.length - 1, overlay.index || 0));
+    const cmdW = Math.max(10, innerW - 26);
+    tasks.forEach((t, i) => {
+      const selected = i === sel;
+      const ptr = P.fg(theme.accent, glyphs.pointer) + ' ';
+      const statusColor = t.status === 'running' ? theme.accent : t.status === 'done' ? theme.green : t.status === 'killed' ? theme.textFaint : theme.red;
+      const glyph = t.status === 'running' ? '●' : t.status === 'done' ? '✓' : t.status === 'killed' ? '■' : '✗';
+      const head = `#${t.id} ${t.status}${t.exitCode !== null && t.exitCode !== undefined ? ` (${t.exitCode})` : ''}`;
+      const elapsed = formatDuration(Math.max(0, (t.endedAt || Date.now()) - t.startedAt));
+      const cmd = truncate(String(t.command || '').replace(/\s+/g, ' '), cmdW);
+      const rowText = `${head.padEnd(20)} ${elapsed.padStart(7)}  ${cmd}`;
+      lines.push(selected
+        ? ptr + P.style(`${glyph} ${rowText}`.padEnd(innerW - 2), { fg: theme.accentHi, bg: theme.panelHi, bold: true })
+        : `  ${P.fg(statusColor, glyph)} ${P.fg(theme.text, rowText)}`);
+      if (selected) {
+        lines.push('    ' + P.fg(theme.textFaint, `cwd ${t.cwd || ''} · started ${relativeTime(t.startedAt)} · o = output, x = kill`));
+      }
+    });
+  }
+  lines.push('');
+  const right = P.fg(theme.textFaint, tasks.length ? `${running} running · ${tasks.length} total` : '');
+  const hint = P.fg(theme.textFaint, '↑↓ move · x kill · o output · r refresh · c clear finished · Esc close');
+  return boxModal({ width: modalW, title: 'Background tasks', rightText: right, lines: [...lines, hint], P, theme, glyphs, borderColor: theme.accent });
 }
 
 function renderSessionsOverlay(state, overlay, { width, height, P, theme, glyphs }) {
@@ -1765,6 +1853,10 @@ export function renderOverlay(state, overlay, opts) {
       return renderSessionsOverlay(state, overlay, opts);
     case 'diff':
       return renderDiffOverlay(state, overlay, opts);
+    case 'context':
+      return renderContextOverlay(state, overlay, opts);
+    case 'tasks':
+      return renderTasksOverlay(state, overlay, opts);
     case 'copy':
       return renderCopyOverlay(state, overlay, opts);
     case 'queue':
