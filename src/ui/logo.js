@@ -54,7 +54,7 @@ export function gradientText(text, P, { bold = true, palette = GRADIENT, offset 
   let out = '';
   let x = 0;
   for (const ch of str) {
-    const rgb = gradientColorAt((x + offset) / total, palette);
+    const rgb = gradientColorAt(((x + offset) / total) % 1, palette);
     if (ch === ' ' || ch === '\n') out += ch;
     else out += P.style(ch, { fg: rgb, bold });
     x += 1;
@@ -62,10 +62,11 @@ export function gradientText(text, P, { bold = true, palette = GRADIENT, offset 
   return out;
 }
 
-/** Return the big "LEMURIX" wordmark as ANSI lines. */
-export function renderLogo(P, { ascii = false, palette = GRADIENT } = {}) {
+/** Return the big "LEMURIX" wordmark as ANSI lines. `offset` shifts the
+ *  amber spectrum across the letters (used for the entrance sheen sweep). */
+export function renderLogo(P, { ascii = false, palette = GRADIENT, offset = 0 } = {}) {
   if (ascii) {
-    return LOGO_ASCII.map((line) => gradientText(line, P, { bold: true, palette, span: LOGO_WIDTH }));
+    return LOGO_ASCII.map((line) => gradientText(line, P, { bold: true, palette, span: LOGO_WIDTH, offset }));
   }
   const maxW = LOGO_WIDTH;
   return LOGO_LINES.map((line, row) => {
@@ -75,7 +76,7 @@ export function renderLogo(P, { ascii = false, palette = GRADIENT } = {}) {
       if (ch === ' ' || ch === '\u00a0') out += ch;
       else {
         // Diagonal gradient: shifts slightly per row, wraps softly.
-        const t = ((x / maxW) * 0.85 + (row / LOGO_LINES.length) * 0.25) % 1;
+        const t = ((x / maxW) * 0.85 + (row / LOGO_LINES.length) * 0.25 + offset) % 1;
         const rgb = gradientColorAt(t, palette);
         out += P.style(ch, { fg: rgb, bold: true });
       }

@@ -9,6 +9,7 @@ import * as Ed from '../src/ui/editor.js';
 import {
   renderFrame, pickerFilteredEntries, buildPickerRows, computeComposer,
   renderFooter, renderHeader, renderHistorySearch, filteredSessions,
+  spinnerGlyph, shimmerText, pulseFg,
 } from '../src/ui/render.js';
 import { createPainter, stringWidth, stripAnsi } from '../src/util/ansi.js';
 import { THEME, getGlyphs } from '../src/ui/theme.js';
@@ -217,8 +218,8 @@ test('render: colored frame uses truecolor ANSI and stays aligned', () => {
   const { lines, frame } = frameLines(baseState(), { level: 3 });
   assert.ok(frame.includes('\x1b['));
   for (const l of lines) assert.equal(stringWidth(l), 100);
-  // Header pills use the mode color as background (AUTO = theme green).
-  assert.match(lines[0], /48;2;166;227;161/);
+  // Header pills use the mode color as background (AUTO = phosphor green #3ecf8e).
+  assert.match(lines[0], /48;2;62;207;142/);
 });
 
 test('render: header shows mode and active model; footer shows toasts and overlay hints', () => {
@@ -1106,4 +1107,30 @@ test('tui: approval diff scrolls with PageUp/PageDown and Shift+arrows', () => {
   } finally {
     restore();
   }
+});
+
+test('animation: orbit spinner cycles, shimmer sweeps without changing text, pulse varies', () => {
+  const glyphs = getGlyphs({});
+  const frames = [0, 130, 260, 390].map((t) => spinnerGlyph(glyphs, t));
+  assert.deepEqual(frames, ['▘', '▝', '▗', '▖']);
+  const P3 = createPainter(3);
+  const a = shimmerText('Thinking…', P3, 0);
+  const b = shimmerText('Thinking…', P3, 800);
+  assert.equal(stripAnsi(a), 'Thinking…');
+  assert.equal(stripAnsi(b), 'Thinking…');
+  assert.notEqual(a, b, 'shimmer color phase advances over time');
+  const c1 = pulseFg(THEME, 0).join(',');
+  const c2 = pulseFg(THEME, 440).join(',');
+  assert.notEqual(c1, c2, 'accent pulse breathes between shades');
+  // A running frame must visibly change between two timestamps (energy
+  // border + shimmer + spinner), while remaining the same stripped text
+  // apart from elapsed-time digits.
+  const mk = () => baseState({
+    running: true,
+    items: [{ type: 'assistant', id: 's', text: '', reasoning: '', streaming: true, model: 'mock/mock-coder', startedAt: 1700000000000 - 1000, hasToolCalls: false }],
+  });
+  const f1 = renderFrame(mk(), { width: 100, height: 24, P: P3, now: 1700000000000 });
+  const f2 = renderFrame(mk(), { width: 100, height: 24, P: P3, now: 1700000000000 + 500 });
+  assert.notEqual(f1, f2);
+  assert.match(stripAnsi(f1), /Thinking with mock\/mock-coder…/);
 });

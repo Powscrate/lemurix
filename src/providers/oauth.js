@@ -93,7 +93,7 @@ export function openBrowser(url) {
 }
 
 function page(title, body) {
-  return `<!doctype html><html><head><meta charset="utf-8"><title>${title}</title></head><body style="margin:0;background:#07110f;color:#e9f1ec;font:16px/1.5 system-ui,sans-serif;display:grid;place-items:center;min-height:100vh"><div style="max-width:34rem;padding:2rem;text-align:center"><div style="font-size:2rem;letter-spacing:.12em;color:#ffb454;font-weight:700;margin-bottom:.75rem">◆ LEMURIX</div><p>${body}</p></div></body></html>`;
+  return `<!doctype html><html><head><meta charset="utf-8"><title>${title}</title></head><body style="margin:0;background:#0a0c0b;color:#ece9e0;font:16px/1.5 system-ui,sans-serif;display:grid;place-items:center;min-height:100vh"><div style="max-width:34rem;padding:2rem;text-align:center"><div style="font-size:2rem;letter-spacing:.12em;color:#ffb000;font-weight:700;margin-bottom:.75rem">◆ LEMURIX</div><p>${body}</p></div></body></html>`;
 }
 
 /**

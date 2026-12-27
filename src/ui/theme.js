@@ -1,91 +1,97 @@
-// Visual identity for Lemurix: glassmorphism TUI with frosted glass surfaces
-// and Catppuccin Mocha-inspired pastel palette. Inspired by Lunar file manager's
-// native GTK glass design, adapted for terminal ANSI rendering.
+// Visual identity for Lemurix: "Night Instrument" — a precision-instrument
+// interface for the terminal. Carbon-black surfaces, warm paper-white text,
+// hairline borders, and one hero accent: signal amber (the lemur's eye).
+// Phosphor mint is reserved for live/success states, steel cyan for tooling.
+// Deliberately NOT a pastel gradient: few colors, used with discipline,
+// uppercase micro-labels and square corners like real hardware.
 
 export const THEME = {
-  // surfaces - glassmorphism base
-  bg: '#0d0f1a',       // deep night background
-  panel: '#1a1d29',    // main panel with slight transparency feel
-  panelAlt: '#161b22', // alternate panel row
-  panelHi: '#212536',  // highlighted panel area
-  border: '#494d64',   // glass border - muted mauve
-  borderSoft: '#3b3f5c', // soft border for disabled states
-  // text
-  text: '#c0caf5',      // snow - main text on glass
-  textDim: '#565f89',   // muted text
-  textFaint: '#414868', // faint text
-  // brand + accents - glassmorphism palette (Catppuccin Mocha inspired)
-  accent: '#cba6f7',   // mauve - primary accent
-  accentHi: '#b7bdf8', // light mauve
-  accent2: '#f5c2e7',  // pink
-  accent3: '#f2a9ef',  // rose
-  teal: '#a6e3a1',    // green
-  blue: '#89b4fa',    // sky blue
-  purple: '#c9a9fb',  // lavender
-  pink: '#f5a97f',    // rose water
-  green: '#a6e3a1',   // mint
-  red: '#f38ba8',     // red
-  yellow: '#f9e2af',  // yellow
-  orange: '#fab387',  // peach
-  white: '#eff1f5',   // text white
+  // surfaces - stepped carbon panels (subtle, never glassy)
+  bg: '#0a0c0b',        // carbon black, faint green undertone
+  panel: '#111413',     // header / raised surface
+  panelAlt: '#161a18',  // chips, inactive pills, alternating rows
+  panelHi: '#1e2421',   // selected row / hovered surface
+  accentSoft: '#5c430f', // warm amber tint for text selection
+  border: '#39413d',    // hairline border
+  borderSoft: '#242b27', // faint hairline for separators
+  // text - warm paper white down to quiet metadata greys
+  text: '#ece9e0',
+  textDim: '#9aa39c',
+  textFaint: '#626b64',
+  // brand - signal amber, the lemur's eye
+  accent: '#ffb000',
+  accentHi: '#ffd25e',
+  accent2: '#ff8a00',
+  accent3: '#7bd9a4',
+  teal: '#45d6b5',
+  blue: '#6fc3df',
+  purple: '#a79beb',
+  pink: '#e58aa5',
+  green: '#3ecf8e',
+  red: '#f2555a',
+  yellow: '#ffc53d',
+  orange: '#ff8a3d',
+  white: '#f4f1e8',
   // semantic
-  user: '#ffb454',
-  assistant: '#e9f1ec',
-  tool: '#6cb6ff',
-  success: '#7ee787',
-  error: '#ff7b72',
-  warn: '#f2cc60',
-  info: '#6cb6ff',
-  // code
-  codeText: '#d9e4de',
-  codeBorder: '#23423a',
-  codeLang: '#8fa79f',
-  codeKeyword: '#c792ea',
-  codeString: '#a5d6a7',
-  codeNumber: '#f78c6c',
-  codeComment: '#6b8279',
-  codeFunc: '#82aaff',
-  codeTag: '#ff8a80',
-  codeAttr: '#ffcb6b',
-  codeVar: '#ffcb6b',
+  user: '#ffb000',
+  assistant: '#ece9e0',
+  tool: '#6fc3df',
+  success: '#3ecf8e',
+  error: '#f2555a',
+  warn: '#ffc53d',
+  info: '#6fc3df',
+  // code - warm editor palette: peach keywords, mint strings, steel functions
+  codeText: '#dcdcd2',
+  codeBorder: '#2b332e',
+  codeLang: '#626b64',
+  codeKeyword: '#ffa657',
+  codeString: '#8fd6a4',
+  codeNumber: '#ffd25e',
+  codeComment: '#5f6b62',
+  codeFunc: '#6fc3df',
+  codeTag: '#f27d72',
+  codeAttr: '#ffd25e',
+  codeVar: '#ffc98a',
   // markdown
-  mdHeading: '#ffb454',
-  mdHeading2: '#ff8a65',
-  mdCode: '#ffd27a',
-  mdCodeBg: '#12231e',
-  mdLink: '#6cb6ff',
-  mdQuote: '#8fa79f',
-  mdBullet: '#ffb454',
+  mdHeading: '#ffd25e',
+  mdHeading2: '#ffb000',
+  mdCode: '#ffd25e',
+  mdCodeBg: '#171207',
+  mdLink: '#6fc3df',
+  mdQuote: '#8a948a',
+  mdBullet: '#ffb000',
 };
 
-export const GRADIENT = ['#cba6f7', '#b7bdf8', '#a5adce', '#c6d0f7', '#89b4fa'];
+// The lemur-eye spectrum: burnt orange -> signal amber -> pale gold.
+// Used for the wordmark and short display strings only — never body text.
+export const GRADIENT = ['#ff8a00', '#ffb000', '#ffcf5c', '#ffe9b0', '#ffb000'];
 
 export const MODE_COLORS = {
-  plan: { fg: '#07110f', bg: '#89b4fa' },
-  ask: { fg: '#07110f', bg: '#cba6f7' },
-  auto: { fg: '#07110f', bg: '#a6e3a1' },
+  plan: { fg: '#0a0c0b', bg: '#6fc3df' },
+  ask: { fg: '#0a0c0b', bg: '#ffb000' },
+  auto: { fg: '#0a0c0b', bg: '#3ecf8e' },
 };
 
 export const PROVIDER_COLORS = {
-  openrouter: '#c9a9fb',   // lavender
-  kilo: '#f38ba8',        // red
-  vaaya: '#a6e3a1',       // green
-  zai: '#f5a97f',         // rose water
-  gemini: '#89b4fa',      // sky blue
-  groq: '#f5c2e7',        // pink
-  cerebras: '#cba6f7',    // mauve
-  sambanova: '#f38ba8',   // red
-  ovh: '#89b4fa',         // sky blue
-  mistral: '#f5a97f',     // rose water
-  cohere: '#a6e3a1',      // green
-  nvidia: '#f5a97f',      // rose water
-  cloudflare: '#f9e2af',  // yellow
-  ollama: '#e8ecf4',      // slate
-  lmstudio: '#f78fb3',    // pink
+  openrouter: '#ffcf5c',  // gold
+  kilo: '#f2555a',        // signal red
+  vaaya: '#3ecf8e',       // phosphor mint
+  zai: '#ff8a3d',         // burnt orange
+  gemini: '#6fc3df',      // steel cyan
+  groq: '#ffa657',        // peach
+  cerebras: '#ffb000',    // signal amber
+  sambanova: '#e58aa5',   // muted rose
+  ovh: '#5fa8d3',         // deep steel blue
+  mistral: '#ff6b4a',     // coral
+  cohere: '#7bd9a4',      // pale mint
+  nvidia: '#8fd6a4',      // soft green
+  cloudflare: '#ffc53d',  // warm yellow
+  ollama: '#ece9e0',      // paper white
+  lmstudio: '#f2a65a',    // apricot
 };
 
 export function providerColor(id) {
-  return PROVIDER_COLORS[id] || '#ffb454';
+  return PROVIDER_COLORS[id] || '#ffb000';
 }
 
 export function tierColor(tier) {
@@ -139,7 +145,7 @@ export const GLYPHS = {
   cursor: '▍',
   dot: '·',
   pointer: '❯',
-  think: '✻',
+  think: '◎',
   branchSep: '⌁',
   scrollTrack: '┆',
   scrollThumb: '┃',
@@ -147,16 +153,20 @@ export const GLYPHS = {
   bulletList: '•',
   checkboxOff: '☐',
   checkboxOn: '☑',
-  // Box drawing
-  tl: '╭',
-  tr: '╮',
-  bl: '╰',
-  br: '╯',
+  // Square instrument corners (precision hardware, not app chrome)
+  tl: '┌',
+  tr: '┐',
+  bl: '└',
+  br: '┘',
   h: '─',
   v: '│',
-  // Spinner
-  spinner: ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'],
+  // Orbit spinner: a quarter-block travelling clockwise around a 2x2 cell.
+  // Reads as a scanning eye, not a generic loading wheel.
+  spinner: ['▘', '▝', '▗', '▖'],
   spinnerDots: ['·', '•', '●', '•'],
+  // Audio-meter scan used for live "thinking" states.
+  scan: ['▁', '▂', '▃', '▄', '▅', '▄', '▃', '▂'],
+  live: '●',
 };
 
 export const ASCII_GLYPHS = {
@@ -189,6 +199,8 @@ export const ASCII_GLYPHS = {
   v: '|',
   spinner: ['|', '/', '-', '\\'],
   spinnerDots: ['.', 'o', 'O', 'o'],
+  scan: ['.', ':', ';', ':', '.'],
+  live: '*',
 };
 
 export function getGlyphs(config) {
