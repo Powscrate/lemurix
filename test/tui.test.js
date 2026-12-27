@@ -208,7 +208,7 @@ test('render: home frame has header, logo, providers, quickstart, composer and f
   assert.match(text, /Groq/);
   assert.match(text, /Quick start/);
   assert.match(text, /\/login/);
-  assert.match(text, /Ask Lemurix to build/);
+  assert.match(text, /fix the failing tests/, 'composer placeholder rotates suggestions (deterministic at the fixed frame time)');
   assert.match(text, /1 provider ready/);
   assert.match(plain[plain.length - 1], /Enter send/);
   assert.match(plain[plain.length - 1], /ctx 1%/);
@@ -334,7 +334,7 @@ test('render: slash command menu appears only for a bare slash query and selects
   assert.match(f.text, /\/help/);
   assert.match(f.text, /\/model/);
   // selected row follows slashIndex; selecting a command far down scrolls it into view
-  const stLast = baseState({ input: { value: '/', cursor: 1, history: [], historyIndex: -1, draft: '' }, slashIndex: 31 });
+  const stLast = baseState({ input: { value: '/', cursor: 1, history: [], historyIndex: -1, draft: '' }, slashIndex: 34 });
   assert.match(frameLines(stLast, { height: 44 }).text, /❯ \/quit/);
   const st2 = baseState({ input: { value: '/m', cursor: 2, history: [], historyIndex: -1, draft: '' }, slashIndex: 1 });
   const comp = computeComposer(st2, 90, createPainter(0), THEME, getGlyphs(st2.config));
@@ -665,11 +665,12 @@ test('render: help and sessions overlays render and scroll', () => {
   const help = frameLines(baseState({ overlay: { type: 'help', scroll: 0 } }), { height: 41 });
   assert.match(help.text, /Help/);
   assert.match(help.text, /Keyboard/);
-  const helpSlash = frameLines(baseState({ overlay: { type: 'help', scroll: 32 } }), { height: 41 });
-  assert.match(helpSlash.text, /Slash commands/);
-  assert.match(helpSlash.text, /\/diff/);
+  const helpSlashHead = frameLines(baseState({ overlay: { type: 'help', scroll: 33 } }), { height: 41 });
+  assert.match(helpSlashHead.text, /Slash commands/);
+  assert.match(helpSlashHead.text, /\/diff/);
+  const helpSlash = frameLines(baseState({ overlay: { type: 'help', scroll: 35 } }), { height: 41 });
   assert.match(helpSlash.text, /\/edit/);
-  const helpMid = frameLines(baseState({ overlay: { type: 'help', scroll: 54 } }), { height: 30 });
+  const helpMid = frameLines(baseState({ overlay: { type: 'help', scroll: 58 } }), { height: 30 });
   assert.match(helpMid.text, /Permission modes/);
   const helpBottom = frameLines(baseState({ overlay: { type: 'help', scroll: 9999 } }), { height: 28 });
   assert.match(helpBottom.text, /How Lemurix works/);
@@ -2593,6 +2594,113 @@ test('ux: Ctrl+L redraws and jumps back to the latest output', () => {
     app.state.scroll = 7;
     app.onKey({ name: 'ctrl-l' });
     assert.equal(app.state.scroll, 0, 'Ctrl+L returns to the bottom of the transcript');
+  } finally {
+    restore();
+  }
+});
+
+
+test('tui: /btw answers in a side item without touching the main session', async () => {
+  const { app, restore } = isolatedTui();
+  try {
+    app.state.items = [
+      { type: 'user', text: 'main question', at: Date.now() },
+      { type: 'assistant', id: 'a1', text: 'main answer', reasoning: '', streaming: false, hasToolCalls: false },
+    ];
+    const before = (app.session?.messages || []).length;
+    let seenQuestion = null;
+    app._runSideAgent = async ({ question, onText }) => {
+      seenQuestion = question;
+      onText('side ');
+      onText('side answer');
+      return { ok: true, text: 'side answer', spec: 'groq/openai/gpt-oss-120b' };
+    };
+    await app.runSlash('/btw what does the fox say?');
+    assert.equal(seenQuestion, 'what does the fox say?');
+    const side = app.state.items.at(-1);
+    assert.equal(side.type, 'assistant');
+    assert.equal(side.side, true, 'answer is tagged as a side question');
+    assert.equal(side.streaming, false);
+    assert.equal(side.text, 'side answer');
+    assert.equal((app.session?.messages || []).length, before, 'main session history is untouched');
+    assert.equal(app.state.running, false, 'busy state released after the side answer');
+
+    // Busy guard: no side run while the agent is working.
+    let called = false;
+    app._runSideAgent = async () => { called = true; return { ok: true, text: 'x' }; };
+    app.state.running = true;
+    await app.runSlash('/btw another one');
+    assert.equal(called, false, 'side question refused while running');
+    app.state.running = false;
+  } finally {
+    restore();
+  }
+});
+
+test('theme: palettes resolve, /theme applies and persists, overlay lists choices', async () => {
+  const { getTheme, THEME } = await import('../src/ui/theme.js');
+  assert.equal(getTheme('night'), THEME);
+  assert.equal(getTheme('bogus'), null);
+  assert.notEqual(getTheme('paper'), getTheme('ocean'));
+  assert.equal(getTheme('paper').text, '#22262d', 'paper palette is a light-scheme token set');
+  const { app, restore } = isolatedTui();
+  try {
+    assert.equal(app.applyTheme('ocean'), true);
+    assert.equal(app.theme.accent, '#38bdf8');
+    assert.equal(app.config.ui.theme, 'ocean', 'choice persists to config.ui.theme');
+    assert.equal(app.applyTheme('bogus'), false);
+    assert.equal(app.theme.accent, '#38bdf8', 'unknown theme leaves the current palette in place');
+
+    await app.runSlash('/theme');
+    assert.equal(app.state.overlay?.type, 'theme', '/theme with no argument opens the picker');
+    const frame = renderFrame(app.state, { width: 100, height: 24, P: createPainter(3), now: Date.now() });
+    const text = stripAnsi(frame);
+    assert.match(text, /Night Instrument/);
+    assert.match(text, /Paper/);
+    assert.match(text, /Ocean/);
+    assert.match(text, /current/);
+    app.onKey({ name: 'enter' });
+    assert.equal(app.state.overlay, null, 'Enter applies and closes');
+    assert.equal(app.theme.accent, '#38bdf8', 'highlighted current theme reapplied');
+  } finally {
+    restore();
+  }
+});
+
+test('usage: report aggregates session totals and per-model breakdown', () => {
+  const { app, restore } = isolatedTui();
+  try {
+    app.session = {
+      messages: [
+        { role: 'user', content: 'hi' },
+        { role: 'assistant', content: 'a', model: 'groq/qwen', usage: { promptTokens: 100, completionTokens: 50, totalTokens: 150 } },
+        { role: 'assistant', content: '', model: 'groq/qwen', tool_calls: [{ id: 'c1' }], usage: { promptTokens: 200, completionTokens: 80, totalTokens: 280 } },
+        { role: 'tool', tool_call_id: 'c1', content: 'ok' },
+        { role: 'assistant', content: 'b', model: 'openrouter/free', usage: { promptTokens: 10, completionTokens: 5, totalTokens: 15 } },
+      ],
+      usage: { requests: 3, promptTokens: 310, completionTokens: 135, totalTokens: 445 },
+    };
+    app.state.items = [
+      { type: 'assistant', id: 'a1', text: 'a', durationMs: 2000 },
+      { type: 'assistant', id: 'a2', text: 'b', durationMs: 3000 },
+    ];
+    app.openUsageOverlay();
+    const ov = app.state.overlay;
+    assert.equal(ov.type, 'usage');
+    assert.equal(ov.report.requests, 3);
+    assert.equal(ov.report.totalTokens, 445);
+    assert.equal(ov.report.userTurns, 1);
+    assert.equal(ov.report.toolCalls, 1);
+    assert.equal(ov.report.durationMs, 5000);
+    assert.equal(ov.report.byModel[0].model, 'groq/qwen');
+    assert.equal(ov.report.byModel[0].totalTokens, 430);
+    const frame = renderFrame(app.state, { width: 100, height: 28, P: createPainter(3), now: Date.now() });
+    const text = stripAnsi(frame);
+    assert.match(text, /Session usage/);
+    assert.match(text, /BY MODEL/);
+    assert.match(text, /groq\/qwen/);
+    app.onKey({ name: 'escape' });
+    assert.equal(app.state.overlay, null, 'Esc closes the usage overlay');
   } finally {
     restore();
   }
