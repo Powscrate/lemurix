@@ -247,14 +247,18 @@ export function renderFooter(state, width, P, theme, glyphs, now = Date.now()) {
 // Transcript items
 // ===========================================================================
 
-function renderUserItem(item, W, P, theme, glyphs) {
+function renderUserItem(item, W, P, theme, glyphs, state, sink) {
   const out = [];
   let text = sanitizeTerminal(item.text);
   if (typeof text === 'string' && text.startsWith('/')) {
     // Hidden prompts (e.g. /init) look like user turns; keep them as typed.
   }
   const bar = P.fg(theme.user, glyphs.bar);
-  out.push(`  ${bar} ${P.fg(theme.user, 'You', { bold: true })}`);
+  // Clicking the header loads this prompt back into the composer for
+  // edit-and-resend (branching history at this message on send).
+  const editable = Boolean(state && !state.running && !state.compacting);
+  out.push(`  ${bar} ${P.fg(theme.user, 'You', { bold: true })}${editable ? P.fg(theme.textFaint, ' · click to edit') : ''}`);
+  if (sink && editable) sink.user = { from: 0, to: 1 };
   for (const line of wrapAnsi(P.fg(theme.text, text), Math.max(10, W - 4))) {
     out.push(line ? `  ${bar} ${line}` : `  ${bar}`);
   }
@@ -280,7 +284,9 @@ function renderAssistantItem(item, W, P, theme, glyphs, state, now, sink) {
   }
   const metaMax = Math.max(8, W - 12);
   const metaText = meta ? truncate(meta, metaMax) : '';
-  out.push(`  ${spin} ${P.fg(theme.text, 'Lemurix', { bold: true })}${metaText ? '  ' + P.fg(theme.textFaint, metaText) : ''}`);
+  const copyable = !streaming && Boolean(item.text && String(item.text).trim());
+  out.push(`  ${spin} ${P.fg(theme.text, 'Lemurix', { bold: true })}${metaText ? '  ' + P.fg(theme.textFaint, metaText) : ''}${copyable ? P.fg(theme.textFaint, ' · click to copy') : ''}`);
+  if (sink && copyable) sink.copy = { from: 0, to: 1 };
 
   const reasoning = sanitizeTerminal(item.reasoning || '');
   if (reasoning) {
@@ -462,12 +468,14 @@ export function renderTranscript(state, W, { P, theme, glyphs, now = Date.now() 
     const base = out.length;
     itemRows.push(base);
     const sink = {};
-    if (item.type === 'user') out.push(...renderUserItem(item, W, P, theme, glyphs));
+    if (item.type === 'user') out.push(...renderUserItem(item, W, P, theme, glyphs, state, sink));
     else if (item.type === 'assistant') out.push(...renderAssistantItem(item, W, P, theme, glyphs, state, now, sink));
     else if (item.type === 'tool') out.push(...renderToolItem(item, W, P, theme, glyphs, state, now, sink));
     else if (item.type === 'notice') out.push(...renderNoticeItem(item, W, P, theme, glyphs));
     if (sink.reasoning) toggleSpans.push({ index: idx, kind: 'reasoning', start: base + sink.reasoning.from, end: base + sink.reasoning.to });
     if (sink.tool) toggleSpans.push({ index: idx, kind: 'tool', start: base + sink.tool.from, end: base + sink.tool.to });
+    if (sink.user) toggleSpans.push({ index: idx, kind: 'user', start: base + sink.user.from, end: base + sink.user.to });
+    if (sink.copy) toggleSpans.push({ index: idx, kind: 'copy', start: base + sink.copy.from, end: base + sink.copy.to });
   }
   if (state.compacting) {
     const elapsed = formatDuration(Math.max(0, now - (state.compacting.startedAt || now)));
@@ -1535,7 +1543,21 @@ export function buildHealthRows(state, health, { now = Date.now() } = {}) {
   return rows;
 }
 
-function renderKeysOverlay(state, overlay, { width, height, P, theme, glyphs }) {
+const KEY_ERROR_REASONS = {
+  auth_error: 'rejected',
+  forbidden: 'forbidden',
+  payment_required: 'needs credits',
+  rate_limited: 'rate limited',
+  tier_not_allowed: 'tier not allowed',
+  server_error: 'server error',
+  http_error: 'http error',
+  network_error: 'unreachable',
+  timeout: 'timed out',
+  config_error: 'misconfigured',
+  context_length: 'context limit',
+};
+
+function renderKeysOverlay(state, overlay, { width, height, P, theme, glyphs, now = Date.now() }) {
   const modalW = Math.max(48, Math.min(width - 4, 92));
   const innerW = modalW - 4;
   const rows = overlay.rows || [];
@@ -1566,12 +1588,16 @@ function renderKeysOverlay(state, overlay, { width, height, P, theme, glyphs }) 
         : r.source === 'env'
           ? P.fg(theme.textFaint, `env ${r.envVar || ''}`.trim())
           : P.fg(theme.textFaint, 'stored');
+      const reason = r.lastErrorCode ? (KEY_ERROR_REASONS[r.lastErrorCode] || r.lastErrorCode) : '';
       const cool = r.coolingUntil > Date.now()
-        ? P.fg(theme.yellow, ` · cooling until ${new Date(r.coolingUntil).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`)
+        ? P.fg(theme.yellow, ` · cooling${reason ? ` (${reason})` : ''} until ${new Date(r.coolingUntil).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`)
+        : reason ? P.fg(theme.textFaint, ` · last error: ${reason}`) : '';
+      const checking = overlay.validating === `${r.source}:${r.id}`
+        ? ' ' + P.fg(theme.accent, spinnerGlyph(glyphs, now)) + P.fg(theme.textFaint, ' checking…')
         : '';
       const acct = r.accountId ? P.fg(theme.textFaint, ` · acct ${truncate(r.accountId, 18)}`) : '';
       const label = P.style(truncate(r.label || r.id || 'key', 26), selected ? { fg: theme.text, bold: true } : { fg: theme.textDim });
-      return marker + dot + ' ' + label + '  ' + P.fg(theme.textFaint, r.maskedKey || '') + acct + '  ' + badge + cool;
+      return marker + dot + ' ' + label + '  ' + P.fg(theme.textFaint, r.maskedKey || '') + acct + '  ' + badge + cool + checking;
     }
     return '';
   };
@@ -1583,7 +1609,7 @@ function renderKeysOverlay(state, overlay, { width, height, P, theme, glyphs }) 
         '  ' + P.fg(theme.textFaint, 'Environment-variable keys are picked up automatically.'),
       ];
   const right = P.fg(theme.textFaint, credIdx.length ? `${selPos + 1}/${credIdx.length} keys` : '0 keys');
-  const hint = wrapAnsi(P.fg(theme.textFaint, '↑↓ move · u make active · x remove key · a add key · r refresh · Esc close'), innerW);
+  const hint = wrapAnsi(P.fg(theme.textFaint, '↑↓ move · Enter validate · u make active · x remove key · a add key · r refresh · Esc close'), innerW);
   return boxModal({ width: modalW, title: 'Credentials & keys', rightText: right, lines: [...lines, ...hint], P, theme, glyphs, borderColor: theme.accent });
 }
 
