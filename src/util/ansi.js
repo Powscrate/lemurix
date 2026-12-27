@@ -1,9 +1,9 @@
 // Small ANSI toolkit: truecolor / 256-color / 16-color painters, visible-width
 // measurement that understands wide characters, and an ANSI-aware word wrapper.
 
-const ESC_RE = /\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\)|[@-Z\\-_])/g;
+const ESC_RE = /\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])/g;
 // eslint-disable-next-line no-control-regex
-const ESC_SPLIT_RE = /(\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\)|[@-Z\\-_]))/g;
+const ESC_SPLIT_RE = /(\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_]))/g;
 
 export function stripAnsi(s) {
   return String(s).replace(ESC_RE, '');
@@ -13,7 +13,7 @@ export function stripAnsi(s) {
 export function sanitizeTerminal(s) {
   return String(s ?? '')
     .replace(/\r\n?/g, '\n')
-    .replace(/\x1b\][^\x07]*(?:\x07|\x1b\\)/g, '')
+    .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, '')
     .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '')
     .replace(/\x1b[@-Z\\-_]/g, '')
     .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, '');

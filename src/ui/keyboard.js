@@ -81,6 +81,7 @@ const CONTROL_KEYS = new Map([
   ['\x0f', 'ctrl-o'],
   ['\x07', 'ctrl-g'],
   ['\x18', 'ctrl-x'],
+  ['\x16', 'ctrl-v'],
   ['\x1a', 'ctrl-z'],
 ]);
 
