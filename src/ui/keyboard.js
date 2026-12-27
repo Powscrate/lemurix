@@ -44,6 +44,9 @@ const CSI_KEYS = new Map(
     '\x1bl': 'alt-l',
     '\x1bc': 'alt-c',
     '\x1by': 'alt-y',
+    '\x1b1': 'alt-1',
+    '\x1b2': 'alt-2',
+    '\x1b3': 'alt-3',
   }),
 );
 

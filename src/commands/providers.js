@@ -12,7 +12,7 @@ export function providerState(provider, res) {
   const stored = listStoredCredentials(provider);
   const configured = providerConfigured(provider);
   const keyInfo = {
-    credential,
+    credential: cred,
     credentialCount: credentials.length,
     storedKeyCount: stored.length,
     activeKeyId: cred.credentialId || null,
@@ -24,7 +24,10 @@ export function providerState(provider, res) {
   }
   if (!configured) return { state: 'unconfigured', ...keyInfo, sourceLabel: 'not connected' };
   if (!provider.requiresKey) return { state: 'connected', ...keyInfo, sourceLabel: 'no key needed' };
-  const src = cred.source === 'stored' ? `stored key${stored.length > 1 ? ` (${stored.length} stored)` : ''}` : `env ${cred.envVar}`;
+  const label = cred.source === 'stored' && cred.label ? String(cred.label) : '';
+  const labelIsGeneric = !label || label === 'Default key' || /^Key \d+$/.test(label);
+  const labelPart = label && (!labelIsGeneric || stored.length > 1) ? ` (${label})` : '';
+  const src = cred.source === 'stored' ? `stored key${labelPart}${stored.length > 1 ? ` · ${stored.length} stored` : ''}` : `env ${cred.envVar}`;
   return { state: 'connected', ...keyInfo, sourceLabel: src };
 }
 

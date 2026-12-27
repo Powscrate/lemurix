@@ -17,7 +17,7 @@ import { createPainter, detectColorLevel, sanitizeTerminal } from '../util/ansi.
 import { formatTokens, truncate, estimateTokens, parseModelSpec, maskKey } from '../util/misc.js';
 import { displayPath, expandHome } from '../paths.js';
 import { THEME, getGlyphs } from './theme.js';
-import { renderFrame, pickerFilteredEntries, filteredSessions } from './render.js';
+import { renderFrame, pickerFilteredEntries, filteredSessions, lastTurnFailed, EXAMPLE_PROMPTS } from './render.js';
 import { KeyStream } from './keyboard.js';
 import * as Ed from './editor.js';
 import { findCommand, parseSlash, slashMenuMatches } from './commands.js';
@@ -451,6 +451,7 @@ export class TuiApp {
   }
 
   needsAnimation() {
+    if (this.config?.ui?.animations === false) return false;
     const st = this.state;
     return Boolean(
       st.running ||
@@ -647,6 +648,19 @@ export class TuiApp {
       if (key.name === 'alt-y' && !this.state.historySearch) {
         return this.copyLastAnswer();
       }
+      if (/^alt-[123]$/.test(key.name) && !this.state.compacting && !this.state.historySearch) {
+        const example = EXAMPLE_PROMPTS[Number(key.name.slice(4)) - 1];
+        if (example) {
+          const inp = this.state.input;
+          inp.value = example;
+          inp.cursor = example.length;
+          inp.historyIndex = -1;
+          inp.draft = '';
+          this.state.slashIndex = 0;
+          this.requestRender();
+          return;
+        }
+      }
       if (key.name === 'mouse-click') {
         // Toggle reasoning expansion on mouse click in the transcript
         this.state.showReasoning = !this.state.showReasoning;
@@ -694,6 +708,10 @@ export class TuiApp {
         const cmd = matches[this._clampSlash(matches)];
         this.clearInput();
         this._runAsync(this.runSlash('/' + cmd.name));
+        return;
+      }
+      if (!st.input.value && !st.running && !st.compacting && lastTurnFailed(st)) {
+        this.retryLastTurn();
         return;
       }
       this._runAsync(this.submitInput());
@@ -992,6 +1010,14 @@ export class TuiApp {
     });
   }
 
+  _needsProviderSetup() {
+    const st = this.state;
+    if (st.catalogLoading) return false;
+    if (st.modelSpec && st.modelSpec !== 'auto') return false;
+    const chips = st.chips || [];
+    return chips.length > 0 && chips.every((c) => c.state !== 'connected');
+  }
+
   async submitInput() {
     const st = this.state;
     const inp = st.input;
@@ -1021,6 +1047,13 @@ export class TuiApp {
     }
     if (st.compacting) {
       this.toast('Compacting… press Esc to cancel first.', 'warn', 2000);
+      return;
+    }
+    if (!text.startsWith('/') && this._needsProviderSetup()) {
+      // First-run dead end avoided: instead of failing the turn after the
+      // user hits Enter, open provider setup and keep their typed draft.
+      this.handleLoginCommand('');
+      this.toast('Connect a provider first — your message is still in the composer.', 'warn', 3400);
       return;
     }
     if (inp.history[inp.history.length - 1] !== text) {
