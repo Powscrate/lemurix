@@ -88,6 +88,38 @@ export const PROVIDER_COLORS = {
   cloudflare: '#ffc53d',  // warm yellow
   ollama: '#ece9e0',      // paper white
   lmstudio: '#f2a65a',    // apricot
+  requesty: '#ffd25e',    // pale gold
+  'opencode-zen': '#d8d3c3', // warm bone
+  novita: '#7cc7ff',      // sky
+  modelscope: '#9b8cff',  // violet
+  chatanywhere: '#ff9d5c', // tangerine
+  pollinations: '#ff8fb2', // blossom
+  siliconflow: '#5fd4c0', // mint-teal
+  deepinfra: '#4cc38a',   // green
+  fireworks: '#ff7a59',   // ember
+  scaleway: '#6f9bff',    // periwinkle
+  vercel: '#ece9e0',      // paper white
+  huggingface: '#ffbe3d', // honey
+  qwen: '#b48cff',        // lavender
+  mimo: '#f28bb4',        // pink
+  stepfun: '#6fc3df',     // steel cyan
+  hyperbolic: '#8fd6a4',  // soft green
+  upstage: '#45d6b5',     // teal
+  deepseek: '#6fc3df',    // steel cyan
+  moonshot: '#ece9e0',    // paper white
+  minimax: '#ff8a3d',     // burnt orange
+  llamacpp: '#ece9e0',    // paper white
+  localai: '#7bd9a4',     // pale mint
+  vllm: '#45d6b5',        // teal
+  sglang: '#6f9bff',      // periwinkle
+  aphrodite: '#b48cff',   // lavender
+  koboldcpp: '#9b8cff',   // violet
+  textgen: '#f2a65a',     // apricot
+  gpt4all: '#8fd6a4',     // soft green
+  jan: '#ffd25e',         // pale gold
+  xinference: '#5fd4c0',  // mint-teal
+  lmdeploy: '#7cc7ff',    // sky
+  litellm: '#ffbe3d',     // honey
 };
 
 export function providerColor(id) {

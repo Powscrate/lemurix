@@ -18,7 +18,7 @@ import { isAbort } from './errors.js';
 
 const CACHE_TTL_MS = 12 * 60 * 60 * 1000;
 // Bump when cached model ordering/flags change so stale catalog caches refresh.
-const CACHE_VERSION = 4;
+const CACHE_VERSION = 5;
 
 export function isChatModelId(id, name = '', providerId = '') {
   return isToolCapableModelId(id, name, providerId);
@@ -169,16 +169,28 @@ const FREE_TOOL_SOURCES = {
     url: 'https://api.z.ai/api/paas/v4/models',
     match: (m) => ['glm-4.7-flash', 'glm-4.5-flash'].includes(String(m.id || '')),
   },
+  'requesty-free': {
+    url: 'https://router.requesty.ai/v1/models',
+    auth: true,
+    // OpenRouter-shaped catalog: only explicit zero-price chat models that
+    // declare tool support (or do not publish capabilities at all) qualify.
+    match: (m) => {
+      const pricing = m?.pricing;
+      const zero = (v) => Number.isFinite(Number(v)) && Number(v) === 0;
+      if (!pricing || !zero(pricing.prompt) || !zero(pricing.completion)) return false;
+      if (Array.isArray(m.supported_parameters) && !m.supported_parameters.includes('tools')) return false;
+      return true;
+    },
+  },
 };
 
 /** Fetch free tool-capable models from gateways that publish capabilities. */
-export async function fetchFreeToolModels(dynamic, { signal } = {}) {
+export async function fetchFreeToolModels(dynamic, { signal, credential } = {}) {
   const src = FREE_TOOL_SOURCES[dynamic];
   if (!src) throw new Error(`Unknown dynamic catalog: ${dynamic}`);
-  const res = await fetch(src.url, {
-    headers: { Accept: 'application/json', 'User-Agent': 'Lemurix/0.2' },
-    signal,
-  });
+  const headers = { Accept: 'application/json', 'User-Agent': 'Lemurix/0.2' };
+  if (src.auth && credential?.key) headers.Authorization = `Bearer ${credential.key}`;
+  const res = await fetch(src.url, { headers, signal });
   if (!res.ok) throw new Error(`Models endpoint returned HTTP ${res.status}`);
   const json = await res.json();
   const raw = Array.isArray(json?.data) ? json.data : [];
@@ -229,7 +241,11 @@ export async function modelsForProvider(provider, config, { refresh = false, sig
   const cache = readCache();
   const cached = cache.providers[provider.id];
   const now = Date.now();
-  const cacheFresh = cached && Array.isArray(cached.models) && now - cached.fetchedAt < CACHE_TTL_MS;
+  // Local servers come and go (and users pull new models): re-probe them
+  // frequently instead of trusting a 12h catalog cache, otherwise Ollama
+  // started after launch stays "offline" for the whole session.
+  const ttlMs = provider.local ? 60_000 : CACHE_TTL_MS;
+  const cacheFresh = cached && Array.isArray(cached.models) && now - cached.fetchedAt < ttlMs;
   const baseStatic = staticModels(provider);
   const result = {
     providerId: provider.id,
@@ -258,8 +274,10 @@ export async function modelsForProvider(provider, config, { refresh = false, sig
     return result;
   }
 
-  // Public catalogs can be listed without a key.
-  const publicDynamic = typeof provider.dynamic === 'string' && provider.dynamic.endsWith('-free') && provider.dynamic !== 'zai-free';
+  // Public catalogs can be listed without a key. Keyed dynamic catalogs
+  // (zai-free, requesty-free) only fetch when a credential exists.
+  const publicDynamic =
+    provider.dynamicPublic === true || ['openrouter-free', 'kilo-free', 'vaaya-free'].includes(provider.dynamic);
   const canList = publicDynamic || !provider.requiresKey || (credential.key && (!provider.needsAccountId || credential.accountId));
   if (!canList) return result;
 
@@ -269,10 +287,10 @@ export async function modelsForProvider(provider, config, { refresh = false, sig
       live = await fetchOpenRouterFreeModels({ signal });
     } else if (provider.dynamic === 'ovh-free') {
       live = await fetchOvhFreeToolModels({ signal });
-    } else if (publicDynamic) {
-      live = await fetchFreeToolModels(provider.dynamic, { signal });
+    } else if (publicDynamic || (typeof provider.dynamic === 'string' && provider.dynamic.endsWith('-free'))) {
+      live = await fetchFreeToolModels(provider.dynamic, { signal, credential });
     } else {
-      const raw = await listModels(provider, credential, { signal, timeoutMs: provider.local ? 2500 : 15_000 });
+      const raw = await listModels(provider, credential, { signal, timeoutMs: provider.listTimeoutMs || (provider.local ? 10_000 : 15_000) });
       live = raw
         .filter((m) => isChatModelId(m.id, m.name || '', provider.id))
         .filter((m) => modelSupportsTools(provider, { ...m, tools: m.raw?.supported_parameters ? undefined : null }))
@@ -285,6 +303,16 @@ export async function modelsForProvider(provider, config, { refresh = false, sig
         }));
     }
     const merged = mergeLiveWithStatic(provider, live);
+    if (!merged.length && baseStatic.length) {
+      // A live catalog that filtered everything out (or a stale endpoint
+      // shape) must not strand a configured provider with zero models:
+      // fall back to the curated static list.
+      result.models = baseStatic;
+      result.source = 'static';
+      result.fetchedAt = now;
+      result.error = 'live catalog returned no usable models';
+      return result;
+    }
     result.models = merged;
     result.source = 'live';
     result.fetchedAt = now;

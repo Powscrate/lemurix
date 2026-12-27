@@ -56,7 +56,7 @@ export async function cmdLogin(parsed, ui) {
     const result = await withSpinner(ui, `Checking ${provider.name} at ${resolveBaseUrl(provider, credential)}`, () => validateCredential(provider, credential));
     if (!result.ok) {
       if (provider.local) {
-        throw new CliError(`${provider.name} is not reachable at ${resolveBaseUrl(provider, credential)}.\n${provider.id === 'ollama' ? 'Start it with: ollama serve  (then: ollama pull qwen3-coder)' : provider.id === 'lmstudio' ? 'Open LM Studio, load a model and start the local server.' : result.error}`);
+        throw new CliError(`${provider.name} is not reachable at ${resolveBaseUrl(provider, credential)}.\n${provider.startHint || result.error}`);
       }
       throw new CliError(`${provider.name} is not reachable: ${result.error}`);
     }

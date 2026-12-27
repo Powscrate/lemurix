@@ -328,3 +328,114 @@ test('mentions: TUI turn attaches file contents and keeps the typed prompt as di
     await mock.close();
   }
 });
+
+test('ollama: native transport lists models with context, sizes num_ctx, streams thinking + tools', async () => {
+  const { getProvider } = await import('../src/providers/registry.js');
+  const { listModels, streamChat } = await import('../src/providers/client.js');
+  tempEnv('ollama-native');
+  let chatBody = null;
+  const mock = await startMock(async (req, res, body) => {
+    if (req.url === '/api/tags') {
+      return sendJson(res, 200, { models: [{ name: 'qwen3-coder:30b' }, { name: 'devstral:latest' }] });
+    }
+    if (req.url === '/api/show') {
+      return sendJson(res, 200, { model_info: { 'qwen3.context_length': 131072 } });
+    }
+    if (req.url === '/api/chat') {
+      chatBody = body;
+      res.writeHead(200, { 'content-type': 'application/x-ndjson' });
+      const lines = [
+        { model: 'qwen3-coder:30b', message: { role: 'assistant', content: '', thinking: 'plan: read it' }, done: false },
+        { model: 'qwen3-coder:30b', message: { role: 'assistant', content: 'checking the file' }, done: false },
+        { model: 'qwen3-coder:30b', message: { role: 'assistant', content: '', tool_calls: [{ function: { name: 'read_file', arguments: { path: 'src/auth.js' } } }] }, done: false },
+        { model: 'qwen3-coder:30b', message: { role: 'assistant', content: '' }, done: true, done_reason: 'tool_calls', prompt_eval_count: 123, eval_count: 45 },
+      ];
+      res.end(lines.map((l) => JSON.stringify(l)).join('\n') + '\n');
+      return;
+    }
+    return sendJson(res, 404, {});
+  });
+  try {
+    const provider = { ...getProvider('ollama', {}), baseUrl: mock.url };
+    assert.equal(provider.native, 'ollama');
+    const models = await listModels(provider, { key: '' });
+    assert.deepEqual(models.map((m) => m.id), ['qwen3-coder:30b', 'devstral:latest']);
+    assert.equal(models[0].context, 131072, 'context length comes from /api/show');
+
+    const events = [];
+    const res = await streamChat({
+      provider,
+      credential: { key: '' },
+      model: 'qwen3-coder:30b',
+      messages: [
+        { role: 'user', content: 'read the auth file' },
+        { role: 'assistant', content: '', tool_calls: [{ id: 'c1', type: 'function', function: { name: 'read_file', arguments: '{"path":"a.js"}' } }] },
+        { role: 'tool', tool_call_id: 'c1', content: 'file body' },
+      ],
+      tools: [{ type: 'function', function: { name: 'read_file', parameters: { type: 'object', properties: { path: { type: 'string' } } } } }],
+      temperature: 0.2,
+      modelContext: 131072,
+      onEvent: (e) => events.push(e),
+    });
+    assert.match(res.content, /checking the file/);
+    assert.match(res.reasoning, /plan: read it/);
+    assert.equal(res.toolCalls.length, 1);
+    assert.equal(res.toolCalls[0].function.name, 'read_file');
+    assert.deepEqual(JSON.parse(res.toolCalls[0].function.arguments), { path: 'src/auth.js' });
+    assert.equal(res.usage.promptTokens, 123);
+    assert.equal(res.usage.completionTokens, 45);
+    assert.ok(events.some((e) => e.type === 'reasoning'), 'thinking streamed as reasoning events');
+
+    assert.ok(chatBody, 'native chat endpoint used');
+    assert.ok(chatBody.options.num_ctx >= 8192, 'num_ctx sized to the prompt instead of the tiny default');
+    assert.equal(chatBody.options.num_ctx <= 131072, true);
+    assert.equal(chatBody.keep_alive, '30m', 'model stays loaded between steps');
+    assert.equal(chatBody.tools[0].function.name, 'read_file');
+    const nativeAssistant = chatBody.messages.find((m) => m.role === 'assistant');
+    assert.deepEqual(nativeAssistant.tool_calls[0].function.arguments, { path: 'a.js' }, 'string arguments converted to objects for the native API');
+  } finally {
+    await mock.close();
+  }
+});
+
+test('ollama: native 404 for an unpulled model is model_not_found with fallback', async () => {
+  const { getProvider } = await import('../src/providers/registry.js');
+  const { streamChat } = await import('../src/providers/client.js');
+  tempEnv('ollama-404');
+  const mock = await startMock(async (req, res) => {
+    if (req.url === '/api/chat') return sendJson(res, 404, { error: "model 'nope:1b' not found, try pulling it first" });
+    return sendJson(res, 404, {});
+  });
+  try {
+    const provider = { ...getProvider('ollama', {}), baseUrl: mock.url };
+    await assert.rejects(
+      streamChat({ provider, credential: { key: '' }, model: 'nope:1b', messages: [{ role: 'user', content: 'hi' }] }),
+      (err) => err.code === 'model_not_found' && err.fallback === true,
+    );
+  } finally {
+    await mock.close();
+  }
+});
+
+test('client: local connection reset before any output is retried transparently', async () => {
+  const { streamChat } = await import('../src/providers/client.js');
+  tempEnv('local-retry');
+  let chatAttempts = 0;
+  const mock = await startMock(async (req, res) => {
+    if (req.url !== '/v1/chat/completions') return sendJson(res, 404, {});
+    chatAttempts++;
+    if (chatAttempts === 1) {
+      req.socket.destroy(); // stale keep-alive socket / server just starting
+      return;
+    }
+    return sendSSE(res, textAnswer(['recovered']));
+  });
+  try {
+    const provider = { id: 'mocklocal', name: 'MockLocal', baseUrl: mock.url, local: true, tier: 'local', headers: {}, requiresKey: false };
+    const res = await streamChat({ provider, credential: { key: '' }, model: 'm', messages: [{ role: 'user', content: 'hi' }] });
+    assert.equal(res.content, 'recovered');
+    assert.equal(chatAttempts, 2, 'first reset connection retried once');
+  } finally {
+    await mock.close();
+  }
+});

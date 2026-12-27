@@ -105,6 +105,9 @@ const COOLDOWN_MS = {
 function recordCooldown(session, candidate, err) {
   const ms = COOLDOWN_MS[err?.code];
   if (!ms || !candidate?.spec) return;
+  // Local 404 = "not pulled yet" / server starting. Cooling the model down
+  // for 24h made Ollama appear broken until the next day; never do that.
+  if (err.code === 'model_not_found' && (candidate.provider?.local || candidate.provider?.tier === 'local')) return;
   const now = Date.now();
   if (!session.modelCooldowns || typeof session.modelCooldowns !== 'object') session.modelCooldowns = {};
   for (const [spec, until] of Object.entries(session.modelCooldowns)) {
@@ -300,6 +303,7 @@ export async function runAgent({
           messages: apiMessages,
           tools: toolSchemas,
           temperature: temp,
+          modelContext: cand.modelMeta?.context || null,
           signal,
           onEvent: (ev) => {
             if (ev.type === 'text' && ev.text) {
@@ -328,7 +332,7 @@ export async function runAgent({
         pe.durationMs = durationMs;
         recordCooldown(session, cand, pe);
         const multipleKeys = (cand.credential?.keyCount || 1) > 1;
-        recordModelFailure(cand.spec, pe, { credentialId: multipleKeys ? cand.credential?.credentialId : null });
+        recordModelFailure(cand.spec, pe, { credentialId: multipleKeys ? cand.credential?.credentialId : null, local: Boolean(cand.provider?.local) });
         recordCredentialFailure(cand.provider, cand.credential, pe);
         const hasMore = ci < ordered.length - 1;
         if (hasMore && pe.fallback !== false && !streamedAny) {
@@ -374,7 +378,7 @@ export async function runAgent({
       else if (pe.code === 'payment_required') hint = ' Hint: this account has no usable API budget — add billing with the provider, or connect a free provider (`lemurix login openrouter`, `groq` or `gemini`) and switch with /model or /model auto.';
       else if (pe.code === 'tier_not_allowed') hint = ' Hint: your plan does not include this model. Pick another with /model (or /model auto), or use a free provider such as OpenRouter, Groq, Gemini or Ollama.';
       else if (pe.code === 'forbidden') hint = ' Hint: the provider refused the request; check your key/account permissions or choose another provider/model with /model.';
-      else if (pe.code === 'model_not_found') hint = ' Hint: pick another model with /model; the provider may have retired this one.';
+      else if (pe.code === 'model_not_found') hint = pe.provider === 'ollama' && pe.model ? ` Hint: pull it first with \`ollama pull ${pe.model}\`, or pick another local model with /model.` : ' Hint: pick another model with /model; the provider may have retired this one.';
       else if (pe.code === 'rate_limited') hint = ' Hint: wait a moment, add another free provider with `lemurix login`, or pick a different model with /model.';
       const message = `${pe.message}${hint}`;
       emit({ type: 'error', message, code: pe.code || 'provider_error', provider: pe.provider, model: pe.model });

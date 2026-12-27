@@ -188,7 +188,7 @@ export function networkError(err, { provider, model } = {}) {
   } else {
     message = `Network error while contacting ${providerName}${causeCode ? ` (${causeCode})` : ''}: ${redactSecrets(cause.message || err?.message || 'request failed')}`;
   }
-  const pe = new ProviderError(message, { provider: provider?.id, model, code: 'network_error', retryable: false, fallback: true });
+  const pe = new ProviderError(message, { provider: provider?.id, model, code: 'network_error', retryable: Boolean(provider?.local || provider?.tier === 'local'), fallback: true });
   pe.cause = err?.cause || err;
   return pe;
 }

@@ -105,6 +105,72 @@ export function truncateAnsi(s, maxWidth, ellipsis = '…') {
   return out + ellipsis;
 }
 
+/**
+ * Plain-text slice of an ANSI-styled line by visible columns [start, end).
+ * Used to extract mouse-selected text from rendered frames.
+ */
+export function sliceAnsiText(s, start, end) {
+  const from = Math.max(0, Math.floor(start) || 0);
+  const to = end === Infinity ? Infinity : Math.max(from, Math.floor(end) || 0);
+  let out = '';
+  let col = 0;
+  for (const part of String(s).split(ESC_SPLIT_RE)) {
+    if (!part || part.startsWith('\x1b')) continue;
+    for (const ch of part) {
+      const cw = charWidth(ch.codePointAt(0));
+      const cellStart = col;
+      col += cw;
+      if (cw === 0) continue;
+      if (cellStart + cw > from && cellStart < to) out += ch;
+    }
+  }
+  return out;
+}
+
+/**
+ * Apply a background escape to visible columns [start, end) of an
+ * ANSI-styled line, restoring the previously active background afterwards.
+ * Used for mouse-selection highlighting in rendered frames.
+ */
+export function applyAnsiBg(s, start, end, bgSeq) {
+  if (!bgSeq || !(end > start)) return s;
+  const from = Math.max(0, Math.floor(start) || 0);
+  const to = Math.floor(end) || 0;
+  let out = '';
+  let col = 0;
+  let inRange = false;
+  let activeBg = '';
+  const track = (seq) => {
+    if (/^\x1b\[0?m$/.test(seq) || /(^|;)0m$/.test(seq) && seq.startsWith('\x1b[0')) activeBg = '';
+    if (/\x1b\[49m$/.test(seq)) activeBg = '';
+    if (/\x1b\[48;/.test(seq)) activeBg = seq;
+    if (seq === '\x1b[0m') activeBg = '';
+  };
+  for (const part of String(s).split(ESC_SPLIT_RE)) {
+    if (!part) continue;
+    if (part.startsWith('\x1b')) {
+      out += part;
+      track(part);
+      continue;
+    }
+    for (const ch of part) {
+      const cw = charWidth(ch.codePointAt(0));
+      const cellIn = cw > 0 && col + cw > from && col < to;
+      if (cellIn && !inRange) {
+        out += bgSeq;
+        inRange = true;
+      } else if (!cellIn && inRange) {
+        out += '\x1b[49m' + activeBg;
+        inRange = false;
+      }
+      out += ch;
+      col += cw;
+    }
+  }
+  if (inRange) out += '\x1b[49m' + activeBg;
+  return out;
+}
+
 export function padAnsi(s, width, align = 'left', fill = ' ') {
   const w = stringWidth(s);
   if (w >= width) return s;
