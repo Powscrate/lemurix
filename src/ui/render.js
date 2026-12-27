@@ -5,7 +5,7 @@ import { formatDuration, formatTokens, parseModelSpec, relativeTime, truncate } 
 import { THEME, MODE_COLORS, providerColor, modelBadge, getGlyphs } from './theme.js';
 import { copyVisibleLines, copySelectionText } from './copy.js';
 import { renderMarkdown } from './markdown.js';
-import { gradientText, renderLogo } from './logo.js';
+import { gradientText, gradientColorAt, renderLogo } from './logo.js';
 import { renderBox } from './log.js';
 import { TUI_COMMANDS, slashMenuMatches } from './commands.js';
 import { layoutInput, windowRows } from './editor.js';
@@ -13,7 +13,31 @@ import { layoutInput, windowRows } from './editor.js';
 const DARK = THEME.bg;
 
 export function spinnerGlyph(glyphs, now = Date.now()) {
-  return glyphs.spinner[Math.floor(now / 90) % glyphs.spinner.length];
+  return glyphs.spinner[Math.floor(now / 130) % glyphs.spinner.length];
+}
+
+/** Pulsing accent color (amber breathing between accent and accentHi). */
+export function pulseFg(theme, now = Date.now(), a = theme.accent, b = theme.accentHi) {
+  const t = (Math.sin(now / 280) + 1) / 2;
+  return gradientColorAt(t, [a, b]);
+}
+
+/** A short display string with the amber spectrum sweeping through it.
+ *  Used for live status lines ("Thinking…") so the eye catches motion
+ *  without any extra glyphs. Stripped text is unchanged. */
+export function shimmerText(text, P, now = Date.now()) {
+  const str = String(text ?? '');
+  if (P.level === 0 || !str) return str;
+  const phase = (now / 1600) % 1;
+  const total = Math.max(1, [...str].length);
+  let out = '';
+  let x = 0;
+  for (const ch of str) {
+    if (ch === ' ') out += ch;
+    else out += P.style(ch, { fg: gradientColorAt((x / total + phase) % 1), bold: false });
+    x += 1;
+  }
+  return out;
 }
 
 function fit(line, width) {
@@ -207,7 +231,7 @@ function renderUserItem(item, W, P, theme, glyphs) {
 function renderAssistantItem(item, W, P, theme, glyphs, state, now) {
   const out = [];
   const streaming = Boolean(item.streaming);
-  const spin = streaming ? P.fg(theme.accent, spinnerGlyph(glyphs, now)) : P.fg(theme.accent, glyphs.brand);
+  const spin = streaming ? P.fg(pulseFg(theme, now), spinnerGlyph(glyphs, now)) : P.fg(theme.accent, glyphs.brand);
   const baseModel = sanitizeTerminal(item.model || '');
   const sep = baseModel.indexOf('/');
   const baseModelId = sep === -1 ? baseModel : baseModel.slice(sep + 1);
@@ -247,8 +271,7 @@ function renderAssistantItem(item, W, P, theme, glyphs, state, now) {
   if (showBody) {
     if (streaming) {
       const md = bodyText ? renderMarkdown(bodyText, { width: W, P, theme, glyphs }) : [];
-      if (md.length) md[md.length - 1] += P.fg(theme.accent, P.level > 0 ? glyphs.cursor : '▏');
-      else md.push(P.fg(theme.accent, glyphs.cursor));
+      if (md.length) md[md.length - 1] += P.fg(pulseFg(theme, now), P.level > 0 ? glyphs.cursor : '▏');
       out.push(...md);
     } else if (bodyText.trim()) {
       out.push(...renderMarkdown(bodyText, { width: W, P, theme, glyphs }));
@@ -258,9 +281,10 @@ function renderAssistantItem(item, W, P, theme, glyphs, state, now) {
   }
   if (streaming && !bodyText && !reasoning) {
     const elapsed = formatDuration(Math.max(0, now - (item.startedAt || now)));
-    out.push(`  ${P.fg(theme.accent, spinnerGlyph(glyphs, now))} ${P.fg(theme.textDim, `Thinking with ${truncate(item.model || 'the model', Math.max(10, W - 34))}…`)} ${P.fg(theme.textFaint, '· ' + elapsed)}`);
+    const label = `Thinking with ${truncate(item.model || 'the model', Math.max(10, W - 34))}…`;
+    out.push(`  ${P.fg(pulseFg(theme, now), spinnerGlyph(glyphs, now))} ${shimmerText(label, P, now)} ${P.fg(theme.textFaint, '· ' + elapsed)}`);
   } else if (streaming && !bodyText && reasoning) {
-    out.push(`  ${P.fg(theme.accent, spinnerGlyph(glyphs, now))} ${P.fg(theme.textDim, 'Thinking…')} ${P.fg(theme.textFaint, '· ' + formatDuration(Math.max(0, now - (item.startedAt || now))))}`);
+    out.push(`  ${P.fg(pulseFg(theme, now), spinnerGlyph(glyphs, now))} ${shimmerText('Thinking…', P, now)} ${P.fg(theme.textFaint, '· ' + formatDuration(Math.max(0, now - (item.startedAt || now))))}`);
   }
   out.push('');
   return out;
@@ -275,7 +299,7 @@ function renderToolItem(item, W, P, theme, glyphs, state, now) {
   let statusText;
   let statusW;
   if (running) {
-    icon = P.fg(theme.accent, spinnerGlyph(glyphs, now));
+    icon = P.fg(pulseFg(theme, now), spinnerGlyph(glyphs, now));
     statusText = P.fg(theme.accent, 'running') + P.fg(theme.textFaint, ' ' + formatDuration(Math.max(0, now - (item.startedAt || now))));
   } else if (denied) {
     icon = P.fg(theme.yellow, glyphs.cross);
@@ -382,7 +406,7 @@ export function renderTranscript(state, W, { P, theme, glyphs, now = Date.now() 
   }
   if (state.compacting) {
     const elapsed = formatDuration(Math.max(0, now - (state.compacting.startedAt || now)));
-    out.push(`  ${P.fg(theme.accent, spinnerGlyph(glyphs, now))} ${P.fg(theme.textDim, 'Compacting conversation…')} ${P.fg(theme.textFaint, '· ' + elapsed)}`);
+    out.push(`  ${P.fg(pulseFg(theme, now), spinnerGlyph(glyphs, now))} ${shimmerText('Compacting conversation…', P, now)} ${P.fg(theme.textFaint, '· ' + elapsed)}`);
     out.push('');
   }
   return out;
@@ -392,11 +416,15 @@ export function renderTranscript(state, W, { P, theme, glyphs, now = Date.now() 
 // Home
 // ===========================================================================
 
-function homeChips(state, width, P, theme, glyphs) {
+function homeChips(state, width, P, theme, glyphs, now = Date.now()) {
   const chips = state.chips || [];
   if (!chips.length) return [P.fg(theme.textFaint, 'Checking providers…')];
   const tokens = chips.map((c) => {
     if (c.state === 'connected') {
+      if (state.catalogLoading) {
+        const dot = P.style(glyphs.bullet, { fg: pulseFg(theme, now, providerColor(c.id), theme.white), bg: theme.panelHi, bold: true });
+        return P.style(' ', { bg: theme.panelHi }) + dot + P.style(` ${c.name} `, { fg: providerColor(c.id), bg: theme.panelHi, bold: true });
+      }
       return P.style(` ${glyphs.bullet} ${c.name} `, { fg: providerColor(c.id), bg: theme.panelHi, bold: true });
     }
     if (c.state === 'offline') return P.fg(theme.textFaint, glyphs.circle) + ' ' + P.fg(theme.textFaint, c.name);
@@ -421,14 +449,19 @@ function homeChips(state, width, P, theme, glyphs) {
   return lines;
 }
 
-export function renderHome(state, W, H, { P, theme, glyphs }) {
+export function renderHome(state, W, H, { P, theme, glyphs, now = Date.now() }) {
   const g = glyphs;
   const compact = H < 21 || W < 64;
   const blocks = [];
+  // Entrance sheen: the amber spectrum sweeps across the wordmark once
+  // (~1.1s), then settles into the static diagonal gradient.
+  if (state._homeSince == null) state._homeSince = now;
+  const homeAge = now - state._homeSince;
+  const sweep = homeAge >= 0 && homeAge < 1100 ? -0.55 * (1 - homeAge / 1100) : 0;
 
   // Brand block
   if (!compact) {
-    const logo = renderLogo(P, { ascii: state.ascii });
+    const logo = renderLogo(P, { ascii: state.ascii, offset: sweep });
     const logoW = Math.max(...logo.map((l) => stringWidth(l)));
     const pad = Math.max(0, Math.floor((W - logoW) / 2));
     blocks.push({ lines: logo.map((l) => ' '.repeat(pad) + l), priority: 10 });
@@ -438,15 +471,15 @@ export function renderHome(state, W, H, { P, theme, glyphs }) {
   }
 
   // Tagline + catalog contract
-  blocks.push({ lines: [P.level > 0 ? gradientText('Every free model. One coding agent.', P, { span: 36 }) : 'Every free model. One coding agent.'], priority: 8, center: true });
+  blocks.push({ lines: [P.level > 0 ? gradientText('Every free model. One coding agent.', P, { span: 36, offset: Math.round(sweep * 36) }) : 'Every free model. One coding agent.'], priority: 8, center: true });
   if (W >= 60) {
-    const contract = P.style(' TOOLS ONLY ', { fg: theme.teal, bg: theme.panelAlt, bold: true }) + ' ' + P.fg(theme.textFaint, '·') + ' ' + P.style(' FREE FIRST ', { fg: theme.green, bg: theme.panelAlt, bold: true });
+    const contract = P.style(' TOOLS ONLY ', { fg: theme.teal, bg: theme.panelAlt, bold: true }) + ' ' + P.fg(theme.textFaint, '·') + ' ' + P.style(' FREE FIRST ', { fg: theme.accentHi, bg: theme.panelAlt, bold: true });
     blocks.push({ lines: [contract], priority: 6, center: true });
   }
 
   // Provider chips (can be dropped on very short terminals; the readiness
   // message below is kept because it tells the user what to do next).
-  const chipLines = state.chips && state.chips.length ? homeChips(state, W - 4, P, theme, g) : [];
+  const chipLines = state.chips && state.chips.length ? homeChips(state, W - 4, P, theme, g, now) : [];
   if (chipLines.length) blocks.push({ lines: ['', ...chipLines], priority: 7, center: true });
   const ready = homeReadyLine(state, W, P, theme);
   if (ready.length) blocks.push({ lines: ready, priority: 9, center: true });
@@ -545,7 +578,7 @@ function homeReadyLine(state, W, P, theme) {
 // Composer + slash menu
 // ===========================================================================
 
-function topBorder(width, title, rightText, P, theme, glyphs, { borderColor = theme.accent, titleColor = theme.accentHi, rightColor = theme.textFaint } = {}) {
+function topBorder(width, title, rightText, P, theme, glyphs, { borderColor = theme.accent, titleColor = theme.accentHi, rightColor = theme.textFaint, now = null } = {}) {
   const b = (s) => P.fg(borderColor, s);
   let titlePlain = String(title ?? '');
   let right = rightText || '';
@@ -557,14 +590,29 @@ function topBorder(width, title, rightText, P, theme, glyphs, { borderColor = th
   // tl + h + ' ' + title + ' ' + fill + [' ' + right + ' ' + h | h] + tr = width
   const titleMax = width - 6 - (rightW ? rightW + 2 : 0);
   if (stringWidth(titlePlain) > titleMax) titlePlain = truncateAnsi(titlePlain, Math.max(0, titleMax));
-  const fill = rightW ? width - 8 - stringWidth(titlePlain) - rightW : width - 6 - stringWidth(titlePlain);
+  const fill = Math.max(0, rightW ? width - 8 - stringWidth(titlePlain) - rightW : width - 6 - stringWidth(titlePlain));
+  // Energy flow: while the agent works, a bright pulse of light travels
+  // along the composer's top edge — the border itself shows activity.
+  let fillStr = b(glyphs.h.repeat(fill));
+  if (now != null && fill > 6) {
+    const win = 6;
+    const pos = Math.floor(now / 45) % (fill + win * 2) - win;
+    let seg = '';
+    for (let k = 0; k < fill; k++) {
+      const d = k - pos;
+      if (d >= 0 && d < win) seg += P.style(glyphs.h, { fg: theme.accentHi, bold: true });
+      else if (d >= -3 && d < win + 3) seg += P.fg(theme.accent, glyphs.h);
+      else seg += b(glyphs.h);
+    }
+    fillStr = seg;
+  }
   return (
     b(glyphs.tl) +
     b(glyphs.h) +
     ' ' +
     P.fg(titleColor, titlePlain, { bold: true }) +
     ' ' +
-    b(glyphs.h.repeat(Math.max(0, fill))) +
+    fillStr +
     (rightW ? ' ' + right + ' ' + b(glyphs.h) : b(glyphs.h)) +
     b(glyphs.tr)
   );
@@ -596,7 +644,12 @@ function renderSlashMenu(state, matches, W, P, theme, glyphs) {
     const usage = `/${c.name}${c.args ? ' ' + c.args : ''}`;
     const cmd = P.fg(selected ? theme.accentHi : theme.text, usage.padEnd(cmdW), { bold: selected });
     const descRoom = innerW - 2 - cmdW - 1;
-    const desc = P.fg(selected ? theme.textDim : theme.textFaint, truncate(c.desc, Math.max(4, descRoom)));
+    if (selected) {
+      const cmdHi = P.style(usage.padEnd(cmdW), { fg: theme.accentHi, bg: theme.panelHi, bold: true });
+      const descHi = P.style(truncate(c.desc, Math.max(4, descRoom)).padEnd(Math.max(4, descRoom)), { fg: theme.text, bg: theme.panelHi });
+      return ptr + cmdHi + P.style(' ', { bg: theme.panelHi }) + descHi;
+    }
+    const desc = P.fg(theme.textFaint, truncate(c.desc, Math.max(4, descRoom)));
     return ptr + cmd + ' ' + desc;
   });
   const right = P.fg(theme.textFaint, `${sel + 1}/${matches.length}`);
@@ -607,7 +660,7 @@ function renderSlashMenu(state, matches, W, P, theme, glyphs) {
  * Build the composer block (optional slash menu + input box).
  * Returns { lines: [...], height, layout, window }.
  */
-export function computeComposer(state, contentW, P, theme, glyphs) {
+export function computeComposer(state, contentW, P, theme, glyphs, now = Date.now()) {
   const disabled = Boolean(state.overlay) || Boolean(state.compacting);
   const matches = !disabled && !state.running ? slashMenuMatches(state.input.value) : null;
   const menuLines = matches ? renderSlashMenu(state, matches, contentW, P, theme, glyphs) : [];
@@ -621,7 +674,7 @@ export function computeComposer(state, contentW, P, theme, glyphs) {
   const label = contentW >= 84 ? `${info.label} · TOOLS ONLY` : info.label;
   const queued = state.queued || [];
   const queueRight = queued.length ? P.fg(theme.accentHi, `${queued.length} queued: "${truncate(sanitizeTerminal(queued[0]), 30)}"`) : '';
-  const top = topBorder(contentW, label, queueRight, P, theme, glyphs, { borderColor, titleColor: borderColor });
+  const top = topBorder(contentW, label, queueRight, P, theme, glyphs, { borderColor, titleColor: borderColor, now: state.running || state.compacting ? now : null });
   const textW = Math.max(6, contentW - 6);
   const innerW = Math.max(8, contentW - 4);
   const rows = [];
@@ -959,8 +1012,12 @@ function renderModelOverlay(state, overlay, { width, height, P, theme, glyphs, n
     const rightPlain = rightParts.map((p) => p.text).join('  ');
     const rightW = stringWidth(rightPlain);
     const nameW = Math.max(10, innerW - 2 - rightW - 2);
-    const nameStyled = P.fg(selected ? theme.accentHi : configured ? theme.text : theme.textDim, truncate(name, nameW).padEnd(nameW), { bold: selected });
-    const rightStyled = rightParts.map((p) => P.fg(p.color, p.text, { bold: p.bold })).join(P.fg(theme.borderSoft, '  '));
+    const nameStyled = selected
+      ? P.style(truncate(name, nameW).padEnd(nameW), { fg: theme.accentHi, bg: theme.panelHi, bold: true })
+      : P.fg(configured ? theme.text : theme.textDim, truncate(name, nameW).padEnd(nameW));
+    const rightStyled = selected
+      ? rightParts.map((part) => P.style(part.text, { fg: part.color, bg: theme.panelHi, bold: part.bold })).join(P.style('  ', { bg: theme.panelHi }))
+      : rightParts.map((part) => P.fg(part.color, part.text, { bold: part.bold })).join(P.fg(theme.borderSoft, '  '));
     listLines.push(gutter + nameStyled + '  ' + rightStyled);
   }
 
@@ -993,8 +1050,13 @@ function renderLoginOverlay(state, overlay, { width, height, P, theme, glyphs, n
       const selected = idx === sel;
       const dot = p.state === 'connected' ? P.fg(theme.green, g.bullet) : P.fg(theme.textFaint, g.circle);
       const ptr = selected ? P.fg(theme.accent, g.pointer) + ' ' : '  ';
-      const name = P.fg(selected ? theme.accentHi : p.state === 'connected' ? theme.text : theme.textDim, p.name.padEnd(nameW), { bold: selected });
-      const tier = P.fg(p.state === 'connected' ? theme.green : theme.textFaint, truncate(p.state === 'connected' ? `connected · ${p.sourceLabel}` : p.tierLabel, Math.max(8, innerW - 2 - nameW - 3)));
+      const name = selected
+        ? P.style(p.name.padEnd(nameW), { fg: theme.accentHi, bg: theme.panelHi, bold: true })
+        : P.fg(p.state === 'connected' ? theme.text : theme.textDim, p.name.padEnd(nameW));
+      const tierText = truncate(p.state === 'connected' ? `connected · ${p.sourceLabel}` : p.tierLabel, Math.max(8, innerW - 2 - nameW - 3));
+      const tier = selected
+        ? P.style(tierText, { fg: p.state === 'connected' ? theme.green : theme.textDim, bg: theme.panelHi })
+        : P.fg(p.state === 'connected' ? theme.green : theme.textFaint, tierText);
       lines.push(ptr + dot + ' ' + name + ' ' + tier);
     });
     lines.push('');
@@ -1168,7 +1230,7 @@ function renderCopyOverlay(state, overlay, { width, height, P, theme, glyphs }) 
     const prefix = cursor ? P.fg(theme.accent, glyphs.pointer) + ' ' : '  ';
     const text = truncate(sanitizeTerminal(row.text), innerW - 2);
     if (selected && hasSel) {
-      lines.push(prefix + P.style(text.padEnd(Math.max(0, innerW - 2)), { fg: DARK, bg: theme.accentSoft, bold: cursor }));
+      lines.push(prefix + P.style(text.padEnd(Math.max(0, innerW - 2)), { fg: theme.text, bg: theme.accentSoft, bold: cursor }));
     } else if (cursor) {
       lines.push(prefix + P.fg(theme.text, text, { bold: true }));
     } else {
@@ -1271,10 +1333,12 @@ function renderSessionsOverlay(state, overlay, { width, height, P, theme, glyphs
       const idx = start + i;
       const selected = idx === sel;
       const ptr = selected ? P.fg(theme.accent, g.pointer) + ' ' : '  ';
-      const title = P.fg(selected ? theme.accentHi : theme.text, truncate(sanitizeTerminal(s.title || 'Untitled'), titleW).padEnd(titleW), { bold: selected });
-      const when = P.fg(theme.textFaint, relativeTime(s.updatedAt).padStart(whenW));
-      const msgs = P.fg(theme.textFaint, `${s.messageCount} msg`.padEnd(msgW));
-      const model = P.fg(theme.textFaint, truncate(s.model || 'auto', modelW));
+      const rowBg = selected ? { bg: theme.panelHi } : {};
+      const title = P.style(truncate(sanitizeTerminal(s.title || 'Untitled'), titleW).padEnd(titleW), { fg: selected ? theme.accentHi : theme.text, ...rowBg, bold: selected });
+      const metaFg = selected ? theme.textDim : theme.textFaint;
+      const when = P.style(relativeTime(s.updatedAt).padStart(whenW), { fg: metaFg, ...rowBg });
+      const msgs = P.style(`${s.messageCount} msg`.padEnd(msgW), { fg: metaFg, ...rowBg });
+      const model = P.style(truncate(s.model || 'auto', modelW), { fg: metaFg, ...rowBg });
       lines.push(`${ptr}${title}  ${when}  ${msgs}  ${model}`);
     });
   }
@@ -1321,7 +1385,7 @@ export function renderFrame(state, { width, height, P, theme = THEME, glyphs = g
   const header = renderHeader(state, width, P, theme, glyphs);
   const contentW = Math.max(28, Math.min(width - 4, 112));
   const marginL = Math.max(2, Math.floor((width - contentW) / 2));
-  const composer = computeComposer(state, contentW, P, theme, glyphs);
+  const composer = computeComposer(state, contentW, P, theme, glyphs, now);
   const historyLines = state.historySearch ? renderHistorySearch(state, contentW, P, theme, glyphs, height - composer.height - 3) : [];
   const bodyH = Math.max(1, height - 1 - 1 - composer.height - historyLines.length);
 
@@ -1329,9 +1393,10 @@ export function renderFrame(state, { width, height, P, theme = THEME, glyphs = g
   let base = [];
   state.maxScroll = 0;
   const hasItems = (state.items && state.items.length > 0) || state.compacting;
+  if (hasItems) state._homeSince = null;
   if (!hasItems) {
     if (!state.overlay) {
-      const homeLines = renderHome(state, contentW, bodyH, { P, theme, glyphs });
+      const homeLines = renderHome(state, contentW, bodyH, { P, theme, glyphs, now });
       base = homeLines.map((l) => (l ? ' '.repeat(marginL) + l : ''));
     }
   } else {

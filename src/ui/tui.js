@@ -452,7 +452,15 @@ export class TuiApp {
 
   needsAnimation() {
     const st = this.state;
-    return Boolean(st.running || st.compacting || st.overlay?.busy || (st.overlay?.type === 'model' && st.overlay?.refreshing));
+    return Boolean(
+      st.running ||
+      st.compacting ||
+      st.catalogLoading ||
+      st.overlay?.busy ||
+      (st.overlay?.type === 'model' && st.overlay?.refreshing) ||
+      // Home entrance sheen (first ~1.2s with no transcript yet).
+      (!st.items?.length && !st.overlay && st._homeSince != null && Date.now() - st._homeSince < 1200),
+    );
   }
 
   requestRender() {

@@ -353,7 +353,7 @@ export function renderMarkdown(text, { width = 80, P, theme = THEME, glyphs = GL
       trimTrailingBlank();
       if (out.length) pushBlank();
       const level = heading[1].length;
-      const fg = level === 1 ? theme.accentHi : level === 2 ? theme.accent : level === 3 ? theme.accent3 : theme.text;
+      const fg = level === 1 ? theme.accentHi : level === 2 ? theme.text : level === 3 ? theme.accent3 : theme.textDim;
       const text = renderInline(heading[2], { P, theme, base: { fg, bold: true } });
       const wrapped = wrapAnsi(text, W);
       wrapped.forEach((row, idx) => {
