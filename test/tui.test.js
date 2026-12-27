@@ -15,7 +15,7 @@ import {
 } from '../src/ui/render.js';
 import { createPainter, stringWidth, stripAnsi } from '../src/util/ansi.js';
 import { THEME, getGlyphs } from '../src/ui/theme.js';
-import { TuiApp, detectGitBranch, resolveEditorCommand, runEditorOnFile, readEditedPrompt, getWorkingTreeDiff } from '../src/ui/tui.js';
+import { TuiApp, detectGitBranch, resolveEditorCommand, runEditorOnFile, readEditedPrompt, getWorkingTreeDiff, buildContextReport } from '../src/ui/tui.js';
 import { parseArgv } from '../src/cli.js';
 
 const delay = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -334,7 +334,7 @@ test('render: slash command menu appears only for a bare slash query and selects
   assert.match(f.text, /\/help/);
   assert.match(f.text, /\/model/);
   // selected row follows slashIndex; selecting a command far down scrolls it into view
-  const stLast = baseState({ input: { value: '/', cursor: 1, history: [], historyIndex: -1, draft: '' }, slashIndex: 25 });
+  const stLast = baseState({ input: { value: '/', cursor: 1, history: [], historyIndex: -1, draft: '' }, slashIndex: 30 });
   assert.match(frameLines(stLast, { height: 44 }).text, /❯ \/quit/);
   const st2 = baseState({ input: { value: '/m', cursor: 2, history: [], historyIndex: -1, draft: '' }, slashIndex: 1 });
   const comp = computeComposer(st2, 90, createPainter(0), THEME, getGlyphs(st2.config));
@@ -669,7 +669,7 @@ test('render: help and sessions overlays render and scroll', () => {
   assert.match(helpSlash.text, /Slash commands/);
   assert.match(helpSlash.text, /\/diff/);
   assert.match(helpSlash.text, /\/edit/);
-  const helpMid = frameLines(baseState({ overlay: { type: 'help', scroll: 42 } }), { height: 30 });
+  const helpMid = frameLines(baseState({ overlay: { type: 'help', scroll: 50 } }), { height: 30 });
   assert.match(helpMid.text, /Permission modes/);
   const helpBottom = frameLines(baseState({ overlay: { type: 'help', scroll: 9999 } }), { height: 28 });
   assert.match(helpBottom.text, /How Lemurix works/);
@@ -1905,6 +1905,117 @@ test('tui: sessions search still starts with r (Alt+R is the rename trigger)', (
     assert.equal(app.state.overlay.query, 'r');
     assert.equal(app.state.overlay.rename, undefined);
   } finally {
+    restore();
+  }
+});
+
+test('context: buildContextReport breaks down usage and memory files', async () => {
+  const { rememberNote } = await import('../src/agent/prompt.js');
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'lemurix-ctx-'));
+  try {
+    rememberNote(tmp, 'Use tabs');
+    const session = {
+      messages: [
+        { role: 'user', content: 'hello there' },
+        { role: 'assistant', content: 'hi! here is a longer answer to spend some tokens on for the estimate', tool_calls: [{ id: '1', type: 'function', function: { name: 'read_file', arguments: '{"path":"a"}' } }] },
+        { role: 'tool', tool_call_id: '1', name: 'read_file', content: 'file body '.repeat(40) },
+        { role: 'user', content: '[image: x.png]', images: [{ path: 'x.png', mediaType: 'image/png', data: 'QUJD' }] },
+      ],
+      summary: 'earlier stuff '.repeat(20),
+    };
+    const report = buildContextReport({ cwd: tmp, mode: 'auto', modelSpec: 'auto', session, limit: 128000, reportedTokens: 5000 });
+    assert.equal(report.used, 5000, 'provider-reported tokens win for the headline');
+    assert.equal(report.limit, 128000);
+    assert.ok(report.segments.some((x) => x.label === 'System prompt'));
+    assert.ok(report.segments.some((x) => x.label.startsWith('Instructions (LEMURIX.md)')));
+    assert.ok(report.segments.some((x) => x.label.includes('11 tools')));
+    assert.ok(report.segments.some((x) => x.label === 'Conversation'));
+    assert.deepEqual(report.messages, { count: 4, user: 2, assistant: 1, tool: 1, images: 1 });
+    assert.ok(report.summaryTokens > 0);
+    const active = report.memory.find((f) => f.rel === 'LEMURIX.md');
+    assert.equal(active.exists, true);
+    assert.equal(active.active, true);
+    assert.ok(report.computed > 0 && report.computed < 128000);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('render: context and tasks overlays render their data', () => {
+  const report = {
+    limit: 128000, used: 64000, pct: 50,
+    segments: [
+      { label: 'System prompt', tokens: 4000, color: '#ffb000' },
+      { label: 'Tool schemas (11 tools)', tokens: 3000, color: '#ffc53d' },
+      { label: 'Conversation', tokens: 57000, color: '#6fc3df' },
+    ],
+    messages: { count: 42, user: 12, assistant: 15, tool: 15, images: 2 },
+    summaryTokens: 900,
+    memory: [{ rel: 'LEMURIX.md', exists: true, bytes: 2048, active: true }, { rel: 'AGENTS.md', exists: false, bytes: 0, active: false }],
+  };
+  const f = frameLines(baseState({ overlay: { type: 'context', scroll: 0, report } }), { height: 30 });
+  assert.match(f.text, /Context window/);
+  assert.match(f.text, /System prompt/);
+  assert.match(f.text, /CONVERSATION/);
+  assert.match(f.text, /42 messages/);
+  assert.match(f.text, /2 images/);
+  assert.match(f.text, /PROJECT MEMORY/);
+  assert.match(f.text, /LEMURIX\.md/);
+
+  const now = Date.now();
+  const tasks = [
+    { id: 1, command: 'npm run dev', cwd: '/x', status: 'running', exitCode: null, startedAt: now - 65000, endedAt: null },
+    { id: 2, command: 'npm test', cwd: '/x', status: 'done', exitCode: 0, startedAt: now - 120000, endedAt: now - 60000 },
+  ];
+  const tf = frameLines(baseState({ overlay: { type: 'tasks', index: 0, tasks } }), { height: 24 });
+  assert.match(tf.text, /Background tasks/);
+  assert.match(tf.text, /npm run dev/);
+  assert.match(tf.text, /1 running · 2 total/);
+});
+
+test('tui: /remember saves to project memory and /plan toggles read-only mode', async () => {
+  const { app, restore, tmp } = isolatedTui();
+  try {
+    await app.runSlash('/remember Always run npm test before finishing');
+    const file = path.join(app.cwd, 'LEMURIX.md');
+    assert.ok(fs.existsSync(file));
+    assert.match(fs.readFileSync(file, 'utf8'), /- Always run npm test before finishing/);
+    await app.runSlash('/remember   ');
+    assert.match(fs.readFileSync(file, 'utf8'), /Always run npm test/, 'empty note writes nothing new');
+
+    await app.runSlash('/plan');
+    assert.equal(app.state.mode, 'plan');
+    assert.equal(app.permissions.mode, 'plan');
+    await app.runSlash('/remember should not save');
+    assert.ok(!fs.readFileSync(file, 'utf8').includes('should not save'), 'plan mode refuses memory writes');
+    await app.runSlash('/plan');
+    assert.equal(app.state.mode, 'ask');
+    void tmp;
+  } finally {
+    restore();
+  }
+});
+
+test('tui: tasks overlay navigates, opens output, and kills via x', async () => {
+  const bg = await import('../src/tools/background.js');
+  bg.resetBackgroundTasksForTests();
+  const { app, restore } = isolatedTui();
+  try {
+    const task = bg.startBackgroundTask({ command: 'printf task-out', cwdAbs: app.cwd });
+    app.openTasksOverlay();
+    assert.equal(app.state.overlay.type, 'tasks');
+    assert.equal(app.state.overlay.tasks.length, 1);
+    assert.equal(app.state.overlay.tasks[0].id, task.id);
+    app.onKey({ name: 'text', text: 'o' });
+    assert.equal(app.state.overlay.type, 'diff');
+    assert.match(app.state.overlay.title, new RegExp(`Task #${task.id} output`));
+    app.onKey({ name: 'escape' });
+    assert.equal(app.state.overlay, null);
+    app.openTasksOverlay();
+    app.onKey({ name: 'text', text: 'x' });
+    assert.match(bg.getBackgroundTask(task.id).status, /killed|done/);
+  } finally {
+    bg.resetBackgroundTasksForTests();
     restore();
   }
 });

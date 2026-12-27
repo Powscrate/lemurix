@@ -7,6 +7,8 @@ import { ProviderError, isAbort } from '../providers/errors.js';
 import { buildSystemPrompt } from './prompt.js';
 import { toApiMessages, trimMessages } from './context.js';
 import { getToolSchemas, executeTool, summarizeToolCall, TOOLS } from '../tools/index.js';
+import { drainCompletedNotifications } from '../tools/background.js';
+import { PermissionManager } from '../permissions.js';
 import { makeTitle, emptyUsage } from '../session.js';
 import { recordModelSuccess, recordModelFailure, healthCooldowns } from '../health.js';
 import { estimateTokens, sleep, truncate } from '../util/misc.js';
@@ -84,6 +86,69 @@ function describeUnavailable(notes) {
   if (n?.type === 'unknown_model') return `No configured provider offers the model "${n.model}". Run \`lemurix models --all\` to see available models.`;
   if (n?.type === 'tools_unsupported') return `Model "${n.spec}" does not support tool calling. Lemurix only uses tool-capable models — pick another with Ctrl+G / /model.`;
   return 'No AI provider is configured yet. Connect a free provider with `lemurix login openrouter`, `lemurix login groq` or `lemurix login gemini` (or start Ollama locally) and try again.';
+}
+
+const SUBAGENT_TOOLS = ['read_file', 'list_dir', 'glob', 'grep'];
+
+/**
+ * Run a read-only exploration subagent in a throwaway session and return its
+ * final written answer. Defined as a hoisted function declaration that closes
+ * over nothing; runAgent passes everything it needs via `env`.
+ */
+async function runSubAgent({ prompt, maxSteps, onProgress, env }) {
+  const childSession = {
+    version: 1,
+    id: `${env.sessionId}:sub`,
+    title: 'Subagent exploration',
+    createdAt: Date.now(),
+    updatedAt: Date.now(),
+    cwd: env.cwd,
+    model: env.requestedSpec,
+    mode: 'plan',
+    messages: [],
+    usage: emptyUsage(),
+    modelCooldowns: {},
+  };
+  const childPermissions = new PermissionManager({
+    cwd: env.cwd,
+    mode: 'plan',
+    extraRoots: env.extraRoots || [],
+  });
+  let toolCalls = 0;
+  const childPrompt = [
+    'You are a focused exploration subagent. Investigate the workspace and answer the brief below with concrete evidence (file paths, symbols, line references). You are strictly read-only: use read_file, list_dir, glob and grep only.',
+    '',
+    `Brief: ${prompt}`,
+    '',
+    'Return a concise summary that another agent can act on without re-reading everything. Do not ask questions.',
+  ].join('\n');
+  const res = await runAgent({
+    prompt: childPrompt,
+    session: childSession,
+    store: null,
+    config: env.config,
+    permissions: childPermissions,
+    workspace: env.cwd,
+    emit: (ev) => {
+      if (ev.type === 'tool_start') {
+        toolCalls += 1;
+        onProgress?.(`  · ${ev.summary || ev.name}\n`);
+      } else if (ev.type === 'error') {
+        onProgress?.(`  · subagent error: ${ev.message}\n`);
+      }
+    },
+    signal: env.signal,
+    modelSpec: env.requestedSpec,
+    maxSteps,
+    catalog: env.catalog,
+    refreshCatalog: false,
+    allowedTools: SUBAGENT_TOOLS,
+    _subagentDepth: 1,
+  });
+  const lastAssistant = [...childSession.messages].reverse().find((m) => m?.role === 'assistant');
+  const answer = typeof lastAssistant?.content === 'string' ? lastAssistant.content.trim() : '';
+  const stepsNote = `(${toolCalls} subagent tool call${toolCalls === 1 ? '' : 's'}${res.finishReason !== 'complete' ? `, ended: ${res.finishReason}` : ''})`;
+  return [`Subagent summary ${stepsNote}:`, answer || '(subagent produced no text answer — see progress above)'].join('\n');
 }
 
 function moveFirst(list, spec, credentialId = null) {
@@ -168,6 +233,8 @@ export async function runAgent({
   temperature,
   maxSteps,
   stream: _stream = true,
+  allowedTools = null,
+  _subagentDepth = 0,
 }) {
   const cwd = workspace || session.cwd || process.cwd();
   const requestedSpec = modelSpec || config.model || 'auto';
@@ -262,9 +329,20 @@ export async function runAgent({
   if (session.summary) {
     systemPrompt += `\n\n# Earlier conversation summary\nThe conversation so far was compacted into this summary. Use it as context and continue seamlessly:\n\n${session.summary}`;
   }
-  const toolSchemas = getToolSchemas();
+  const toolSchemas = getToolSchemas(allowedTools);
+
+  const emitBackgroundNotices = () => {
+    for (const t of drainCompletedNotifications()) {
+      emit({
+        type: 'notice',
+        level: t.status === 'done' ? 'info' : 'warn',
+        message: `Background task #${t.id} ${t.status}${t.exitCode !== null && t.exitCode !== undefined ? ` (exit ${t.exitCode})` : ''}: ${truncate(t.command, 80)} — check with background_status.`,
+      });
+    }
+  };
 
   for (let step = 0; step < max; step++) {
+    emitBackgroundNotices();
     if (signal?.aborted) {
       finishReason = 'cancelled';
       break;
@@ -506,6 +584,10 @@ export async function runAgent({
           permissions,
           signal,
           onToolOutput: ({ stream, text }) => emit({ type: 'tool_output', id: tc.id, stream, text }),
+          runSubagent: _subagentDepth === 0 ? ({ prompt, maxSteps: subMax, onProgress }) => runSubAgent({
+            prompt, maxSteps: subMax, onProgress,
+            env: { cwd, config, signal, catalog: cat, requestedSpec, sessionId: session.id, extraRoots: permissions.extraRoots },
+          }) : undefined,
         });
       }
       const toolDuration = Date.now() - t0;
@@ -553,6 +635,7 @@ export async function runAgent({
     if (cancelledDuringTools) break;
   }
 
+  emitBackgroundNotices();
   if (finishReason === 'complete' && !completed) {
     finishReason = 'max_steps';
     emit({ type: 'notice', level: 'warn', message: `Reached the maximum of ${max} steps. Ask Lemurix to continue when you're ready.` });

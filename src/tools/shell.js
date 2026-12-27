@@ -284,6 +284,21 @@ function truncateForModel(text, max = 40_000) {
  * Uses bash -c (or sh) on POSIX and cmd /c on Windows, stdin closed, and kills
  * the whole process group on timeout/cancel.
  */
+/** Environment for agent-run shell commands: pager-free, color-free, non-interactive. */
+export function commandEnv() {
+  return {
+    ...process.env,
+    PAGER: 'cat',
+    GIT_PAGER: 'cat',
+    GIT_TERMINAL_PROMPT: '0',
+    NO_COLOR: '1',
+    FORCE_COLOR: '0',
+    TERM: 'dumb',
+    CI: '1',
+    DEBIAN_FRONTEND: 'noninteractive',
+  };
+}
+
 export async function runCommand(args, ctx) {
   const command = typeof args.command === 'string' ? args.command.trim() : '';
   if (!command) throw new ToolError('run_command requires a non-empty "command" string.');
@@ -299,17 +314,7 @@ export async function runCommand(args, ctx) {
   const isWin = process.platform === 'win32';
   const shell = isWin ? process.env.ComSpec || 'cmd.exe' : fs.existsSync('/bin/bash') ? '/bin/bash' : '/bin/sh';
   const shellArgs = isWin ? ['/d', '/s', '/c', command] : ['-c', command];
-  const env = {
-    ...process.env,
-    PAGER: 'cat',
-    GIT_PAGER: 'cat',
-    GIT_TERMINAL_PROMPT: '0',
-    NO_COLOR: '1',
-    FORCE_COLOR: '0',
-    TERM: 'dumb',
-    CI: '1',
-    DEBIAN_FRONTEND: 'noninteractive',
-  };
+  const env = commandEnv();
   if (ctx.signal?.aborted) throw new ToolError('Command cancelled before it started.', 'aborted');
 
   const started = Date.now();
