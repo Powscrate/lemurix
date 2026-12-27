@@ -1,3 +1,6 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { MODE_INFO } from '../permissions.js';
 import { displayPath, shortPath } from '../paths.js';
 import { applyAnsiBg, padAnsi, sanitizeTerminal, stringWidth, stripAnsi, truncateAnsi, wrapAnsi } from '../util/ansi.js';
@@ -340,6 +343,53 @@ function renderAssistantItem(item, W, P, theme, glyphs, state, now, sink) {
   return out;
 }
 
+// OSC 8 hyperlinks: file paths in tool output become clickable in terminals
+// that support them (iTerm2, VS Code, WezTerm…). The escape sequences are
+// zero-width for stringWidth/wrapAnsi/slicing and stripped on copy, so they
+// are safe to embed inside painted lines. A candidate path is linked only
+// when it is the tool's own target (meta) or exists under the cwd, which
+// keeps URLs, versions, and prose mentions from turning into bogus links.
+const _pathLinkCache = new Map();
+const PATH_TOKEN_RE = /(?<![\w./-])(\/?(?:[\w.@+-]+\/)*[\w.@+-]+\.[A-Za-z][A-Za-z0-9]{0,9})(:\d+(?::\d+)?)?/g;
+
+function osc8Href(absPath) {
+  try { return pathToFileURL(absPath).href; } catch { return null; }
+}
+
+const OSC8_CLOSE = '\x1b]8;;\x1b\\';
+
+// `paint` maps a plain segment to its styled form. The OSC 8 sequences go
+// OUTSIDE the painted segment because the painter strips inner ANSI codes.
+function linkifyPaths(text, { cwd, known } = {}, paint = (seg) => seg) {
+  if (!text) return text;
+  if (!text.includes('.')) return paint(text);
+  let out = '';
+  let last = 0;
+  for (const m of text.matchAll(PATH_TOKEN_RE)) {
+    const p = m[1];
+    if (p.includes('://') || p.startsWith('//')) continue;
+    const norm = p.replace(/^\.\//, '');
+    let link = Boolean(known && (known.has(p) || known.has(norm)));
+    if (!link && cwd) {
+      const key = cwd + '\0' + norm;
+      link = _pathLinkCache.get(key);
+      if (link === undefined) {
+        try { link = fs.statSync(path.resolve(cwd, norm)).isFile(); } catch { link = false; }
+        if (_pathLinkCache.size > 1000) _pathLinkCache.clear();
+        _pathLinkCache.set(key, link);
+      }
+    }
+    if (!link) continue;
+    const href = osc8Href(path.isAbsolute(p) ? p : path.resolve(cwd || '.', norm));
+    if (!href) continue;
+    if (m.index > last) out += paint(text.slice(last, m.index));
+    out += `\x1b]8;;${href}\x1b\\` + paint(m[0]) + OSC8_CLOSE;
+    last = m.index + m[0].length;
+  }
+  out += paint(text.slice(last));
+  return out;
+}
+
 function renderToolItem(item, W, P, theme, glyphs, state, now, sink) {
   const out = [];
   const running = item.status === 'running';
@@ -365,6 +415,10 @@ function renderToolItem(item, W, P, theme, glyphs, state, now, sink) {
   const name = sanitizeTerminal(item.name || 'tool');
   let summary = sanitizeTerminal(item.summary || '');
   const meta0 = item.meta || {};
+  const knownPaths = new Set();
+  if (meta0.rel) knownPaths.add(meta0.rel);
+  if (meta0.path) knownPaths.add(meta0.path);
+  const linkOpts = { cwd: state.cwd, known: knownPaths };
   if (!running) {
     if (!error && !denied) {
       if ((meta0.kind === 'write' || meta0.kind === 'edit') && meta0.additions !== undefined) {
@@ -391,7 +445,7 @@ function renderToolItem(item, W, P, theme, glyphs, state, now, sink) {
   const hint = hasMore && !verbose ? P.fg(theme.textFaint, ' · click to expand') : '';
   const room = Math.max(8, W - prefixW - statusW - 3 - stringWidth(hint));
   const sumText = summary ? truncate(summary, room) : '';
-  const left = prefix + (sumText ? `  ${P.fg(running || error || denied ? theme.text : theme.textDim, sumText)}` : '') + hint;
+  const left = prefix + (sumText ? `  ${linkifyPaths(sumText, linkOpts, (seg) => P.fg(running || error || denied ? theme.text : theme.textDim, seg))}` : '') + hint;
   const leftW = prefixW + (sumText ? 2 + stringWidth(sumText) : 0) + stringWidth(hint);
   const gap = Math.max(1, W - leftW - statusW - 1);
   out.push(left + ' '.repeat(gap) + statusText);
@@ -422,7 +476,7 @@ function renderToolItem(item, W, P, theme, glyphs, state, now, sink) {
         out.push('');
         continue;
       }
-      const wrapped = wrapAnsi(P.fg(color, line), Math.max(10, W - 8));
+      const wrapped = wrapAnsi(linkifyPaths(line, linkOpts, (seg) => P.fg(color, seg)), Math.max(10, W - 8));
       for (const row of wrapped) out.push('      ' + row);
     }
     if (omitted) out.push('      ' + P.fg(theme.textFaint, `… ${omitted} more line${omitted === 1 ? '' : 's'} ${toggleable ? '(click to collapse · Ctrl+O toggles all)' : '(Ctrl+O toggles full output)'}`));
@@ -448,6 +502,8 @@ function renderNoticeItem(item, W, P, theme, glyphs) {
   } else if (item.level === 'warn') {
     for (const row of wrapAnsi(text, Math.max(10, W - 5))) out.push(`  ${P.fg(theme.yellow, '!')} ${P.fg(theme.yellow, row)}`);
     out.push('');
+  } else if (item.summary) {
+    for (const row of wrapAnsi(text, Math.max(10, W - 5))) out.push(`  ${P.fg(theme.green, glyphs.check)} ${P.fg(theme.text, row)}`);
   } else {
     for (const row of wrapAnsi(text, Math.max(10, W - 5))) out.push(`  ${P.fg(theme.textFaint, glyphs.dot)} ${P.fg(theme.textDim, row)}`);
   }
@@ -809,7 +865,10 @@ export function computeComposer(state, contentW, P, theme, glyphs, now = Date.no
   const label = contentW >= 84 ? `${info.label} · TOOLS ONLY` : info.label;
   const queued = state.queued || [];
   const queueRight = queued.length ? P.fg(theme.accentHi, `${queued.length} queued: "${truncate(sanitizeTerminal(queued[0]), 30)}"`) : '';
-  const top = topBorder(contentW, label, queueRight, P, theme, glyphs, { borderColor, titleColor: borderColor, now: (state.running || state.compacting) && motionOn(state) ? now : null });
+  const pendingImgs = state.pendingImages?.length || 0;
+  const imgRight = pendingImgs ? P.fg(theme.green, `${pendingImgs} pasted image${pendingImgs === 1 ? '' : 's'}`) : '';
+  const topRight = [queueRight, imgRight].filter(Boolean).join('  ');
+  const top = topBorder(contentW, label, topRight, P, theme, glyphs, { borderColor, titleColor: borderColor, now: (state.running || state.compacting) && motionOn(state) ? now : null });
   const textW = Math.max(6, contentW - 6);
   const innerW = Math.max(8, contentW - 4);
   const rows = [];
@@ -2164,6 +2223,20 @@ export function renderFrame(state, { width, height, P, theme = THEME, glyphs = g
   // Guarantee exact height.
   while (lines.length < height) lines.push(' '.repeat(width));
   const finalLines = lines.slice(0, height);
+  // Older toasts (the newest owns the footer) float at the top-right so a
+  // burst of feedback stays readable without shifting the layout.
+  const olderToasts = (state.toasts || []).filter((t) => t.until > now).slice(-3, -1);
+  olderToasts.forEach((t, i) => {
+    const tone = t.tone || 'info';
+    const color = tone === 'success' ? theme.green : tone === 'warn' ? theme.yellow : tone === 'error' ? theme.red : theme.accent;
+    const icon = tone === 'warn' ? '!' : tone === 'error' ? glyphs.cross : tone === 'success' ? glyphs.check : glyphs.brand;
+    const painted = ' ' + P.fg(color, `${icon} ${truncate(sanitizeTerminal(t.text || ''), 34)}`) + ' ';
+    const w = stringWidth(painted);
+    const row = 1 + i;
+    if (row < finalLines.length && width > w + 6) {
+      finalLines[row] = fit(truncateAnsi(finalLines[row], width - w - 1) + painted, width);
+    }
+  });
   // Transcript find highlights (absolute frame rows; selection wins overlaps).
   if (state.transcriptSearch?.query && findMatches.length && !state.overlay) {
     const current = Math.max(0, Math.min(findMatches.length - 1, state.transcriptSearch.index || 0));

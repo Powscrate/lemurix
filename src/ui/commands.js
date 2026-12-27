@@ -14,6 +14,7 @@ export const TUI_COMMANDS = [
   { name: 'sessions', args: '', desc: 'Open saved sessions for this folder' },
   { name: 'compact', args: '', desc: 'Summarize the conversation to free up context' },
   { name: 'init', args: '', desc: 'Create LEMURIX.md with project conventions' },
+  { name: 'prime', args: '', desc: 'Load repo tree + instruction files into context' },
   { name: 'export', args: '[file]', desc: 'Save this conversation as Markdown' },
   { name: 'add-dir', args: '<path>', desc: 'Allow tools to access another folder this session' },
   { name: 'providers', args: '', desc: 'Show provider status and setup hints' },

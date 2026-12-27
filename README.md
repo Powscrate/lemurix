@@ -109,6 +109,7 @@ Click-free approval modal: **←/→** choose, **Enter** confirm, **1/2/3** quic
 | --- | --- |
 | `Enter` | Send message (while the agent is running, queues your next prompt — up to 3) / confirm overlay / select model |
 | `Ctrl+J` or `Alt+Enter` | Insert a newline (multi-line prompts, pasted code) |
+| `Ctrl+V` | Paste a clipboard image (`pngpaste` / `wl-clipboard` / `xclip`) and attach it to your next message |
 | `Shift+Tab` | Cycle mode: Plan → Ask → Auto |
 | `Tab` | Complete the highlighted slash command (otherwise inserts spaces) |
 | `F1` | Open the scrollable help screen |
@@ -154,6 +155,7 @@ Bracketed paste is supported, including multi-line pastes into the composer. A r
 | `/sessions` | Open the session picker |
 | `/compact` | Summarise the conversation with the current model, save the summary in the session and clear old messages to free context |
 | `/init` | Ask the agent to inspect the repo and create `LEMURIX.md` |
+| `/prime` | Load a repo snapshot (tree + instruction files) into context |
 | `/export [file]` | Save the conversation as Markdown (default `lemurix-<session-id>.md`) |
 | `/add-dir <path>` | Grant tools access to another folder for this session |
 | `/providers` | Provider status and setup hints |

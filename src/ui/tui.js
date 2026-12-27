@@ -25,7 +25,7 @@ import { SessionStore, newSession, sessionToMarkdown } from '../session.js';
 import { clearProviderCooldowns, healthSnapshot } from '../health.js';
 import { createPainter, detectColorLevel, sanitizeTerminal, stripAnsi } from '../util/ansi.js';
 import { formatTokens, truncate, estimateTokens, parseModelSpec, maskKey } from '../util/misc.js';
-import { displayPath, expandHome } from '../paths.js';
+import { dataDir, displayPath, expandHome } from '../paths.js';
 import { THEME, THEME_CHOICES, getTheme, getGlyphs } from './theme.js';
 import { buildHealthRows, renderFrame, pickerFilteredEntries, filteredSessions, lastTurnFailed, EXAMPLE_PROMPTS, computeMentionMenu } from './render.js';
 import { activeMention, expandFileMentions, listWorkspaceFiles } from '../util/mentions.js';
@@ -35,7 +35,7 @@ import { findCommand, parseSlash, slashMenuMatches } from './commands.js';
 import { findProvider, CliError } from '../commands/util.js';
 import { providerState } from '../commands/providers.js';
 import { summarizeToolCall } from '../tools/index.js';
-import { writeClipboard } from './clipboard.js';
+import { readClipboardImage, writeClipboard } from './clipboard.js';
 import { copyLines, copySelectionText, copyVisibleLines, lastAssistantText, normalizedSelection, selectionTextFromLines, transcriptPlainText } from './copy.js';
 
 const INIT_PROMPT =
@@ -154,6 +154,81 @@ function hydrateItems(session) {
  * provider-reported prompt size) wins for the headline usage when present.
  */
 /** Per-session usage totals with a per-model breakdown, for /usage. */
+export function summarizeToolChanges(items = []) {
+  let additions = 0;
+  let deletions = 0;
+  const files = new Map();
+  for (const it of items) {
+    const m = it?.meta;
+    if (!m || (m.kind !== 'write' && m.kind !== 'edit') || m.unchanged) continue;
+    const a = m.additions || 0;
+    const d = m.deletions || 0;
+    if (!a && !d) continue;
+    additions += a;
+    deletions += d;
+    const key = m.rel || m.path || 'unknown file';
+    const prev = files.get(key) || { additions: 0, deletions: 0 };
+    prev.additions += a;
+    prev.deletions += d;
+    files.set(key, prev);
+  }
+  if (!files.size) return null;
+  return { additions, deletions, files };
+}
+
+export function formatChangeSummary(stats) {
+  const names = [...stats.files.keys()];
+  const n = names.length;
+  const shown = names.slice(0, 3).join(', ') + (n > 3 ? ` +${n - 3} more` : '');
+  return `+${stats.additions} −${stats.deletions} across ${n} file${n === 1 ? '' : 's'} (${shown}) · /diff to review`;
+}
+
+const PRIME_SKIP_DIRS = new Set(['.git', 'node_modules', 'dist', 'build', 'target', '.next', '.venv', 'venv', '__pycache__', '.cache', 'coverage', '.turbo', '.lemurix', '.nyc_output']);
+
+/** Repo snapshot for /prime: depth-limited tree + instruction file contents (budget-capped). */
+export function buildPrimeContext(cwd = '.') {
+  const root = path.resolve(cwd);
+  const tree = [];
+  const walk = (dir, depth, prefix) => {
+    if (tree.length > 180 || depth > 3) return;
+    let entries = [];
+    try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    entries.sort((a, b) => (a.isDirectory() === b.isDirectory() ? a.name.localeCompare(b.name) : a.isDirectory() ? -1 : 1));
+    for (const e of entries) {
+      if (tree.length > 180) return;
+      if (PRIME_SKIP_DIRS.has(e.name)) continue;
+      if (e.name.startsWith('.') && e.name !== '.github') continue;
+      const rel = prefix ? `${prefix}/${e.name}` : e.name;
+      tree.push(e.isDirectory() ? `${rel}/` : rel);
+      if (e.isDirectory()) walk(path.join(dir, e.name), depth + 1, rel);
+    }
+  };
+  walk(root, 0, '');
+  const parts = [
+    `Here is the current repository context for ${displayPath(root)}. Treat it as background for my upcoming requests — confirm briefly what stands out, then wait for my next message.`,
+  ];
+  const branch = detectGitBranch(root);
+  if (branch) parts.push(`Git branch: ${branch}`);
+  parts.push('## Tree\n```\n' + (tree.join('\n') || '(empty directory)') + (tree.length > 180 ? '\n… (truncated)' : '') + '\n```');
+  const instructions = listInstructionFiles(root).filter((f) => f.exists);
+  if (!instructions.length) {
+    parts.push('## Instruction files\n\n(none found — /init can create LEMURIX.md)');
+  } else {
+    const sections = [];
+    let budget = 12000;
+    for (const f of instructions) {
+      if (budget <= 0) { sections.push('(further instruction files omitted — context budget reached)'); break; }
+      let content = '';
+      try { content = fs.readFileSync(path.join(root, f.rel), 'utf8'); } catch { continue; }
+      if (content.length > budget) content = content.slice(0, budget) + '\n… (truncated)';
+      budget -= content.length;
+      sections.push(`### ${f.rel}\n\n${content}`);
+    }
+    parts.push('## Instruction files\n\n' + sections.join('\n\n'));
+  }
+  return parts.join('\n\n');
+}
+
 export function buildUsageReport({ session = null, items = [] } = {}) {
   const messages = Array.isArray(session?.messages) ? session.messages : [];
   const usage = session?.usage || {};
@@ -472,6 +547,8 @@ export class TuiApp {
       selection: null,
       scroll: 0,
       toast: null,
+      toasts: [],
+      pendingImages: [],
       running: false,
       runStartedAt: null,
       queued: [],
@@ -779,18 +856,115 @@ export class TuiApp {
     this.requestRender();
   }
 
+  async _readClipboardImage(destPath) {
+    return readClipboardImage(destPath);
+  }
+
+  async _pasteImageFromClipboard() {
+    const st = this.state;
+    if (this.disposed) return;
+    st.pendingImages = st.pendingImages || [];
+    if (st.pendingImages.length >= 4) {
+      this.toast('Already 4 pasted images attached — send the message or delete a token first.', 'warn', 3200);
+      return;
+    }
+    const dir = path.join(dataDir(), 'pastes');
+    try { fs.mkdirSync(dir, { recursive: true }); } catch { /* surfaced by the read attempt below */ }
+    const dest = path.join(dir, `paste-${Date.now().toString(36)}-${Math.floor(Math.random() * 1e6).toString(36)}.png`);
+    let method;
+    try {
+      method = await this._readClipboardImage(dest);
+    } catch {
+      this.toast('No image on the clipboard (needs pngpaste, wl-clipboard, or xclip).', 'warn', 3600);
+      return;
+    }
+    if (this.disposed) return;
+    st.pendingImages.push({ path: dest, mediaType: 'image/png' });
+    const before = st.input.value.slice(0, st.input.cursor);
+    this.insertInput(`${before && !/\s$/.test(before) ? ' ' : ''}@${dest} `);
+    this.toast(`Image pasted (${method}) — attaches when you send.`, 'success', 2600);
+    this.requestRender();
+  }
+
+  // Merge Ctrl+V pasted images whose @token is still in the outgoing text.
+  // Tokens are stripped from the prompt (the image itself travels in
+  // `images`); entries whose token was deleted are pruned unless a queued
+  // message still references them. Runs BEFORE @mention expansion so the
+  // out-of-workspace paste path is never mistaken for a skipped mention.
+  _consumePendingImages(promptText) {
+    const st = this.state;
+    const pending = st.pendingImages || [];
+    if (!pending.length || typeof promptText !== 'string') return { text: promptText, images: [], notices: [], paths: [] };
+    const queuedText = (st.queued || []).join('\n');
+    st.pendingImages = pending.filter((p) => promptText.includes('@' + p.path) || queuedText.includes('@' + p.path));
+    const present = pending.filter((p) => promptText.includes('@' + p.path));
+    if (!present.length) return { text: promptText, images: [], notices: [], paths: [] };
+    let text = promptText;
+    for (const p of present) text = text.split('@' + p.path).join('');
+    text = text.replace(/ {2,}/g, ' ').replace(/^\s+|\s+$/g, '');
+    if (!text) text = 'Look at the attached image(s).';
+    const images = [];
+    for (const p of present) {
+      try {
+        const buf = fs.readFileSync(p.path);
+        const mediaType = buf.length >= 2 && buf[0] === 0xff && buf[1] === 0xd8 ? 'image/jpeg' : (p.mediaType || 'image/png');
+        images.push({ path: displayPath(p.path), mediaType, data: buf.toString('base64'), bytes: buf.length });
+      } catch { /* paste file cleaned up externally — skip it */ }
+    }
+    st.pendingImages = st.pendingImages.filter((p) => !present.includes(p));
+    const notices = images.length
+      ? [{ level: 'info', text: `Attached ${images.length} pasted image${images.length === 1 ? '' : 's'} — needs a vision-capable model` }]
+      : [];
+    return { text, images, notices, paths: present.map((p) => p.path) };
+  }
+
+  _pushTurnSummary() {
+    const st = this.state;
+    const from = Number.isInteger(st._turnStartIndex) ? st._turnStartIndex : st.items.length;
+    const stats = summarizeToolChanges(st.items.slice(from));
+    if (stats) {
+      st.items.push({ type: 'notice', level: 'info', summary: true, text: formatChangeSummary(stats) });
+    }
+    st._turnStartIndex = st.items.length;
+  }
+
   toast(text, tone = 'info', ms = 2600) {
     const t = String(text ?? '');
-    this.state.toast = { text: t, tone, until: Date.now() + ms };
-    clearTimeout(this._toastTimer);
-    this._toastTimer = setTimeout(() => {
-      if (!this.disposed && this.state.toast?.text === t) {
-        this.state.toast = null;
-        this.requestRender();
-      }
-    }, ms + 30);
-    this._toastTimer.unref?.();
+    const st = this.state;
+    st.toasts = st.toasts || [];
+    const now = Date.now();
+    const last = st.toasts[st.toasts.length - 1];
+    if (last && last.text === t && last.tone === tone) {
+      last.until = now + ms;
+    } else {
+      st.toasts.push({ text: t, tone, until: now + ms });
+      while (st.toasts.length > 3) st.toasts.shift();
+    }
+    st.toast = st.toasts[st.toasts.length - 1];
+    this._scheduleToastTimer();
     this.requestRender();
+  }
+
+  // Up to 3 toasts are kept: the newest owns the footer line, older ones
+  // float at the top-right of the frame (see renderFrame). One timer
+  // prunes whichever expires next and re-arms for the rest.
+  _scheduleToastTimer() {
+    clearTimeout(this._toastTimer);
+    const list = this.state.toasts || [];
+    if (!list.length) {
+      this.state.toast = null;
+      return;
+    }
+    const delay = Math.max(30, Math.min(...list.map((t) => t.until)) - Date.now() + 30);
+    this._toastTimer = setTimeout(() => {
+      if (this.disposed) return;
+      const now = Date.now();
+      this.state.toasts = (this.state.toasts || []).filter((t) => t.until > now);
+      this.state.toast = this.state.toasts[this.state.toasts.length - 1] || null;
+      if (this.state.toasts.length) this._scheduleToastTimer();
+      this.requestRender();
+    }, delay);
+    this._toastTimer.unref?.();
   }
 
   // -------------------------------------------------------------------------
@@ -952,6 +1126,7 @@ export class TuiApp {
 
     if (k === 'text') return this.insertInput(key.text);
     if (k === 'paste') return this.insertInput(key.text, { paste: true });
+    if (k === 'ctrl-v') { this._runAsync(this._pasteImageFromClipboard()); return; }
     if (k === 'enter') {
       if (matches) {
         const cmd = matches[this._clampSlash(matches)];
@@ -2125,6 +2300,9 @@ export class TuiApp {
       case 'init':
         if (this.state.mode === 'plan') this.toast('Plan mode is read-only — switch modes (Shift+Tab) before /init.', 'warn', 3000);
         else this._runAsync(this.startAgentTurn(INIT_PROMPT, { displayText: '/init' }));
+        break;
+      case 'prime':
+        this._runAsync(this.startAgentTurn(buildPrimeContext(this.cwd), { displayText: '/prime' }));
         break;
       case 'export':
         this.handleExport(args);
@@ -4260,15 +4438,26 @@ export class TuiApp {
     if (st.running || st.compacting || this.disposed) return;
     if (!this.session) this.session = newSession({ cwd: this.cwd, model: st.modelSpec, mode: st.mode });
     this.session.cwd = this.cwd;
-    const shownText = displayText ?? promptText;
+    let shownText = displayText ?? promptText;
     const attachmentNotices = [];
     let promptImages = null;
+    if (appendSessionUser) {
+      const consumed = this._consumePendingImages(promptText);
+      if (consumed.images.length) {
+        promptText = consumed.text;
+        promptImages = consumed.images;
+        attachmentNotices.push(...consumed.notices);
+        if (typeof shownText === 'string') {
+          for (const raw of consumed.paths) shownText = shownText.split('@' + raw).join('@' + path.basename(raw));
+        }
+      }
+    }
     if (appendSessionUser && typeof promptText === 'string' && promptText.includes('@')) {
       const expanded = expandFileMentions(promptText, { cwd: this.cwd, roots: this.permissions?.roots?.() || [this.cwd] });
       if (expanded.attached.length || expanded.skipped.length || expanded.images?.length) {
         promptText = expanded.text;
         if (expanded.images?.length) {
-          promptImages = expanded.images;
+          promptImages = [...(promptImages || []), ...expanded.images];
           attachmentNotices.push({ level: 'info', text: `Attached ${expanded.images.length} image${expanded.images.length === 1 ? '' : 's'}: ${expanded.images.map((a) => a.path).join(', ')} — needs a vision-capable model` });
         }
         if (expanded.attached.length) {
@@ -4279,6 +4468,7 @@ export class TuiApp {
         }
       }
     }
+    st._turnStartIndex = st.items.length;
     if (appendUserItem) st.items.push({ type: 'user', text: shownText, at: Date.now() });
     for (const notice of attachmentNotices) st.items.push({ type: 'notice', level: notice.level, text: notice.text });
     st.scroll = 0;
@@ -4322,6 +4512,7 @@ export class TuiApp {
       st.activeSpec = null;
       st.currentStreamId = null;
       if (!this.disposed) {
+        this._pushTurnSummary();
         this.loadSessions();
         this.drainQueue();
         this.requestRender();

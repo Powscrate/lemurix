@@ -6,7 +6,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 
 import { KeyStream } from '../src/ui/keyboard.js';
-import { clipboardSequence } from '../src/ui/clipboard.js';
+import { clipboardSequence, readClipboardImage } from '../src/ui/clipboard.js';
 import * as Ed from '../src/ui/editor.js';
 import {
   renderFrame, pickerFilteredEntries, buildPickerRows, computeComposer,
@@ -15,7 +15,7 @@ import {
 } from '../src/ui/render.js';
 import { createPainter, stringWidth, stripAnsi } from '../src/util/ansi.js';
 import { THEME, getGlyphs } from '../src/ui/theme.js';
-import { TuiApp, detectGitBranch, resolveEditorCommand, runEditorOnFile, readEditedPrompt, getWorkingTreeDiff, buildContextReport } from '../src/ui/tui.js';
+import { TuiApp, detectGitBranch, resolveEditorCommand, runEditorOnFile, readEditedPrompt, getWorkingTreeDiff, buildContextReport, buildPrimeContext, summarizeToolChanges, formatChangeSummary } from '../src/ui/tui.js';
 import { parseArgv } from '../src/cli.js';
 
 const delay = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -334,7 +334,7 @@ test('render: slash command menu appears only for a bare slash query and selects
   assert.match(f.text, /\/help/);
   assert.match(f.text, /\/model/);
   // selected row follows slashIndex; selecting a command far down scrolls it into view
-  const stLast = baseState({ input: { value: '/', cursor: 1, history: [], historyIndex: -1, draft: '' }, slashIndex: 34 });
+  const stLast = baseState({ input: { value: '/', cursor: 1, history: [], historyIndex: -1, draft: '' }, slashIndex: 35 });
   assert.match(frameLines(stLast, { height: 44 }).text, /❯ \/quit/);
   const st2 = baseState({ input: { value: '/m', cursor: 2, history: [], historyIndex: -1, draft: '' }, slashIndex: 1 });
   const comp = computeComposer(st2, 90, createPainter(0), THEME, getGlyphs(st2.config));
@@ -667,8 +667,9 @@ test('render: help and sessions overlays render and scroll', () => {
   assert.match(help.text, /Keyboard/);
   const helpSlashHead = frameLines(baseState({ overlay: { type: 'help', scroll: 33 } }), { height: 41 });
   assert.match(helpSlashHead.text, /Slash commands/);
-  assert.match(helpSlashHead.text, /\/diff/);
+  assert.match(helpSlashHead.text, /\/prime/);
   const helpSlash = frameLines(baseState({ overlay: { type: 'help', scroll: 35 } }), { height: 41 });
+  assert.match(helpSlash.text, /\/diff/);
   assert.match(helpSlash.text, /\/edit/);
   const helpMid = frameLines(baseState({ overlay: { type: 'help', scroll: 58 } }), { height: 30 });
   assert.match(helpMid.text, /Permission modes/);
@@ -2704,4 +2705,138 @@ test('usage: report aggregates session totals and per-model breakdown', () => {
   } finally {
     restore();
   }
+});
+
+// ---------------------------------------------------------------------------
+// OSC 8 links / turn summary / toast stack / image paste / /prime
+// ---------------------------------------------------------------------------
+
+test('links: OSC 8 wraps tool file paths (meta + existing), widths unchanged', () => {
+  const tool = {
+    type: 'tool', id: 't', callId: 't', name: 'write_file',
+    summary: 'Wrote src/ui/tui.js (3 lines)', status: 'ok', durationMs: 5,
+    meta: { kind: 'write', path: '/home/u/dev/project/src/ui/tui.js', rel: 'src/ui/tui.js', additions: 3, deletions: 0 },
+    content: 'wrote src/ui/tui.js\nmentions src/nope-missing.js and https://example.com/x.js', liveOutput: '',
+  };
+  const f = frameLines(baseState({ items: [tool], verboseTools: true }), { height: 30 });
+  const opens = f.frame.split('\x1b]8;;file://').length - 1;
+  assert.equal(opens, 2, `expected header + content links, got ${opens}`);
+  const expectedHref = 'file://' + path.join(os.homedir(), 'dev', 'project', 'src', 'ui', 'tui.js');
+  assert.ok(f.frame.includes('\x1b]8;;' + expectedHref + '\x1b\\'));
+  assert.ok(!f.frame.includes('nope-missing.js\x1b]8'), 'missing file must not be linked');
+  assert.ok(f.text.includes('src/ui/tui.js'), 'plain text (copy path) unchanged');
+});
+
+test('summary: recap aggregates write/edit meta and pushes one notice', () => {
+  const items = [
+    { type: 'tool', meta: { kind: 'write', rel: 'src/a.js', additions: 10, deletions: 2 } },
+    { type: 'tool', meta: { kind: 'edit', rel: 'src/a.js', additions: 1, deletions: 1 } },
+    { type: 'tool', meta: { kind: 'edit', rel: 'src/b.js', additions: 0, deletions: 4 } },
+    { type: 'tool', meta: { kind: 'read', rel: 'src/c.js', additions: 9, deletions: 9 } },
+    { type: 'tool', meta: { kind: 'write', rel: 'src/d.js', additions: 5, deletions: 5, unchanged: true } },
+  ];
+  const stats = summarizeToolChanges(items);
+  assert.equal(stats.additions, 11);
+  assert.equal(stats.deletions, 7);
+  assert.equal(stats.files.size, 2);
+  assert.equal(formatChangeSummary(stats), '+11 −7 across 2 files (src/a.js, src/b.js) · /diff to review');
+  assert.equal(summarizeToolChanges([]), null);
+
+  const { app, restore } = isolatedTui();
+  app.state.items = [...items];
+  app.state._turnStartIndex = 0;
+  app._pushTurnSummary();
+  const last = app.state.items.at(-1);
+  assert.equal(last.type, 'notice');
+  assert.equal(last.summary, true);
+  assert.match(last.text, /^\+11 −7 across 2 files/);
+  app._pushTurnSummary();
+  assert.equal(app.state.items.filter((i) => i.summary).length, 1, 'second call must not duplicate');
+  restore();
+});
+
+test('toasts: bursts stack (newest in footer, older float, capped at 3)', () => {
+  const { app, restore } = isolatedTui();
+  app.toast('alpha one', 'info', 60000);
+  app.toast('bravo two', 'success', 60000);
+  assert.equal(app.state.toasts.length, 2);
+  assert.equal(app.state.toast.text, 'bravo two');
+  app.toast('charlie three', 'warn', 60000);
+  app.toast('delta four', 'error', 60000);
+  assert.equal(app.state.toasts.length, 3);
+  assert.deepEqual(app.state.toasts.map((t) => t.text), ['bravo two', 'charlie three', 'delta four']);
+  const f = frameLines({ ...app.state, items: [], overlay: null }, { height: 20, width: 100 });
+  assert.ok(f.text.includes('bravo two'), 'older toast floats at top-right');
+  assert.ok(f.text.includes('charlie three'), 'second older toast floats');
+  assert.ok(!f.text.includes('alpha one'), 'oldest toast was evicted at cap');
+  assert.ok(f.plain.at(-1).includes('delta four'), 'newest toast owns the footer');
+  restore();
+});
+
+test('keyboard+clipboard: Ctrl+V decodes; image grab fails honestly without helpers', async () => {
+  const keys = [];
+  const ks = new KeyStream({ onKey: (k) => keys.push(k), escDelayMs: 12 });
+  ks.feed('\x16');
+  assert.equal(keys.at(-1).name, 'ctrl-v');
+  ks.destroy();
+  await assert.rejects(() => readClipboardImage(path.join(os.tmpdir(), 'lemurix-no-img.png'), { env: {}, platform: 'plan9' }));
+});
+
+test('paste: clipboard image becomes a pending @token and merges on send', async () => {
+  const { app, restore } = isolatedTui();
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lemurix-paste-'));
+  const src = path.join(dir, 'shot.png');
+  fs.writeFileSync(src, Buffer.from('89504e470d0a1a0a49484452', 'hex'));
+  app._readClipboardImage = async (dest) => { fs.copyFileSync(src, dest); return 'xclip'; };
+  app.state.input.value = 'what is in this?';
+  app.state.input.cursor = app.state.input.value.length;
+  await app._pasteImageFromClipboard();
+  assert.equal(app.state.pendingImages.length, 1);
+  assert.ok(app.state.input.value.includes('@' + app.state.pendingImages[0].path + ' '), 'token inserted at cursor');
+  const consumed = app._consumePendingImages(app.state.input.value);
+  assert.equal(consumed.images.length, 1);
+  assert.equal(consumed.images[0].mediaType, 'image/png');
+  assert.ok(consumed.images[0].data.length > 0);
+  assert.equal(consumed.text, 'what is in this?');
+  assert.equal(app.state.pendingImages.length, 0);
+  // Deleted token → entry pruned, nothing attaches.
+  app.state.pendingImages = [{ path: src, mediaType: 'image/png' }];
+  const again = app._consumePendingImages('plain text, no token');
+  assert.equal(again.images.length, 0);
+  assert.equal(app.state.pendingImages.length, 0);
+  // Composer shows the pending count on its top border.
+  const comp = computeComposer({ ...app.state, pendingImages: [{ path: src, mediaType: 'image/png' }] }, 90, createPainter(0), THEME, getGlyphs(app.state.config));
+  assert.ok(stripAnsi(comp.lines.join('\n')).includes('1 pasted image'));
+  restore();
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('prime: context dump has tree + instructions, skips node_modules', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lemurix-prime-'));
+  fs.mkdirSync(path.join(dir, 'src'));
+  fs.mkdirSync(path.join(dir, 'node_modules', 'junk'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'src', 'index.js'), 'x');
+  fs.writeFileSync(path.join(dir, 'node_modules', 'junk', 'a.js'), 'x');
+  fs.writeFileSync(path.join(dir, 'AGENTS.md'), '# Rules\nUse tabs.');
+  fs.writeFileSync(path.join(dir, 'package.json'), '{}');
+  const text = buildPrimeContext(dir);
+  assert.ok(text.includes('## Tree'));
+  assert.ok(text.includes('src/index.js'));
+  assert.ok(text.includes('AGENTS.md'));
+  assert.ok(text.includes('Use tabs.'));
+  assert.ok(!text.includes('node_modules'), 'vendored deps stay out of the prime dump');
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('prime: /prime sends the snapshot as a turn (displayed as /prime)', async () => {
+  const { app, restore } = isolatedTui();
+  fs.writeFileSync(path.join(app.cwd, 'AGENTS.md'), 'Ship small diffs.');
+  let captured = null;
+  app.startAgentTurn = async (prompt, opts) => { captured = { prompt, opts }; };
+  await app.runSlash('/prime');
+  assert.ok(captured, '/prime should start an agent turn');
+  assert.equal(captured.opts.displayText, '/prime');
+  assert.ok(captured.prompt.includes('## Tree'));
+  assert.ok(captured.prompt.includes('Ship small diffs.'));
+  restore();
 });
