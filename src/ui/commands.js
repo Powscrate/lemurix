@@ -19,6 +19,7 @@ export const TUI_COMMANDS = [
   { name: 'verbose', args: '', desc: 'Toggle expanded tool output' },
   { name: 'think', args: '', desc: 'Toggle expanded model reasoning' },
   { name: 'copy', args: '', desc: 'Copy the last answer (or open copy viewer with Alt+C)' },
+  { name: 'queue', args: '', desc: 'Manage queued messages — reorder, edit or remove them' },
   { name: 'quit', args: '', desc: 'Exit Lemurix' },
 ];
 

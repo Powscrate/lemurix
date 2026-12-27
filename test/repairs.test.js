@@ -239,3 +239,92 @@ test('providers: providerState reports the active key label without crashing', a
   assert.match(st.sourceLabel, /stored key \(Backup\) · 2 stored/);
   assert.ok(!st.sourceLabel.includes('secret'), 'label never leaks key material');
 });
+
+test('mentions: expansion attaches workspace files and refuses sensitive/outside/binary ones', async () => {
+  const { expandFileMentions, listWorkspaceFiles, activeMention, filterMentionFiles } = await import('../src/util/mentions.js');
+  tempEnv('mentions');
+  const dir = process.env.LEMURIX_DATA_DIR;
+  const ws = path.join(dir, 'ws');
+  fs.mkdirSync(path.join(ws, 'src'), { recursive: true });
+  fs.writeFileSync(path.join(ws, 'src', 'auth.js'), 'export function login() { return 42; }\n');
+  fs.writeFileSync(path.join(ws, '.env'), 'API_KEY=supersecret\n');
+  fs.writeFileSync(path.join(ws, 'blob.bin'), Buffer.from([0x00, 0x01, 0x02, 0x03]));
+  fs.writeFileSync(path.join(dir, 'outside.txt'), 'outside the workspace\n');
+  fs.mkdirSync(path.join(ws, 'node_modules', 'dep'), { recursive: true });
+  fs.writeFileSync(path.join(ws, 'node_modules', 'dep', 'index.js'), 'module.exports = 1;\n');
+
+  const ok = expandFileMentions('explain @src/auth.js please', { cwd: ws });
+  assert.deepEqual(ok.attached, [{ path: 'src/auth.js', chars: 'export function login() { return 42; }\n'.length }]);
+  assert.match(ok.text, /--- Attached file: src\/auth\.js ---/);
+  assert.match(ok.text, /login\(\) \{ return 42; \}/);
+  assert.equal(ok.text.startsWith('explain @src/auth.js please'), true);
+
+  const refused = expandFileMentions('look at @.env and @../outside.txt and @blob.bin', { cwd: ws });
+  assert.equal(refused.attached.length, 0);
+  assert.match(refused.text, /@\.env \[not attached: credential-like file\]/);
+  assert.match(refused.text, /outside\.txt \[not attached: outside the workspace\]/);
+  assert.match(refused.text, /@blob\.bin \[not attached: binary file\]/);
+  assert.ok(!refused.text.includes('supersecret'), 'secret content never enters the prompt');
+
+  const missing = expandFileMentions('see @does/not-exist.js', { cwd: ws });
+  assert.equal(missing.text, 'see @does/not-exist.js', 'missing paths pass through untouched');
+  assert.deepEqual(missing.attached, []);
+  assert.deepEqual(missing.skipped, []);
+
+  const twice = expandFileMentions('@src/auth.js and again @src/auth.js', { cwd: ws });
+  assert.equal(twice.attached.length, 1, 'repeated mentions attach once');
+
+  const punct = expandFileMentions('check @src/auth.js.', { cwd: ws });
+  assert.equal(punct.attached.length, 1, 'trailing sentence punctuation is not part of the path');
+
+  const files = listWorkspaceFiles(ws);
+  assert.ok(files.includes('src/auth.js'));
+  assert.ok(!files.some((f) => f.includes('node_modules')), 'dependency folders are not indexed');
+
+  assert.deepEqual(activeMention('hi @src/a', 9), { start: 3, query: 'src/a', end: 9 });
+  assert.equal(activeMention('hi @src/a b', 11), null);
+  assert.equal(activeMention('no mention here', 15), null);
+  assert.equal(filterMentionFiles(['src/api.js', 'src/auth.js', 'test/auth.test.js'], 'auth')[0], 'src/auth.js');
+});
+
+test('mentions: TUI turn attaches file contents and keeps the typed prompt as display text', async () => {
+  const { TuiApp } = await import('../src/ui/tui.js');
+  const dir = tempEnv('mentions-tui');
+  const ws = path.join(dir, 'ws');
+  fs.mkdirSync(path.join(ws, 'src'), { recursive: true });
+  fs.writeFileSync(path.join(ws, 'src', 'auth.js'), 'export const SECRET_HANDLER = true;\n');
+  let seenBody = null;
+  const mock = await startMock(async (req, res, body) => {
+    if (req.url !== '/v1/chat/completions') return sendJson(res, 404, {});
+    seenBody = body;
+    return sendSSE(res, textAnswer(['looks good']));
+  });
+  let app = null;
+  try {
+    const provider = { ...keyProvider(), baseUrl: mock.url, custom: true, defaultContext: 32000 };
+    const model = { id: 'mock-model', name: 'Mock', context: 32000, recommended: true, free: true, tools: true };
+    const catalog = { providers: [provider], byProvider: { mock: { configured: true, source: 'live', models: [model] } } };
+    addStoredCredential('mock', { key: 'one', label: 'One' });
+    app = new TuiApp({
+      parsed: { flags: {}, positionals: [] },
+      ui: {},
+      config: { model: 'auto', mode: 'auto', fallback: true, maxSteps: 2, temperature: 0.2, autoOrder: ['mock'], providers: {}, ui: {} },
+      cwd: ws,
+    });
+    app.flush = () => {};
+    app.cleanup = () => { app.disposed = true; clearTimeout(app._renderTimer); clearTimeout(app._toastTimer); };
+    app.state.catalog = catalog;
+    await app.startAgentTurn('explain @src/auth.js');
+    const userMsg = app.session.messages.find((m) => m.role === 'user');
+    assert.match(userMsg.content, /SECRET_HANDLER/);
+    assert.match(userMsg.content, /--- Attached file: src\/auth\.js ---/);
+    assert.equal(userMsg.displayText, 'explain @src/auth.js', 'transcript/replay show what the user typed');
+    const userItem = app.state.items.find((i) => i.type === 'user');
+    assert.equal(userItem.text, 'explain @src/auth.js');
+    assert.ok(app.state.items.some((i) => i.type === 'notice' && /Attached 1 file: src\/auth\.js/.test(i.text)), 'attachment notice shown');
+    assert.match(JSON.stringify(seenBody.messages), /SECRET_HANDLER/, 'model actually receives the file contents');
+  } finally {
+    app?.cleanup();
+    await mock.close();
+  }
+});

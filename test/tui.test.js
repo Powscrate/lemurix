@@ -332,7 +332,7 @@ test('render: slash command menu appears only for a bare slash query and selects
   assert.match(f.text, /\/help/);
   assert.match(f.text, /\/model/);
   // selected row follows slashIndex; selecting a command far down scrolls it into view
-  const stLast = baseState({ input: { value: '/', cursor: 1, history: [], historyIndex: -1, draft: '' }, slashIndex: 20 });
+  const stLast = baseState({ input: { value: '/', cursor: 1, history: [], historyIndex: -1, draft: '' }, slashIndex: 21 });
   assert.match(frameLines(stLast, { height: 44 }).text, /❯ \/quit/);
   const st2 = baseState({ input: { value: '/m', cursor: 2, history: [], historyIndex: -1, draft: '' }, slashIndex: 1 });
   const comp = computeComposer(st2, 90, createPainter(0), THEME, getGlyphs(st2.config));
@@ -660,11 +660,11 @@ test('render: approval overlay shows preview, warning, buttons and border', () =
 });
 
 test('render: help and sessions overlays render and scroll', () => {
-  const help = frameLines(baseState({ overlay: { type: 'help', scroll: 0 } }), { height: 32 });
+  const help = frameLines(baseState({ overlay: { type: 'help', scroll: 0 } }), { height: 36 });
   assert.match(help.text, /Help/);
   assert.match(help.text, /Keyboard/);
   assert.match(help.text, /Slash commands/);
-  const helpMid = frameLines(baseState({ overlay: { type: 'help', scroll: 26 } }), { height: 30 });
+  const helpMid = frameLines(baseState({ overlay: { type: 'help', scroll: 30 } }), { height: 30 });
   assert.match(helpMid.text, /Permission modes/);
   const helpBottom = frameLines(baseState({ overlay: { type: 'help', scroll: 9999 } }), { height: 28 });
   assert.match(helpBottom.text, /How Lemurix works/);
@@ -1142,9 +1142,9 @@ test('animation: orbit spinner cycles, shimmer sweeps without changing text, pul
 test('keyboard: parses Alt+1..3 for example prompts', async () => {
   const keys = [];
   const ks = new KeyStream({ onKey: (k) => keys.push(k), escDelayMs: 12 });
-  ks.feed('\x1b1\x1b2\x1b3');
+  ks.feed('\x1b1\x1b2\x1b3\x1bq');
   await delay(40);
-  assert.deepEqual(keys.map((k) => k.name), ['alt-1', 'alt-2', 'alt-3']);
+  assert.deepEqual(keys.map((k) => k.name), ['alt-1', 'alt-2', 'alt-3', 'alt-q']);
 });
 
 test('render: home shows example prompts for first-run users', () => {
@@ -1221,6 +1221,115 @@ test('ux: Enter on an empty composer retries the last failed prompt', async () =
     app.onKey({ name: 'enter' });
     await delay(30);
     assert.equal(retriedWith, 'do the thing');
+  } finally {
+    restore();
+  }
+});
+
+test('render: queue overlay lists queued prompts with management hints', () => {
+  const st = baseState({
+    running: true,
+    queued: ['first queued task', 'second queued task'],
+    overlay: { type: 'queue', index: 1 },
+  });
+  const f = frameLines(st, { height: 28 });
+  assert.match(f.text, /Queued messages/);
+  assert.match(f.text, /first queued task/);
+  assert.match(f.text, /second queued task/);
+  assert.match(f.text, /2\/2/);
+  assert.match(f.text, /Shift\+↑↓ reorder/);
+  assert.match(f.text, /run continues/);
+});
+
+test('ux: Alt+Q queue manager reorders, removes, edits and closes cleanly', () => {
+  const { app, restore } = isolatedTui({
+    stateOverrides: { running: true, queued: ['one', 'two', 'three'] },
+  });
+  try {
+    app.onKey({ name: 'alt-q' });
+    assert.equal(app.state.overlay?.type, 'queue');
+    assert.equal(app.state.overlay.index, 0);
+    // Esc closes the manager without touching the run or the queue.
+    app.onKey({ name: 'escape' });
+    assert.equal(app.state.overlay, null);
+    assert.equal(app.state.running, true);
+    assert.deepEqual(app.state.queued, ['one', 'two', 'three']);
+    // Reopen, move "one" down, then remove it, then edit the new selection.
+    app.onKey({ name: 'alt-q' });
+    app.onKey({ name: 'shift-down' });
+    assert.deepEqual(app.state.queued, ['two', 'one', 'three']);
+    assert.equal(app.state.overlay.index, 1);
+    app.onKey({ name: 'backspace' });
+    assert.deepEqual(app.state.queued, ['two', 'three']);
+    assert.equal(app.state.overlay.type, 'queue');
+    app.onKey({ name: 'enter' });
+    assert.equal(app.state.overlay, null);
+    assert.equal(app.state.input.value, 'three', 'selected message loads into the composer for editing');
+    assert.deepEqual(app.state.queued, ['two']);
+  } finally {
+    restore();
+  }
+});
+
+test('ux: Alt+Q with an empty queue shows a hint instead of an overlay', () => {
+  const { app, restore } = isolatedTui({ stateOverrides: { running: true, queued: [] } });
+  try {
+    app.onKey({ name: 'alt-q' });
+    assert.equal(app.state.overlay, null);
+    assert.match(app.state.toast?.text || '', /Queue is empty/);
+  } finally {
+    restore();
+  }
+});
+
+test('ux: model picker remembers tab and search within the session', async () => {
+  const { app, restore } = isolatedTui();
+  try {
+    app.refreshCatalogsForOverlay = async () => {};
+    app.openModelPicker();
+    assert.equal(app.state.overlay.type, 'model');
+    const initialTab = app.state.overlay.tab;
+    app.onKey({ name: 'tab' });
+    const afterTab = app.state.overlay.tab;
+    assert.notEqual(afterTab, initialTab);
+    app.onKey({ name: 'text', text: 'groq' });
+    assert.equal(app.state.overlay.query, 'groq');
+    app.state.overlay = null;
+    app.openModelPicker();
+    assert.equal(app.state.overlay.tab, afterTab, 'tab restored on reopen');
+    assert.equal(app.state.overlay.query, 'groq', 'search text restored on reopen');
+    // Clearing the search updates the memory too.
+    app.onKey({ name: 'ctrl-u' });
+    app.state.overlay = null;
+    app.openModelPicker();
+    assert.equal(app.state.overlay.query, '');
+    assert.equal(app.state.overlay.tab, afterTab);
+  } finally {
+    restore();
+  }
+});
+
+test('render: @ completion menu appears above the composer', () => {
+  const st = baseState({
+    input: { value: 'explain @src/a', cursor: 14, history: [], historyIndex: -1, draft: '' },
+    fileIndex: ['src/auth.js', 'src/api.js', 'README.md'],
+  });
+  const f = frameLines(st, { height: 32 });
+  assert.match(f.text, /Files/);
+  assert.match(f.text, /src\/auth\.js/);
+});
+
+test('ux: typing @ builds the file index and Tab completes the mention', () => {
+  const { app, tmp, restore } = isolatedTui();
+  try {
+    fs.mkdirSync(path.join(tmp, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(tmp, 'src', 'auth.js'), 'x');
+    fs.writeFileSync(path.join(tmp, 'README.md'), 'x');
+    app.onKey({ name: 'text', text: '@src/a' });
+    assert.ok(Array.isArray(app.state.fileIndex), 'file index built lazily');
+    app.onKey({ name: 'tab' });
+    assert.equal(app.state.input.value, '@src/auth.js ');
+    assert.equal(app.state.input.cursor, '@src/auth.js '.length);
   } finally {
     restore();
   }
