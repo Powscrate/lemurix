@@ -122,8 +122,8 @@ Click-free approval modal: **←/→** choose, **Enter** confirm, **1/2/3** quic
 | `Ctrl+P` / `Ctrl+N` | Prompt history from anywhere in the prompt (even when the prompt is empty or scrolled) |
 | `Home` / `End` | Jump to the top / latest of the transcript when the prompt is empty; otherwise move within the input line |
 | In model picker: `Ctrl+F` / `Ctrl+B` / `Ctrl+T` | Toggle free-only filter · toggle favorites-only filter · pin/unpin the selected model (`★`) |
-| `Ctrl+O` | Expand/collapse tool output and diffs — or start browser sign-in on the OpenRouter login screen |
-| `Ctrl+T` | Expand/collapse model reasoning |
+| `Ctrl+O` · click a tool block | Expand/collapse tool output — clicking a tool toggles only that tool, `Ctrl+O` toggles all (on the OpenRouter login screen it starts browser sign-in instead) |
+| `Ctrl+T` · click a thought block | Expand/collapse model reasoning — clicking a thought toggles only that thought, `Ctrl+T` toggles all |
 | `Ctrl+L` | Force a full redraw |
 | `Ctrl+U`, `Ctrl+W`, `Ctrl+A/E`, `Ctrl+K`, word keys | Standard line editing (also works in overlays) |
 
@@ -140,7 +140,7 @@ Bracketed paste is supported, including multi-line pastes into the composer. A r
 | `/limits` | Live OpenRouter usage + free daily request quota (with a warning when nearly/fully used) |
 | `/login [provider]` | Connect a provider inside the TUI (hidden input, live key validation, optional Account ID step) |
 | `/logout [provider] [key]` | Remove one stored key by id/label, or all keys for a provider (environment variables are not touched) |
-| `/keys [provider] [list\|use\|rm]` | List masked credentials, choose the active key, or remove one key |
+| `/keys [provider]` | Open the credentials overlay — masked keys grouped by provider: `u` make active · `x` remove · `a` add a key (also `/keys <provider> add\|use <id>\|rm <id>`) |
 | `/mode [ask\|auto\|plan]` | Change mode; no argument cycles |
 | `/new` (alias `/clear`) | Fresh session |
 | `/resume [id]` | Open the session picker for this folder, or resume by id/prefix |

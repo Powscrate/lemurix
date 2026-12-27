@@ -1509,28 +1509,145 @@ test('clipboard: native helper chain (win32 clip, xsel fallback, honest method)'
   assert.equal(res2.osc52, true);
 });
 
-test('ux: clicking the reasoning header toggles expansion; other clicks do not', () => {
+test('ux: clicking a thought block toggles only that block; clicks elsewhere do nothing', () => {
   const { app, restore } = isolatedTui();
   try {
     app.state.items = [
-      { type: 'user', text: 'ponder this', at: Date.now() },
-      { type: 'assistant', id: 'r1', text: 'the answer is 42', reasoning: 'deep secret reasoning\nsecond line', streaming: false, hasToolCalls: false },
+      { type: 'user', text: 'ponder this twice', at: Date.now() },
+      { type: 'assistant', id: 'r1', text: 'first answer', reasoning: 'secret one\nmore secret', streaming: false, hasToolCalls: false },
+      { type: 'assistant', id: 'r2', text: 'second answer', reasoning: 'secret eleven\nmore eleven', streaming: false, hasToolCalls: false },
     ];
-    const frame = renderFrame(app.state, { width: 100, height: 30, P: createPainter(3), now: Date.now() });
-    app._lastFrame = frame;
-    const lines = frame.split('\r\n').map((l) => stripAnsi(l));
-    const headRow = lines.findIndex((l) => l.includes('Thought process') || l.includes('Reasoning'));
-    assert.ok(headRow >= 0, 'reasoning header rendered in its collapsed state');
-    const ansRow = lines.findIndex((l) => l.includes('the answer is 42'));
-    assert.ok(ansRow >= 0, 'answer rendered');
-    assert.equal(app.state.showReasoning, false);
+    const render = () => {
+      const frame = renderFrame(app.state, { width: 100, height: 30, P: createPainter(3), now: Date.now() });
+      app._lastLines = frame.split('\r\n');
+      return frame.split('\r\n').map((l) => stripAnsi(l));
+    };
+    let lines = render();
+    const headRows = lines.map((l, i) => (l.includes('Thought process') ? i : -1)).filter((i) => i >= 0);
+    assert.equal(headRows.length, 2, 'both thought blocks start collapsed');
+    const ansRow = lines.findIndex((l) => l.includes('second answer'));
+    assert.ok(ansRow >= 0, 'answer text rendered');
+
+    // Coordinate-less legacy click: cannot be localized -> toggles nothing.
+    app.onKey({ name: 'mouse-click' });
+    assert.equal(app.state.items[1].expanded, undefined, 'coordinate-less click toggles nothing');
+    // Click on plain answer text: nothing.
     app.onKey({ name: 'mouse-click', x: 4, y: ansRow });
-    assert.equal(app.state.showReasoning, false, 'click on answer text does not toggle reasoning');
-    app.onKey({ name: 'mouse-click', x: 4, y: headRow });
-    assert.equal(app.state.showReasoning, true, 'click on the reasoning header expands it');
-    app.onKey({ name: 'mouse-click', x: 4, y: headRow });
-    assert.equal(app.state.showReasoning, false, 'second header click collapses it again');
+    assert.equal(app.state.items[2].expanded, undefined, 'click on answer text toggles nothing');
+
+    // Click the FIRST thought block: only it expands; global flag untouched.
+    app.onKey({ name: 'mouse-click', x: 4, y: headRows[0] });
+    assert.equal(app.state.items[1].expanded, true, 'first block expanded by its own click');
+    assert.equal(app.state.items[2].expanded, undefined, 'second block untouched');
+    assert.equal(app.state.showReasoning, false, 'global default unchanged by block clicks');
+    lines = render();
+    const joined = lines.join('\n');
+    assert.match(joined, /secret one/, 'first reasoning now visible');
+    assert.ok(!joined.includes('secret eleven'), 'second reasoning still collapsed');
+
+    // Click the second block's header in the new frame: expands it too.
+    const head2 = lines.findIndex((l) => l.includes('Thought process'));
+    assert.ok(head2 >= 0);
+    app.onKey({ name: 'mouse-click', x: 4, y: head2 });
+    assert.equal(app.state.items[2].expanded, true, 'second block expanded independently');
+    assert.equal(app.state.items[1].expanded, true, 'first block stays expanded');
+
+    // Clicking inside the expanded first block collapses only that one.
+    lines = render();
+    const rRow = lines.findIndex((l) => l.includes('Reasoning'));
+    assert.ok(rRow >= 0);
+    app.onKey({ name: 'mouse-click', x: 4, y: rRow });
+    assert.equal(app.state.items[1].expanded, false, 'clicking the expanded block collapses it');
+    assert.equal(app.state.items[2].expanded, true, 'second block still expanded');
+
+    // Ctrl+T remains the expand/collapse-all switch.
+    app.onKey({ name: 'ctrl-t' });
+    assert.equal(app.state.showReasoning, true);
+    assert.equal(app.state.items[1].expanded, true, 'Ctrl+T expands every block');
+    assert.equal(app.state.items[2].expanded, true);
   } finally {
+    restore();
+  }
+});
+
+test('ux: clicking a tool header toggles only that tool; Ctrl+O toggles all', () => {
+  const { app, restore } = isolatedTui();
+  try {
+    const tool = (id, summary, content) => ({
+      type: 'tool', id, callId: id, name: 'run_command', summary,
+      status: 'ok', meta: { kind: 'command', exitCode: 0 }, durationMs: 10, content, liveOutput: '',
+    });
+    app.state.items = [
+      tool('t1', '$ seq 1 3', 'alpha output 1\nalpha output 2'),
+      tool('t2', '$ seq 4 6', 'beta output 1\nbeta output 2'),
+    ];
+    const render = () => {
+      const frame = renderFrame(app.state, { width: 100, height: 30, P: createPainter(3), now: Date.now() });
+      app._lastLines = frame.split('\r\n');
+      return frame.split('\r\n').map((l) => stripAnsi(l));
+    };
+    let lines = render();
+    assert.match(lines.join('\n'), /click to expand/, 'collapsed tool header advertises the click affordance');
+    assert.ok(!lines.join('\n').includes('alpha output'), 'tool details hidden while collapsed');
+    const head1 = lines.findIndex((l) => l.includes('$ seq 1 3'));
+    assert.ok(head1 >= 0);
+    app.onKey({ name: 'mouse-click', x: 4, y: head1 });
+    assert.equal(app.state.items[0].expanded, true, 'clicked tool expanded');
+    assert.equal(app.state.items[1].expanded, undefined, 'other tool untouched');
+    lines = render();
+    assert.match(lines.join('\n'), /alpha output 1/, 'clicked tool output visible');
+    assert.ok(!lines.join('\n').includes('beta output'), 'other tool still collapsed');
+    // Ctrl+O flips the default and every tool at once.
+    app.onKey({ name: 'ctrl-o' });
+    assert.equal(app.state.verboseTools, true);
+    assert.equal(app.state.items[1].expanded, true, 'Ctrl+O expands all tools');
+    app.onKey({ name: 'ctrl-o' });
+    assert.equal(app.state.items[0].expanded, false, 'Ctrl+O again collapses all tools');
+    assert.equal(app.state.items[1].expanded, false);
+  } finally {
+    restore();
+  }
+});
+
+test('tui: /keys opens a credentials overlay with masked keys and key actions', async () => {
+  const { app, restore } = isolatedTui();
+  const prevEnv = process.env.GROQ_API_KEY;
+  process.env.GROQ_API_KEY = 'gsk-test-env-key-123456';
+  try {
+    const { addStoredCredential, listStoredCredentials } = await import('../src/auth.js');
+    addStoredCredential('groq', { key: 'gsk-stored-secret-abcdef', label: 'Main key' });
+    addStoredCredential('groq', { key: 'gsk-second-secret-xyz123', label: 'Backup key' });
+    await app.runSlash('/keys');
+    const ov = app.state.overlay;
+    assert.ok(ov && ov.type === 'keys', '/keys opens the credentials overlay');
+    const creds = ov.rows.filter((r) => r.kind === 'cred');
+    assert.equal(creds.length, 3, 'two stored + one env credential listed');
+    const frame = renderFrame(app.state, { width: 100, height: 30, P: createPainter(3), now: Date.now() });
+    const text = stripAnsi(frame);
+    assert.match(text, /Credentials & keys/);
+    assert.match(text, /Groq/);
+    assert.match(text, /active/);
+    assert.ok(!text.includes('gsk-stored-secret'), 'raw stored keys are never shown');
+    assert.ok(!text.includes('gsk-test-env'), 'raw env keys are never shown');
+
+    // x removes the selected stored key (first row).
+    app.onKey({ name: 'text', text: 'x' });
+    assert.equal(listStoredCredentials({ id: 'groq' }).length, 1, 'x removed the selected stored key');
+    assert.match(stripAnsi(renderFrame(app.state, { width: 100, height: 30, P: createPainter(3), now: Date.now() })), /Backup key/);
+
+    // Move to the env row; u explains env keys are shell-managed.
+    app.onKey({ name: 'down' });
+    assert.equal(app._selectedKeyRow()?.source, 'env', 'env credential selected');
+    app.onKey({ name: 'text', text: 'u' });
+    assert.equal(app.state.overlay?.type, 'keys', 'overlay stays open after env u attempt');
+
+    // a opens key entry for the selected row's provider.
+    app.onKey({ name: 'text', text: 'a' });
+    assert.equal(app.state.overlay?.type, 'login', 'a opens the login/key entry');
+    assert.equal(app.state.overlay?.provider?.id, 'groq');
+  } finally {
+    if (prevEnv === undefined) delete process.env.GROQ_API_KEY;
+    else process.env.GROQ_API_KEY = prevEnv;
     restore();
   }
 });

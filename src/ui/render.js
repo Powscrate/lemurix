@@ -262,7 +262,7 @@ function renderUserItem(item, W, P, theme, glyphs) {
   return out;
 }
 
-function renderAssistantItem(item, W, P, theme, glyphs, state, now) {
+function renderAssistantItem(item, W, P, theme, glyphs, state, now, sink) {
   const out = [];
   const streaming = Boolean(item.streaming);
   const spin = streaming ? P.fg(pulseFg(theme, now, theme.accent, theme.accentHi, motionOn(state)), spinnerGlyph(glyphs, now)) : P.fg(theme.accent, glyphs.brand);
@@ -284,19 +284,28 @@ function renderAssistantItem(item, W, P, theme, glyphs, state, now) {
 
   const reasoning = sanitizeTerminal(item.reasoning || '');
   if (reasoning) {
-    if (state.showReasoning) {
-      out.push(`  ${P.fg(theme.purple, glyphs.think)} ${P.fg(theme.purple, 'Reasoning', { bold: true })}`);
+    // Per-item expansion: item.expanded (set by clicking THIS block) wins
+    // over the global default, which Ctrl+T / /think flips for all blocks.
+    const expanded = item.expanded ?? state.showReasoning;
+    if (expanded) {
+      const from = out.length;
+      out.push(`  ${P.fg(theme.purple, glyphs.think)} ${P.fg(theme.purple, 'Reasoning', { bold: true })}${streaming ? '' : P.fg(theme.textFaint, ' · click to collapse')}`);
       let lines = wrapAnsi(P.fg(theme.textDim, reasoning.trim()), Math.max(10, W - 6));
       const cap = streaming ? 10 : 28;
       if (lines.length > cap) lines = lines.slice(-cap);
       for (const l of lines) out.push(`  ${P.fg(theme.border, glyphs.v)} ${l}`);
+      if (sink && !streaming) sink.reasoning = { from, to: out.length };
     } else if (streaming && !item.text) {
       const tail = reasoning.trim().split('\n').slice(-2);
       for (const l of tail) out.push(`  ${P.fg(theme.textFaint, truncate(l.trim(), Math.max(10, W - 4)))}`);
     } else if (!streaming) {
-      // Show thinking indicator with click-to-expand support
-      out.push(`  ${P.fg(theme.purple, glyphs.think)} ${P.fg(theme.textFaint, 'Thought process')}`);
+      // Collapsed thinking indicator — clicking these two rows expands
+      // only this block (see the span recorded for the TUI click routing).
+      const from = out.length;
+      const lineCount = reasoning.trim().split('\n').length;
+      out.push(`  ${P.fg(theme.purple, glyphs.think)} ${P.fg(theme.textFaint, 'Thought process')} ${P.fg(theme.textFaint, `· ${lineCount} line${lineCount === 1 ? '' : 's'}`)}`);
       out.push(`  ${P.fg(theme.textFaint, '· Click to expand ·')}`);
+      if (sink) sink.reasoning = { from, to: out.length };
     }
   }
 
@@ -324,7 +333,7 @@ function renderAssistantItem(item, W, P, theme, glyphs, state, now) {
   return out;
 }
 
-function renderToolItem(item, W, P, theme, glyphs, state, now) {
+function renderToolItem(item, W, P, theme, glyphs, state, now, sink) {
   const out = [];
   const running = item.status === 'running';
   const denied = item.status === 'denied';
@@ -364,10 +373,19 @@ function renderToolItem(item, W, P, theme, glyphs, state, now) {
   }
   const prefix = `  ${icon} ${P.fg(error ? theme.red : denied ? theme.yellow : theme.tool, name, { bold: true })}`;
   const prefixW = 4 + name.length;
-  const room = Math.max(8, W - prefixW - statusW - 3);
+  // Per-item expansion: item.expanded (clicking THIS tool) wins over the
+  // global Ctrl+O default. Error/denied tools always show their output.
+  const toggleable = !running && !error && !denied;
+  const verbose = item.expanded ?? state.verboseTools;
+  const toolContent = running
+    ? ''
+    : (meta0.kind === 'command' && item.liveOutput && !error && !denied ? item.liveOutput : sanitizeTerminal(item.content || ''));
+  const hasMore = toggleable && toolContent.trim().split('\n').length > 1;
+  const hint = hasMore && !verbose ? P.fg(theme.textFaint, ' · click to expand') : '';
+  const room = Math.max(8, W - prefixW - statusW - 3 - stringWidth(hint));
   const sumText = summary ? truncate(summary, room) : '';
-  const left = prefix + (sumText ? `  ${P.fg(running || error || denied ? theme.text : theme.textDim, sumText)}` : '');
-  const leftW = prefixW + (sumText ? 2 + stringWidth(sumText) : 0);
+  const left = prefix + (sumText ? `  ${P.fg(running || error || denied ? theme.text : theme.textDim, sumText)}` : '') + hint;
+  const leftW = prefixW + (sumText ? 2 + stringWidth(sumText) : 0) + stringWidth(hint);
   const gap = Math.max(1, W - leftW - statusW - 1);
   out.push(left + ' '.repeat(gap) + statusText);
 
@@ -378,16 +396,14 @@ function renderToolItem(item, W, P, theme, glyphs, state, now) {
     if (last) out.push('      ' + P.fg(theme.textFaint, truncate(last, Math.max(10, W - 8))));
   }
 
-  const expand = !running && (state.verboseTools || error || denied);
+  const expand = !running && (verbose || error || denied);
   if (expand) {
-    let content = '';
-    if (meta.kind === 'command' && item.liveOutput && !error && !denied) content = item.liveOutput;
-    else content = sanitizeTerminal(item.content || '');
+    const content = toolContent;
     let lines = content.split('\n').map((l) => l.replace(/\s+$/, ''));
     while (lines.length && lines[0] === '') lines.shift();
     while (lines.length && lines[lines.length - 1] === '') lines.pop();
     if (!lines.length) lines = [running ? '' : meta.kind === 'command' ? '(no output)' : '(no details)'];
-    const cap = state.verboseTools ? 26 : 10;
+    const cap = verbose ? 26 : 10;
     let omitted = 0;
     if (lines.length > cap) {
       omitted = lines.length - cap;
@@ -402,8 +418,9 @@ function renderToolItem(item, W, P, theme, glyphs, state, now) {
       const wrapped = wrapAnsi(P.fg(color, line), Math.max(10, W - 8));
       for (const row of wrapped) out.push('      ' + row);
     }
-    if (omitted) out.push('      ' + P.fg(theme.textFaint, `… ${omitted} more line${omitted === 1 ? '' : 's'} (Ctrl+O toggles full output)`));
+    if (omitted) out.push('      ' + P.fg(theme.textFaint, `… ${omitted} more line${omitted === 1 ? '' : 's'} ${toggleable ? '(click to collapse · Ctrl+O toggles all)' : '(Ctrl+O toggles full output)'}`));
   }
+  if (sink && toggleable) sink.tool = { from: 0, to: out.length };
   out.push('');
   return out;
 }
@@ -432,16 +449,25 @@ function renderNoticeItem(item, W, P, theme, glyphs) {
 
 export function renderTranscript(state, W, { P, theme, glyphs, now = Date.now() }) {
   const out = [];
-  // Absolute transcript-row index of each item's first row, so a mouse
-  // click can be hit-tested against reasoning headers (see tui routing).
+  // Absolute transcript-row spans of every clickable toggle block
+  // (reasoning blocks and tool outputs), so a mouse click can be routed
+  // to exactly the block under the cursor (see tui routing).
   const itemRows = [];
+  const toggleSpans = [];
   state._itemRows = itemRows;
-  for (const item of state.items || []) {
-    itemRows.push(out.length);
+  state._toggleSpans = toggleSpans;
+  const items = state.items || [];
+  for (let idx = 0; idx < items.length; idx++) {
+    const item = items[idx];
+    const base = out.length;
+    itemRows.push(base);
+    const sink = {};
     if (item.type === 'user') out.push(...renderUserItem(item, W, P, theme, glyphs));
-    else if (item.type === 'assistant') out.push(...renderAssistantItem(item, W, P, theme, glyphs, state, now));
-    else if (item.type === 'tool') out.push(...renderToolItem(item, W, P, theme, glyphs, state, now));
+    else if (item.type === 'assistant') out.push(...renderAssistantItem(item, W, P, theme, glyphs, state, now, sink));
+    else if (item.type === 'tool') out.push(...renderToolItem(item, W, P, theme, glyphs, state, now, sink));
     else if (item.type === 'notice') out.push(...renderNoticeItem(item, W, P, theme, glyphs));
+    if (sink.reasoning) toggleSpans.push({ index: idx, kind: 'reasoning', start: base + sink.reasoning.from, end: base + sink.reasoning.to });
+    if (sink.tool) toggleSpans.push({ index: idx, kind: 'tool', start: base + sink.tool.from, end: base + sink.tool.to });
   }
   if (state.compacting) {
     const elapsed = formatDuration(Math.max(0, now - (state.compacting.startedAt || now)));
@@ -1509,6 +1535,58 @@ export function buildHealthRows(state, health, { now = Date.now() } = {}) {
   return rows;
 }
 
+function renderKeysOverlay(state, overlay, { width, height, P, theme, glyphs }) {
+  const modalW = Math.max(48, Math.min(width - 4, 92));
+  const innerW = modalW - 4;
+  const rows = overlay.rows || [];
+  const visible = Math.max(3, height - 4);
+  const credIdx = [];
+  rows.forEach((r, i) => { if (r.kind === 'cred') credIdx.push(i); });
+  const selPos = Math.max(0, Math.min(Math.max(0, credIdx.length - 1), overlay.index || 0));
+  const selRow = credIdx[selPos] ?? -1;
+  let scroll = overlay.scroll || 0;
+  if (selRow >= 0) {
+    if (selRow < scroll) scroll = selRow;
+    else if (selRow >= scroll + visible) scroll = selRow - visible + 1;
+  }
+  const maxScroll = Math.max(0, rows.length - visible);
+  scroll = Math.max(0, Math.min(maxScroll, scroll));
+  overlay.scroll = scroll;
+
+  const fmt = (r, selected) => {
+    if (r.kind === 'summary') return '  ' + P.fg(theme.textDim, r.text);
+    if (r.kind === 'provider') {
+      return P.fg(theme.accent, r.name, { bold: true }) + (r.meta ? P.fg(theme.textFaint, ` · ${r.meta}`) : '');
+    }
+    if (r.kind === 'cred') {
+      const marker = selected ? P.fg(theme.accent, '▸ ') : '  ';
+      const dot = P.fg(r.active ? theme.green : theme.textDim, r.active ? '●' : '○');
+      const badge = r.active
+        ? P.fg(theme.green, 'active')
+        : r.source === 'env'
+          ? P.fg(theme.textFaint, `env ${r.envVar || ''}`.trim())
+          : P.fg(theme.textFaint, 'stored');
+      const cool = r.coolingUntil > Date.now()
+        ? P.fg(theme.yellow, ` · cooling until ${new Date(r.coolingUntil).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`)
+        : '';
+      const acct = r.accountId ? P.fg(theme.textFaint, ` · acct ${truncate(r.accountId, 18)}`) : '';
+      const label = P.style(truncate(r.label || r.id || 'key', 26), selected ? { fg: theme.text, bold: true } : { fg: theme.textDim });
+      return marker + dot + ' ' + label + '  ' + P.fg(theme.textFaint, r.maskedKey || '') + acct + '  ' + badge + cool;
+    }
+    return '';
+  };
+  const lines = credIdx.length
+    ? rows.slice(scroll, scroll + visible).map((r, k) => truncateAnsi(fmt(r, scroll + k === selRow), innerW))
+    : [
+        '  ' + P.fg(theme.text, 'No keys stored yet.', { bold: true }),
+        '  ' + P.fg(theme.textDim, 'Press ' + P.fg(theme.accent, 'a') + P.fg(theme.textDim, ' to add your first API key, or run /login <provider>.')),
+        '  ' + P.fg(theme.textFaint, 'Environment-variable keys are picked up automatically.'),
+      ];
+  const right = P.fg(theme.textFaint, credIdx.length ? `${selPos + 1}/${credIdx.length} keys` : '0 keys');
+  const hint = wrapAnsi(P.fg(theme.textFaint, '↑↓ move · u make active · x remove key · a add key · r refresh · Esc close'), innerW);
+  return boxModal({ width: modalW, title: 'Credentials & keys', rightText: right, lines: [...lines, ...hint], P, theme, glyphs, borderColor: theme.accent });
+}
+
 function renderHealthOverlay(state, overlay, { width, height, P, theme, glyphs }) {
   const modalW = Math.max(48, Math.min(width - 4, 92));
   const rows = overlay.rows || [];
@@ -1856,6 +1934,8 @@ export function renderOverlay(state, overlay, opts) {
       return renderHelpOverlay(state, overlay, opts);
     case 'health':
       return renderHealthOverlay(state, overlay, opts);
+    case 'keys':
+      return renderKeysOverlay(state, overlay, opts);
     case 'sessions':
       return renderSessionsOverlay(state, overlay, opts);
     case 'diff':
