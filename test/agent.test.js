@@ -388,8 +388,10 @@ test('agent: a cooling-down model is skipped on the next turn in favour of anoth
     const session = newSession({ cwd: ws });
     const permissions = new PermissionManager({ cwd: ws, mode: 'auto', extraRoots: [] });
     const first = await runAgent({ prompt: 'hi', session, store, config, permissions, workspace: ws });
-    assert.equal(first.ok, false);
-    assert.equal(first.finishReason, 'error');
+    // Auto mode now fails over to a fresh alternative model on the same
+    // provider within the same turn instead of surfacing the 429.
+    assert.equal(first.ok, true);
+    assert.equal(first.spec, 'mock/m2');
     assert.ok(session.modelCooldowns && session.modelCooldowns['mock/m1'] > Date.now(), 'failed model is put on cooldown');
     const second = await runAgent({ prompt: 'try again', session, store, config, permissions, workspace: ws });
     assert.equal(second.ok, true);

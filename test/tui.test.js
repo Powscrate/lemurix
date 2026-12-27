@@ -331,7 +331,7 @@ test('render: slash command menu appears only for a bare slash query and selects
   assert.match(f.text, /\/help/);
   assert.match(f.text, /\/model/);
   // selected row follows slashIndex; selecting a command far down scrolls it into view
-  const stLast = baseState({ input: { value: '/', cursor: 1, history: [], historyIndex: -1, draft: '' }, slashIndex: 19 });
+  const stLast = baseState({ input: { value: '/', cursor: 1, history: [], historyIndex: -1, draft: '' }, slashIndex: 20 });
   assert.match(frameLines(stLast, { height: 44 }).text, /❯ \/quit/);
   const st2 = baseState({ input: { value: '/m', cursor: 2, history: [], historyIndex: -1, draft: '' }, slashIndex: 1 });
   const comp = computeComposer(st2, 90, createPainter(0), THEME, getGlyphs(st2.config));

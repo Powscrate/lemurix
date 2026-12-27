@@ -432,7 +432,7 @@ export async function streamChat({
       if (Array.isArray(msg.tool_calls)) {
         for (const tc of msg.tool_calls) {
           const fn = tc.function || {};
-          const idx = [...state.toolCalls.keys()].length;
+          const idx = Number.isInteger(tc.index) ? tc.index : Math.max(-1, ...state.toolCalls.keys()) + 1;
           state.toolCalls.set(idx, {
             id: tc.id || `call_${crypto.randomBytes(4).toString('hex')}`,
             type: 'function',
@@ -469,10 +469,20 @@ export async function streamChat({
         state.sawData = true;
         if (typeof json.model === 'string' && json.model) state.resolvedModel = json.model;
         if (json.error) {
-          const status = Number(json.error.code);
-          const httpStatus = Number.isFinite(status) && status >= 400 && status < 600 ? status : json.error.type === 'rate_limit_exceeded' ? 429 : 502;
+          const rawStatus = Number(json.error.status ?? json.error.code);
+          const errorText = `${json.error.type || ''} ${json.error.code || ''}`.toLowerCase();
+          const httpStatus =
+            Number.isFinite(rawStatus) && rawStatus >= 400 && rawStatus < 600
+              ? rawStatus
+              : /rate.?limit|too many requests/.test(errorText)
+                ? 429
+                : /auth|unauthorized|forbidden/.test(errorText)
+                  ? 401
+                  : /invalid|bad request/.test(errorText)
+                    ? 400
+                    : 502;
           const perr = errorFromResponse({ status: httpStatus, bodyText: JSON.stringify(json), headers: res.headers, provider, model });
-          perr.retryable = true;
+          perr.retryable = httpStatus === 429 || httpStatus >= 500;
           throw perr;
         }
         const usage = usageFrom(json.usage) || usageFrom(json.x_groq?.usage) || usageFrom(json.choices?.[0]?.usage);

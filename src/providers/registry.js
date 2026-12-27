@@ -502,7 +502,10 @@ export function resolveBaseUrl(provider, credential = {}) {
   let url = String(provider.baseUrl || '').replace(/\/+$/, '');
   if (url.includes('{account_id}')) {
     const accountId = credential.accountId || process.env[provider.accountIdEnv || ''] || '';
-    url = url.replace(/\{account_id\}/g, encodeURIComponent(accountId || ''));
+    // Keep the placeholder when the account is missing. The client uses this
+    // as an explicit configuration error instead of silently calling a URL
+    // with an empty account segment.
+    if (accountId) url = url.replace(/\{account_id\}/g, encodeURIComponent(accountId));
   }
   return url;
 }

@@ -1,4 +1,5 @@
-import { resolveCandidates } from '../providers/router.js';
+import { resolveCandidates, candidateCredentialLabel } from '../providers/router.js';
+import { recordCredentialFailure, recordCredentialSuccess } from '../auth.js';
 import { getCatalog } from '../providers/catalog.js';
 import { streamChat } from '../providers/client.js';
 import { ProviderError, isAbort } from '../providers/errors.js';
@@ -84,8 +85,9 @@ function describeUnavailable(notes) {
   return 'No AI provider is configured yet. Connect a free provider with `lemurix login openrouter`, `lemurix login groq` or `lemurix login gemini` (or start Ollama locally) and try again.';
 }
 
-function moveFirst(list, spec) {
-  const idx = list.findIndex((c) => c.spec === spec);
+function moveFirst(list, spec, credentialId = null) {
+  let idx = list.findIndex((c) => c.spec === spec && (!credentialId || c.credential?.credentialId === credentialId));
+  if (idx < 0 && credentialId) idx = list.findIndex((c) => c.spec === spec);
   if (idx <= 0) return list;
   return [list[idx], ...list.slice(0, idx), ...list.slice(idx + 1)];
 }
@@ -110,22 +112,32 @@ function recordCooldown(session, candidate, err) {
   }
   // OpenRouter upstream 429s are per-model; give them a shorter cooldown.
   const upstream = /rate[- ]?limited upstream|temporarily rate-limit/i.test(err?.detail || err?.message || '');
-  session.modelCooldowns[candidate.spec] = now + (err.code === 'rate_limited' && upstream ? Math.min(ms, 3 * 60_000) : ms);
+  // With a key pool, a rate limit belongs to the key first: the next key for
+  // the same model should be tried before cooling the model for everybody.
+  const key = err.code === 'rate_limited' && candidate.rotationKey && candidate.rotationKey !== candidate.spec ? candidate.rotationKey : candidate.spec;
+  session.modelCooldowns[key] = now + (err.code === 'rate_limited' && upstream ? Math.min(ms, 3 * 60_000) : ms);
 }
 
-function clearCooldown(session, spec) {
-  if (session.modelCooldowns && spec) delete session.modelCooldowns[spec];
+function clearCooldown(session, spec, rotationKey = null) {
+  if (!session.modelCooldowns) return;
+  if (spec) delete session.modelCooldowns[spec];
+  if (rotationKey) delete session.modelCooldowns[rotationKey];
 }
 
-function isCooling(session, spec) {
+function isCooling(session, spec, rotationKey = null) {
+  const now = Date.now();
+  if (rotationKey && typeof session.modelCooldowns?.[rotationKey] === 'number' && session.modelCooldowns[rotationKey] > now) return true;
   const until = session.modelCooldowns?.[spec];
-  return typeof until === 'number' && until > Date.now();
+  return typeof until === 'number' && until > now;
 }
 
-function pickOrderedCandidates(baseCandidates, activeSpec, session) {
-  let pool = baseCandidates.filter((c) => c.spec === activeSpec || !isCooling(session, c.spec));
+function pickOrderedCandidates(baseCandidates, activeSpec, session, activeCredentialId = null) {
+  let pool = baseCandidates.filter((c) => {
+    const active = c.spec === activeSpec && (!activeCredentialId || c.credential?.credentialId === activeCredentialId);
+    return active || !isCooling(session, c.spec, c.rotationKey);
+  });
   if (!pool.length) pool = baseCandidates.slice();
-  return activeSpec ? moveFirst(pool, activeSpec) : pool;
+  return activeSpec ? moveFirst(pool, activeSpec, activeCredentialId) : pool;
 }
 
 /**
@@ -175,6 +187,7 @@ export async function runAgent({
 
   const turnUsage = emptyUsage();
   let activeSpec = null;
+  let activeCredentialId = null;
   let finishReason = 'complete';
   let completed = false;
   let lastError = null;
@@ -234,7 +247,7 @@ export async function runAgent({
       break;
     }
 
-    const ordered = pickOrderedCandidates(baseCandidates, activeSpec, session);
+    const ordered = pickOrderedCandidates(baseCandidates, activeSpec, session, activeCredentialId);
     let success = null;
     let stepFailed = null;
     let cancelled = false;
@@ -268,6 +281,10 @@ export async function runAgent({
         providerName: cand.providerName,
         model: cand.model,
         spec: cand.spec,
+        credentialId: cand.credential?.credentialId || null,
+        keyLabel: candidateCredentialLabel(cand) || null,
+        keyIndex: cand.credential?.keyIndex || null,
+        keyCount: cand.credential?.keyCount || 1,
         step,
         attempt: ci,
         isFallback: Boolean(isFallback),
@@ -289,6 +306,7 @@ export async function runAgent({
               streamedAny = true;
               emit({ type: 'text_delta', delta: ev.text, spec: cand.spec });
             } else if (ev.type === 'reasoning' && ev.text) {
+              streamedAny = true;
               emit({ type: 'reasoning_delta', delta: ev.text, spec: cand.spec });
             }
           },
@@ -309,13 +327,16 @@ export async function runAgent({
             : new ProviderError(err?.message || String(err), { provider: cand.provider.id, model: cand.model, code: 'internal_error', fallback: true });
         pe.durationMs = durationMs;
         recordCooldown(session, cand, pe);
-        recordModelFailure(cand.spec, pe);
+        const multipleKeys = (cand.credential?.keyCount || 1) > 1;
+        recordModelFailure(cand.spec, pe, { credentialId: multipleKeys ? cand.credential?.credentialId : null });
+        recordCredentialFailure(cand.provider, cand.credential, pe);
         const hasMore = ci < ordered.length - 1;
-        if (hasMore && pe.fallback !== false) {
+        if (hasMore && pe.fallback !== false && !streamedAny) {
           const next = ordered[ci + 1];
           emit({ type: 'request_reset', reason: pe.message });
           const cleanMsg = pe.message.endsWith('.') ? pe.message.slice(0, -1) : pe.message;
-          emit({ type: 'notice', level: 'warn', message: `${truncate(cleanMsg, 110)} — switching to ${next.spec}` });
+          const nextKey = candidateCredentialLabel(next);
+          emit({ type: 'notice', level: 'warn', message: `${truncate(cleanMsg, 110)} — switching to ${next.spec}${nextKey ? ` (${nextKey})` : ''}` });
           continue;
         }
         // Last candidate: retry transient errors once or twice if nothing streamed yet.
@@ -362,11 +383,14 @@ export async function runAgent({
 
     const { cand, res, apiMessages, started } = success;
     activeSpec = cand.spec;
-    clearCooldown(session, cand.spec);
+    activeCredentialId = cand.credential?.credentialId || null;
+    clearCooldown(session, cand.spec, cand.rotationKey);
     // Routers such as openrouter/free report which upstream model answered.
     const routedModel = res.resolvedModel && res.resolvedModel !== cand.model ? res.resolvedModel : null;
     const durationMs = Date.now() - started;
-    recordModelSuccess(cand.spec, { latencyMs: durationMs });
+    const multipleKeys = (cand.credential?.keyCount || 1) > 1;
+    recordCredentialSuccess(cand.provider, cand.credential);
+    recordModelSuccess(cand.spec, { latencyMs: durationMs, credentialId: multipleKeys ? cand.credential?.credentialId : null });
     const estimated = !res.usage;
     const promptTokens = res.usage?.promptTokens ?? estimateTokens(apiMessages) + estimateTokens(toolSchemas);
     const completionTokens =
@@ -392,6 +416,10 @@ export async function runAgent({
       usage,
       durationMs,
     };
+    if ((cand.credential?.keyCount || 1) > 1) {
+      assistantMsg.credentialId = cand.credential.credentialId;
+      assistantMsg.keyLabel = cand.credential.label || `Key ${cand.credential.keyIndex}`;
+    }
     if (res.reasoning) assistantMsg.reasoning = truncate(res.reasoning, 30_000);
     if (Array.isArray(res.reasoningDetails) && res.reasoningDetails.length) assistantMsg.reasoning_details = res.reasoningDetails;
     if (routedModel) assistantMsg.routedModel = routedModel;
@@ -407,6 +435,8 @@ export async function runAgent({
       spec: cand.spec,
       providerId: cand.provider.id,
       model: cand.model,
+      credentialId: cand.credential?.credentialId || null,
+      keyLabel: candidateCredentialLabel(cand) || null,
       usage,
       finishReason: res.finishReason,
       durationMs,
@@ -474,6 +504,9 @@ export async function runAgent({
         name,
         content: result.content,
         at: Date.now(),
+        ok: Boolean(result.ok),
+        isError: Boolean(result.isError),
+        denied: Boolean(result.denied),
         meta: { ...compactToolMeta(result.meta), durationMs: toolDuration },
       });
       store?.save(session);

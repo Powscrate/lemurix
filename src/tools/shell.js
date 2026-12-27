@@ -335,10 +335,11 @@ export async function runCommand(args, ctx) {
         windowsHide: true,
       });
     } catch (err) {
-      resolve({
-        output: `$ ${command}\nfailed to start: ${err.message}`,
-        meta: { kind: 'command', command, cwd: target.real, exitCode: null, failedToStart: true, durationMs: Date.now() - started, output: '' },
-      });
+        resolve({
+          output: `$ ${command}\nfailed to start: ${err.message}`,
+          isError: true,
+          meta: { kind: 'command', command, cwd: target.real, exitCode: null, failedToStart: true, durationMs: Date.now() - started, output: '' },
+        });
       return;
     }
 
@@ -381,7 +382,7 @@ export async function runCommand(args, ctx) {
       const durationMs = Date.now() - started;
       if (spawnError) {
         const out = `$ ${command}\nfailed to start: ${spawnError.message}`;
-        resolve({ output: out, meta: { kind: 'command', command, cwd: target.real, exitCode: null, failedToStart: true, durationMs, output: '' } });
+        resolve({ output: out, isError: true, meta: { kind: 'command', command, cwd: target.real, exitCode: null, failedToStart: true, durationMs, output: '' } });
         return;
       }
       const outDropped = droppedOut ? `\n… [${droppedOut} earlier stdout characters omitted]` : '';
@@ -397,7 +398,7 @@ export async function runCommand(args, ctx) {
       const output = `${header}\n${truncateForModel(combined)}`;
       resolve({
         output,
-        isError: timedOut || aborted || (exitCode !== 0) ? false : false,
+        isError: timedOut || aborted || exitCode !== 0,
         meta: {
           kind: 'command',
           command,

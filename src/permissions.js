@@ -87,6 +87,14 @@ export class PermissionManager {
     return path.dirname(real);
   }
 
+  _approvedRootFor(real, kind) {
+    return this.extraRoots.find((root) => {
+      const relative = path.relative(root, real);
+      const contained = relative === '' || (!relative.startsWith(`..${path.sep}`) && relative !== '..' && !path.isAbsolute(relative));
+      return contained && this.sessionAllowed.has(`outside-root-${kind}:${root}`);
+    }) || null;
+  }
+
   _approval(base) {
     return {
       decision: 'ask',
@@ -144,7 +152,13 @@ export class PermissionManager {
       }
       const target = this.resolve(args.path ?? '.');
       const key = `write:${target.real}`;
-      if (mode === 'ask' && this.sessionAllowed.has(key)) return { decision: 'allow' };
+      const approvedRoot = this._approvedRootFor(target.real, 'write');
+      // An outside-workspace approval also grants the underlying file key and
+      // later files under the approved root. Check both because adding the
+      // session root makes target.inside true on the next check.
+      if (mode === 'ask' && (this.sessionAllowed.has(key) || this.sessionAllowed.has(`outside-write:${target.real}`) || approvedRoot)) {
+        return { decision: 'allow' };
+      }
       const insideOrAllowed = target.inside || this.allowOutsideWorkspace;
       if (insideOrAllowed) {
         if (mode === 'auto') return { decision: 'allow' };
@@ -158,7 +172,7 @@ export class PermissionManager {
         });
       }
       const outsideKey = `outside-write:${target.real}`;
-      if (this.sessionAllowed.has(outsideKey)) return { decision: 'allow' };
+      if (this.sessionAllowed.has(outsideKey) || approvedRoot) return { decision: 'allow' };
       return this._approval({
         kind: 'outside',
         tool: name,
@@ -181,9 +195,12 @@ export class PermissionManager {
         return blocked('Plan mode is read-only, so shell commands are disabled. Use read_file, list_dir, glob or grep to explore, or switch modes (Shift+Tab).');
       }
       const target = this.resolve(args.cwd || '.');
-      const outside = !target.inside && !this.allowOutsideWorkspace;
+      const approvedRoot = this._approvedRootFor(target.real, 'cwd');
+      const outside = !target.inside && !this.allowOutsideWorkspace && !approvedRoot;
       const cmdKey = `cmd:${command}`;
-      if (this.sessionAllowed.has(cmdKey)) return { decision: 'allow' };
+      const outsideCmdKey = `outside-cwd:${target.real}`;
+      // Keep session approval effective after the approved root is added.
+      if (this.sessionAllowed.has(cmdKey) || this.sessionAllowed.has(outsideCmdKey)) return { decision: 'allow' };
 
       if (outside) {
         const outsideKey = `outside-cwd:${target.real}`;
@@ -223,7 +240,10 @@ export class PermissionManager {
     if (!req) return;
     if (req.sessionRoot && (req.kind === 'outside' || req.kind === 'outside-cwd')) {
       this.addRoot(req.sessionRoot);
-      // The new root covers the path; no separate key needed, but record the exact key too.
+      if (WRITE_TOOLS.has(req.tool)) this.sessionAllowed.add(`outside-root-write:${req.sessionRoot}`);
+      if (READ_TOOLS.has(req.tool)) this.sessionAllowed.add(`outside-root-read:${req.sessionRoot}`);
+      if (req.tool === 'run_command') this.sessionAllowed.add(`outside-root-cwd:${req.sessionRoot}`);
+      // The new root covers the path; the exact key is retained as well.
     }
     if (req.key) this.sessionAllowed.add(req.key);
   }

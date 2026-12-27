@@ -214,6 +214,7 @@ function renderAssistantItem(item, W, P, theme, glyphs, state, now) {
   // Show "requested → upstream" only when a router answered through a different model.
   const routed = item.routedModel && item.routedModel !== item.model && item.routedModel !== baseModelId ? sanitizeTerminal(item.routedModel) : '';
   let meta = baseModel + (routed ? ` → ${routed}` : '');
+  if (item.keyLabel) meta += ` · ${sanitizeTerminal(item.keyLabel)}`;
   if (!streaming && item.durationMs) meta += `${meta ? ' · ' : ''}${formatDuration(item.durationMs)}`;
   if (!streaming && item.usage) {
     const toks = item.usage.completionTokens || item.usage.totalTokens || 0;

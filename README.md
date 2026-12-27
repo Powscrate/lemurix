@@ -17,12 +17,13 @@ $ lemurix "add tests for the auth middleware and run them"
 ## Why Lemurix
 
 - **Free-first router with real failover.** The model picker lists free models first — **Free · top pick from each provider**, then **More free models** — before any plan-gated models. `auto` tries concrete free models (for OpenRouter, several concrete `:free` models before the generic `openrouter/free` router), skips models that recently failed using cross-session health + per-session cooldowns, and moves across providers on rate limits, auth errors, HTTP 402/403 plan restrictions, outages, missing models or unsupported features — even mid-conversation, between steps. Transient errors on the last remaining provider are retried.
+- **Multiple keys per provider, rotated automatically.** Store several keys for one provider (`lemurix login <provider>` again, `lemurix keys <provider> add`, or `/login` in the TUI) and Lemurix tries them in order: a rejected or rate-limited key is cooled down per-key and the next key is used before moving to another model or provider. The working/active key is remembered, `lemurix keys <provider> list|use|rm` and `/keys` manage the pool (always masked), `/logout <provider> [key]` removes one key or all of them, and `lemurix doctor` validates every stored key.
 - **Knows which free models are healthy and how much quota is left.** Every real request updates a local health cache (`~/.cache/lemurix/health.json`); the picker marks models as `rate-limited recently` / `failed recently` with a `!` marker, `lemurix doctor --deep` sends a tiny live chat probe per connected provider, and `lemurix limits` / `/limits` shows OpenRouter's live usage and free daily request quota.
 - **Favorites and free-only filtering.** Pin models with `Ctrl+T` in the picker (saved in `config.favorites`), toggle `Ctrl+F` free-only and `Ctrl+B` favorites-only, or run `lemurix models --free`.
 - **Browser sign-in for OpenRouter.** `lemurix login openrouter` uses OAuth PKCE with a temporary localhost callback (or prints a code for headless machines with `--oauth --headless`); no API key copy-paste needed. The TUI offers the same flow with `Ctrl+O` on the OpenRouter login screen.
 - **A real coding agent.** Seven tools cover reading, writing, exact edits, directory listing, globbing, grep and shell commands. It reads before editing, runs tests, iterates on failures and summarises what changed. `/retry` re-runs the last prompt after an error or cancellation.
 - **A TUI you will actually enjoy.** Truecolor night-forest theme with amber lemur-eye accents, a custom **LEMURIX** wordmark, git branch in the header, live Markdown with syntax-highlighted code blocks and tables, streaming reasoning, compact tool cards, a transcript scrollbar, reverse prompt search (`Ctrl+R`), prompt queueing while the agent works (with elapsed time in the footer), searchable model picker and saved sessions, scrollable approval diffs, provider setup inside the app and slash commands.
-- **Explicit permissions, safe defaults.** Three modes — **Plan**, **Ask**, **Auto**. Risky commands (`sudo`, `rm -r`, `git push --force`, `curl | sh`, publishes, …) always ask; catastrophic commands (`rm -rf /`, `mkfs`, disk overwrites, fork bombs, shutdown) are blocked outright. Files outside the workspace and credential-like files (`.env`, private keys, `auth.json`) need approval even in Auto mode.
+- **Explicit permissions, safe defaults.** Three modes — **Plan**, **Ask**, **Auto**. Risky commands (`sudo`, `rm -r`, `git push --force`, `curl | sh`, publishes, …) always ask; catastrophic commands (`rm -rf /`, `mkfs`, disk overwrites, fork bombs, shutdown) are blocked outright. Files outside the workspace and credential-like files (`.env`, private keys, `auth.json`) need approval even in Auto mode; approving an outside folder once covers later writes and working directories under it for the rest of the session.
 - **Multi-provider, one protocol.** Every provider speaks OpenAI-compatible Chat Completions, so one small client covers all of them. Live `/models` catalogs are refreshed and cached for 12 hours; OpenRouter's free, tool-capable list is fetched live.
 - **Zero runtime dependencies.** Plain Node.js ESM (20+). No build step, no SDK bloat, fast startup. Open source (MIT).
 - **Yours locally.** Keys live in `~/.config/lemurix/auth.json` (`0600`), sessions in `~/.local/share/lemurix/sessions`. Nothing is sent anywhere except the provider you choose.
@@ -54,7 +55,7 @@ lemurix login mistral       # supported; API usage needs a paid plan/credits (se
 lemurix limits              # OpenRouter live usage + free daily request quota
 ```
 
-`lemurix login` hides your key while you type (OpenRouter opens the browser instead), validates it against the provider, and stores it locally with `0600` permissions. For SSH/remote boxes: `lemurix login openrouter --oauth --headless` prints a URL and asks you to paste the authorization code. You can also skip stored keys and use environment variables (see [Providers](#providers)).
+`lemurix login` hides your key while you type (OpenRouter opens the browser instead), validates it against the provider, and stores it locally with `0600` permissions. Logging in again **adds** another key to that provider's pool instead of replacing the existing one — give it a `--label` to tell keys apart, and manage the pool with `lemurix keys <provider> [list|use|rm|add]` (keys are only ever shown masked). For SSH/remote boxes: `lemurix login openrouter --oauth --headless` prints a URL and asks you to paste the authorization code. You can also skip stored keys and use environment variables (see [Providers](#providers)).
 
 ## Providers (as of December 2026)
 
@@ -128,7 +129,8 @@ Bracketed paste is supported, including multi-line pastes into the composer. A r
 | `/retry` | Retry the last prompt after an error, rate limit or cancellation |
 | `/limits` | Live OpenRouter usage + free daily request quota (with a warning when nearly/fully used) |
 | `/login [provider]` | Connect a provider inside the TUI (hidden input, live key validation, optional Account ID step) |
-| `/logout [provider]` | Remove a stored key (environment variables are not touched) |
+| `/logout [provider] [key]` | Remove one stored key by id/label, or all keys for a provider (environment variables are not touched) |
+| `/keys [provider] [list\|use\|rm]` | List masked credentials, choose the active key, or remove one key |
 | `/mode [ask\|auto\|plan]` | Change mode; no argument cycles |
 | `/new` (alias `/clear`) | Fresh session |
 | `/resume [id]` | Open the session picker for this folder, or resume by id/prefix |
@@ -199,12 +201,13 @@ lemurix -m mistral/mistral-small-latest "review my error handling"
 | `lemurix "prompt..."` / `lemurix run [...]` | One-shot answer with tools (`--json` for NDJSON) |
 | `lemurix models [--free] [--all] [--provider id] [--limit n] [--refresh] [--json]` | Model listing; `--free` shows only genuinely free/local models; live-refreshes catalogs; `--limit 0` shows everything |
 | `lemurix providers [--refresh] [--json]` | Provider states, credential sources, free notes, signup links |
-| `lemurix login [provider] [--key key] [--oauth] [--headless] [--account-id id] [--skip-validate]` | Connect a provider; OpenRouter supports browser OAuth (or `--headless` code paste); interactive picker when run in a TTY with no argument |
-| `lemurix logout <provider>` | Remove a stored key |
+| `lemurix login [provider] [--key key] [--label name] [--oauth] [--headless] [--account-id id] [--skip-validate]` | Connect a provider or add another key to its pool; OpenRouter supports browser OAuth (or `--headless` code paste); interactive picker when run in a TTY with no argument |
+| `lemurix keys <provider> [list\|use\|rm\|add]` | List masked credentials for a provider, choose the active key (`use <id-or-label>`), remove one key (`rm <id-or-label>`), or add one (`add --key …`) |
+| `lemurix logout <provider> [key]` | Remove one stored key by id/label, or all stored keys for the provider |
 | `lemurix config [list\|get <key>\|set <key> <value>\|path]` | Inspect or change configuration (including `favorites`, e.g. `lemurix config set favorites "openrouter/z-ai/glm-5.3:free,groq/openai/gpt-oss-120b"`) |
 | `lemurix sessions [list\|show <id>\|rm <id>] [--here] [--json]` | Manage saved sessions |
-| `lemurix doctor [--deep] [--json]` | Check Node, folders, permissions, shell/git/PATH and every provider/key; `--deep` sends a tiny live chat probe per connected provider and updates the health cache |
-| `lemurix limits [--json]` | Live OpenRouter usage, spending limit and free daily request quota (`/api/v1/key`) |
+| `lemurix doctor [--deep] [--json]` | Check Node, folders, permissions, shell/git/PATH and every provider — validating **every** stored/environment key (masked labels only); `--deep` sends a tiny live chat probe per connected provider and updates the health cache |
+| `lemurix limits [--json]` | Live OpenRouter usage, spending limit and free daily request quota (`/api/v1/key`) — checked per stored key when several are saved |
 | `lemurix resume [id]` | Open the TUI with a session (latest in this folder if omitted) |
 | `lemurix help` / `lemurix --version` | Help / version |
 
@@ -220,13 +223,13 @@ Common options: `-m, --model <spec>`, `--mode <ask|auto|plan>`, `--auto`, `--ask
 }
 ```
 
-- **`auto`** builds a chain from `autoOrder` (custom providers not listed are appended) and skips anything not connected. For **OpenRouter** it tries up to four concrete free models first (recommended/top-ranked first), then the generic `openrouter/free` router as that provider's safety net — so one upstream rate-limited `:free` model no longer forces the router. For other providers it takes the recommended model (locally best-looking coding model for Ollama/LM Studio; otherwise the first curated/live recommended model). It tries candidates in order until one succeeds; the successful model stays first for the next step of the same turn.
+- **`auto`** builds a chain from `autoOrder` (custom providers not listed are appended) and skips anything not connected. For **OpenRouter** it tries up to four concrete free models first (recommended/top-ranked first), then the generic `openrouter/free` router as that provider's safety net — so one upstream rate-limited `:free` model no longer forces the router. For other providers it takes the recommended model (locally best-looking coding model for Ollama/LM Studio; otherwise the first curated/live recommended model) plus one fresh alternative model on the same provider before moving on, so a single rate-limited model does not force a provider switch. It tries candidates in order until one succeeds; the successful model stays first for the next step of the same turn. Each candidate is also expanded per usable key, so a bad key rotates to the provider's next key before failover moves on; per-key cooldowns are stored in `auth.json` alongside each key.
 - **Session cooldowns + global health:** models that fail with a model-specific error — upstream/account 429 (3–5 minutes), `tier_not_allowed`, `model_not_found` or unsupported tools (24 hours) — are skipped by the auto chain on later turns. Cooldowns live both in the session and in a shared `~/.cache/lemurix/health.json` cache (updated by real requests and `lemurix doctor --deep`), so a free model that just failed upstream is skipped in every session and marked with `!` in the picker. If cooldowns would leave no candidates, auto ignores them rather than dead-ending. An explicit `provider/model` is always tried first even if it is cooling down. Because a cooling OpenRouter is skipped in favour of other providers, `auto` moves quickly to Groq/Gemini/etc. when OpenRouter's free daily cap is exhausted.
-- **Quotas & limits:** `lemurix limits` (or `/limits` in the TUI) reads OpenRouter's live `/key` endpoint and shows spend, spending cap and the **free model daily request counter** (`used / limit / remaining`), with a warning when the cap is reached or nearly reached. OpenRouter's upstream 429 detail (e.g. `temporarily rate-limited upstream`) is surfaced verbatim in notices and used to apply the shorter 3-minute cooldown.
+- **Quotas & limits:** `lemurix limits` (or `/limits` in the TUI) reads OpenRouter's live `/key` endpoint and shows spend, spending cap and the **free model daily request counter** (`used / limit / remaining`) for every stored OpenRouter key, with a warning when a cap is reached or nearly reached. OpenRouter's upstream 429 detail (e.g. `temporarily rate-limited upstream`) is surfaced verbatim in notices and used to apply the shorter 3-minute cooldown.
 - **Explicit `provider/model`** starts with that model, then (unless `"fallback": false` or `--no-fallback`) continues through the auto chain — for OpenRouter that includes other fresh free models and the router, then other providers. If the explicit provider isn't connected, Lemurix tells you and falls back if it can; with fallback disabled it returns an actionable error (`lemurix login …`).
 - **Routed models are visible:** when a router answers through another upstream model (e.g. `openrouter/free → nvidia/nemotron-3.5-lightning:free`), the response header and stored message show the actual model that answered.
 - **Retries:** when no other candidate remains, HTTP 429 / 5xx errors are retried up to two times (honouring small `Retry-After` values) if nothing has streamed yet.
-- **Streaming fallbacks:** if a provider fails mid-stream, partial text is discarded, the next provider is tried and the UI is reset cleanly.
+- **Streaming fallbacks:** if a provider fails *before* producing any output, the next candidate (next key, model or provider) is tried transparently. If a stream breaks after partial text/reasoning was already shown, Lemurix does **not** silently restart that reply elsewhere (which would duplicate output): the partial response is kept, marked as interrupted, and you can `/retry` the last prompt.
 - **Compatibility:** requests start with `stream_options: {include_usage: true}` and `temperature`; if a provider rejects either field with HTTP 400, Lemurix automatically retries without it. Non-streaming JSON responses and legacy `function_call` payloads are also handled. Token usage is estimated when providers omit it.
 - **Context trimming:** per-candidate context limits come from live model metadata. Before sending, older tool outputs are shortened and, if still needed, the oldest message groups are dropped without ever orphaning a tool result. Use `/compact` for a summarised reset that keeps long-term context.
 - **Reasoning models:** reasoning text from `reasoning`, `reasoning_content`, `reasoning_details` and `thinking` deltas is captured and displayed (Ctrl+T expands it). OpenRouter `reasoning_details` are echoed back on tool continuations.
@@ -240,7 +243,7 @@ Everything lives under XDG paths (override with `LEMURIX_CONFIG_DIR`, `LEMURIX_D
 | Path | Purpose |
 | --- | --- |
 | `~/.config/lemurix/config.json` | Settings (created with `0600`) |
-| `~/.config/lemurix/auth.json` | Stored provider keys (`0600`, folder `0700`) |
+| `~/.config/lemurix/auth.json` | Stored provider keys — multiple per provider, with labels, the active key and per-key cooldowns (`0600`, folder `0700`) |
 | `~/.cache/lemurix/models.json` | Model catalog cache (refreshed after 12 hours or on `--refresh` / `Ctrl+R`) |
 | `~/.cache/lemurix/health.json` | Cross-session model health: last success/failure, latency, short cooldowns |
 | `~/.local/share/lemurix/sessions/<id>.json` | Session transcripts, summaries and usage |
@@ -288,12 +291,12 @@ Model spec format is always `provider/model-id` at the **first** slash; model ID
 ## Development
 
 ```bash
-node --test test/*.test.js     # 88 unit/integration tests (no network, no keys)
+node --test test/*.test.js     # 111 unit/integration tests (no network, no keys)
 npm run check                  # syntax-check every JS file
 node bin/lemurix.js --help
 ```
 
-Tests use local mock OpenAI-compatible servers to exercise real HTTP streaming, fragmented tool calls, retries, failover, approvals, cancellation, context trimming, tools, CLI parsing, keyboard parsing, model health, OpenRouter OAuth/limits, `doctor --deep`, rendered TUI frames, legacy-folder migration, legacy `FUSE.md` reading and the `models --free` / `limits --json` CLI paths. No test needs an API key or touches your real config.
+Tests use local mock OpenAI-compatible servers to exercise real HTTP streaming, fragmented tool calls, retries, failover, approvals, cancellation, context trimming, tools, CLI parsing, keyboard parsing, model health, OpenRouter OAuth/limits, `doctor --deep`, rendered TUI frames, legacy-folder migration, legacy `FUSE.md` reading, the `models --free` / `limits --json` CLI paths, multi-key storage/migration/masking and credential rotation, shell error propagation, outside-folder session approvals and interrupted-stream handling. No test needs an API key or touches your real config.
 
 ```
 bin/lemurix.js           CLI entry point

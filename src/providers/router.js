@@ -1,4 +1,4 @@
-import { getCredential } from '../auth.js';
+import { getCredential, getCredentials, credentialUsable } from '../auth.js';
 import { getCatalog } from './catalog.js';
 import { modelSupportsTools, pickBestLocalModel } from './registry.js';
 import { parseModelSpec } from '../util/misc.js';
@@ -8,58 +8,102 @@ import { parseModelSpec } from '../util/misc.js';
 const OPENROUTER_AUTO_CONCRETE = 4;
 
 function missingReason(provider, credential) {
-  if (!provider.requiresKey) return null;
-  if (!credential.key) return `no API key (run \`lemurix login ${provider.id}\`)`;
-  if (provider.needsAccountId && !credential.accountId) return `missing Account ID (run \`lemurix login ${provider.id}\`)`;
+  if (provider.requiresKey && !credential?.key) return `no API key (run \`lemurix login ${provider.id}\`)`;
+  if (provider.needsAccountId && !credential?.accountId) return `missing Account ID (run \`lemurix login ${provider.id}\`)`;
   return null;
+}
+
+function credentialId(credential) {
+  return credential?.credentialId || credential?.keyId || (credential?.envVar ? `env:${credential.envVar}` : 'default');
+}
+
+/** A model spec stays stable; only multi-key providers get a key-specific cooldown key. */
+export function credentialCooldownKey(spec, credential) {
+  const id = credentialId(credential);
+  return (credential?.keyCount || 1) > 1 && id !== 'default' ? `${spec}::${id}` : spec;
 }
 
 /**
  * Resolve the ordered list of provider/model candidates for a request.
  *
  * - Explicit models come first (never skipped by cooldowns).
+ * - Every usable key for a provider/model is a candidate. This lets a rate
+ *   limit or rejected key rotate to another key before changing providers.
  * - The auto chain prefers concrete free models; for OpenRouter it tries
- *   several concrete free models before `openrouter/free`, so one upstream
- *   rate-limit does not force the generic router or another provider.
+ *   several concrete free models before `openrouter/free`.
  * - `avoid` is an optional { spec: untilTimestamp } map (session cooldowns).
- *   Recently failed candidates are skipped in the auto chain; if cooldowns
- *   would leave no candidates at all, they are ignored rather than dead-ending.
+ *   Key-specific entries use `provider/model::credential-id`.
  *
  * Returns { candidates, notes, explicit } where candidates are
- * { provider, model, modelMeta, credential, spec, providerName }.
+ * { provider, model, modelMeta, credential, spec, providerName, rotationKey }.
+ * `spec` intentionally remains provider/model for saved sessions and health UI.
  */
 export async function resolveCandidates(config, { spec, allowFallback = config.fallback !== false, catalog = null, refresh = false, signal, avoid = null } = {}) {
   const cat = catalog || (await getCatalog(config, { refresh, signal }));
   const requested = spec || config.model || 'auto';
   const parsed = parseModelSpec(requested);
   const now = Date.now();
+  const pools = new Map();
 
-  const isAvoided = (specKey, useAvoid) => {
+  const poolFor = (provider) => {
+    if (!pools.has(provider.id)) pools.set(provider.id, getCredentials(provider));
+    return pools.get(provider.id);
+  };
+  const usableFor = (provider) => poolFor(provider).filter((credential) => credentialUsable(provider, credential));
+
+  const isAvoided = (specKey, useAvoid, credential = null) => {
+    // Auth/rate-limit cooldowns belong to the credential and remain effective
+    // even when this is an explicit model request.
+    if (credential && typeof credential.cooldownUntil === 'number' && credential.cooldownUntil > now) return true;
     if (!useAvoid || !avoid) return false;
-    const value = typeof avoid.get === 'function' ? avoid.get(specKey) : avoid[specKey];
-    return typeof value === 'number' && value > now;
+    const keys = [];
+    if (credential) {
+      const rotationKey = credentialCooldownKey(specKey, credential);
+      if (rotationKey !== specKey) keys.push(rotationKey);
+    }
+    keys.push(specKey);
+    for (const key of keys) {
+      const value = typeof avoid.get === 'function' ? avoid.get(key) : avoid[key];
+      if (typeof value === 'number' && value > now) return true;
+    }
+    return false;
   };
 
-  function build(useAvoid) {
+  function build(useAvoid, checkCredentialAvoid = true) {
     const candidates = [];
     const notes = [];
     const seen = new Set();
 
-    function add(provider, modelId, meta = null) {
-      const key = `${provider.id}/${modelId}`;
-      if (seen.has(key)) return false;
-      seen.add(key);
+    function add(provider, modelId, meta = null, { credentials = null, respectAvoid = useAvoid, respectCredentialAvoid = checkCredentialAvoid } = {}) {
+      const pool = credentials || usableFor(provider);
+      const spec = `${provider.id}/${modelId}`;
       const res = cat.byProvider[provider.id];
       const modelMeta = meta || res?.models.find((m) => m.id === modelId) || null;
-      candidates.push({
-        provider,
-        model: modelId,
-        modelMeta,
-        credential: getCredential(provider),
-        spec: key,
-        providerName: provider.name || provider.id,
-      });
-      return true;
+      let added = false;
+      for (const credential of pool) {
+        if (!credentialUsable(provider, credential)) continue;
+        if ((respectAvoid || respectCredentialAvoid) && isAvoided(spec, respectAvoid, credential)) continue;
+        const id = credentialId(credential);
+        const dedupeKey = `${spec}::${id}`;
+        if (seen.has(dedupeKey)) continue;
+        seen.add(dedupeKey);
+        candidates.push({
+          provider,
+          model: modelId,
+          modelMeta,
+          credential,
+          spec,
+          rotationKey: credentialCooldownKey(spec, credential),
+          providerName: provider.name || provider.id,
+        });
+        added = true;
+      }
+      return added;
+    }
+
+    function noteUnconfigured(provider) {
+      const reason = missingReason(provider, getCredential(provider)) || `no usable API key (run \`lemurix login ${provider.id}\`)`;
+      notes.push({ type: 'unconfigured', providerId: provider.id, reason });
     }
 
     // 1) Explicit model request (always tried, even if it recently failed).
@@ -69,17 +113,17 @@ export async function resolveCandidates(config, { spec, allowFallback = config.f
         if (!provider) {
           notes.push({ type: 'unknown_provider', providerId: parsed.provider });
         } else {
-          const cred = getCredential(provider);
-          const miss = missingReason(provider, cred);
-          if (miss) {
-            notes.push({ type: 'unconfigured', providerId: provider.id, reason: miss });
+          const pool = usableFor(provider);
+          if (!pool.length) {
+            noteUnconfigured(provider);
           } else {
             const res = cat.byProvider[provider.id];
             const meta = res?.models.find((m) => m.id === parsed.model) || null;
             if (meta && !modelSupportsTools(provider, meta)) {
               notes.push({ type: 'tools_unsupported', spec: `${provider.id}/${parsed.model}` });
             } else {
-              add(provider, parsed.model, meta);
+              // Explicit requests always get every key, even when cooling down.
+              add(provider, parsed.model, meta, { credentials: pool, respectAvoid: false });
             }
           }
         }
@@ -93,12 +137,12 @@ export async function resolveCandidates(config, { spec, allowFallback = config.f
             notes.push({ type: 'tools_unsupported', spec: `${provider.id}/${parsed.model}` });
             continue;
           }
-          const miss = missingReason(provider, getCredential(provider));
-          if (miss) {
-            notes.push({ type: 'unconfigured', providerId: provider.id, reason: miss });
-          } else {
-            add(provider, parsed.model, meta);
+          const pool = usableFor(provider);
+          if (!pool.length) {
+            noteUnconfigured(provider);
+            continue;
           }
+          add(provider, parsed.model, meta, { credentials: pool, respectAvoid: false });
         }
         if (!candidates.length && !notes.some((n) => n.type === 'unconfigured')) notes.push({ type: 'unknown_model', model: parsed.model });
       }
@@ -116,37 +160,44 @@ export async function resolveCandidates(config, { spec, allowFallback = config.f
         if (!provider || provider.invalid) continue;
         const res = cat.byProvider[id];
         if (!res) continue;
-        const cred = getCredential(provider);
-        if (missingReason(provider, cred)) continue;
+        const pool = usableFor(provider);
+        if (!pool.length) continue;
         const models = (res.models || []).filter((m) => modelSupportsTools(provider, m));
         if (!models.length) continue;
+        const hasFreshCredential = (model) => pool.some((credential) => !isAvoided(`${provider.id}/${model.id}`, useAvoid, credential));
 
         if (provider.dynamic === 'openrouter-free' || provider.dynamic === 'kilo-free') {
-          // Free gateways: concrete free models first (recommended/top-ranked
-          // first), then the generic free router as the provider's safety net.
+          // Free gateways: concrete free models first, then the generic free
+          // router as the provider's safety net. Select models with at least
+          // one fresh key rather than letting one busy key hide other models.
           const concrete = models.filter((m) => m.free === true && !/router$|\/free$/.test(m.id));
           const ranked = [...concrete.filter((m) => m.recommended), ...concrete.filter((m) => !m.recommended)];
-          const fresh = ranked.filter((m) => !isAvoided(`${provider.id}/${m.id}`, useAvoid));
+          const fresh = ranked.filter(hasFreshCredential);
           const picks = fresh.slice(0, OPENROUTER_AUTO_CONCRETE);
-          for (const m of picks) add(provider, m.id, m);
-          const router = models.find((m) => m.id === 'openrouter/free');
-          // The router is the last OpenRouter candidate, skipped while it is
-          // cooling down so auto can move on to other providers. If every
-          // candidate ends up cooling down, resolveCandidates falls back to
-          // build(false) at the end, so auto never dead-ends.
-          if (router && !isAvoided(`${provider.id}/${router.id}`, useAvoid)) add(provider, router.id, router);
+          for (const m of picks) add(provider, m.id, m, { credentials: pool });
+          const router = models.find((m) => m.id === `${provider.id}/free`);
+          if (router && hasFreshCredential(router)) add(provider, router.id, router, { credentials: pool });
           continue;
         }
 
-        // Other providers: one model per provider (recommended first).
+        // Other providers: one model per provider (recommended first), with
+        // all fresh keys for that model as rotation candidates.
         if (candidates.some((c) => c.provider.id === provider.id)) continue;
         let pick = provider.local ? models.find((m) => m.recommended) || pickBestLocalModel(models) || models[0] : models.find((m) => m.recommended) || models[0];
-        if (pick && isAvoided(`${provider.id}/${pick.id}`, useAvoid)) {
-          const alt = models.find((m) => !isAvoided(`${provider.id}/${m.id}`, useAvoid));
+        if (pick && !hasFreshCredential(pick)) {
+          const alt = models.find(hasFreshCredential);
           if (alt) pick = alt;
           else continue;
         }
-        if (pick) add(provider, pick.id, pick);
+        if (pick) {
+          add(provider, pick.id, pick, { credentials: pool });
+          // Auto mode gets one same-provider alternative before the next
+          // provider. Explicit-model fallback keeps its established ordering.
+          if (parsed.model === 'auto') {
+            const alternative = models.find((model) => model.id !== pick.id && hasFreshCredential(model));
+            if (alternative) add(provider, alternative.id, alternative, { credentials: pool });
+          }
+        }
       }
     }
 
@@ -161,4 +212,11 @@ export async function resolveCandidates(config, { spec, allowFallback = config.f
 /** Compact one-line description for status bars and logs. */
 export function candidateLabel(c) {
   return c?.spec || 'no model';
+}
+
+/** Display a key label without ever including the secret itself. */
+export function candidateCredentialLabel(c) {
+  const count = c?.credential?.keyCount || 1;
+  if (count <= 1) return '';
+  return c?.credential?.label || `key ${c?.credential?.keyIndex || 1}`;
 }

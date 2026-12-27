@@ -205,9 +205,11 @@ export async function fetchOvhFreeToolModels({ signal } = {}) {
   return (Array.isArray(modelsJson?.data) ? modelsJson.data : [])
     .filter((m) => {
       const c = byNorm.get(norm(m.id));
-      const price = Number(m.pricing?.prompt) || 0;
-      const outPrice = Number(m.pricing?.completion) || 0;
-      return price === 0 && outPrice === 0 && c?.metadata?.model_specs?.capabilities?.function_calling === true && isChatModelId(String(m.id), m.name || '');
+      const price = Number(m.pricing?.prompt);
+      const outPrice = Number(m.pricing?.completion);
+      // Missing pricing must not be treated as free: only explicit zero prices
+      // qualify for the free catalog.
+      return Number.isFinite(price) && Number.isFinite(outPrice) && price === 0 && outPrice === 0 && c?.metadata?.model_specs?.capabilities?.function_calling === true && isChatModelId(String(m.id), m.name || '');
     })
     .map((m) => ({
       id: String(m.id),

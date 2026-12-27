@@ -143,6 +143,7 @@ export async function cmdRun(parsed, ui) {
     throw new CliError(`Invalid --mode "${flags.mode}". Use: ask, auto, plan.`, 2);
   }
   const mode = effectiveMode(config, { mode: flags.mode && flags.mode !== true ? String(flags.mode) : undefined, auto: flags.auto, ask: flags.ask, plan: flags.plan });
+  if (!MODES.includes(mode)) throw new CliError(`Invalid mode "${mode}" in config. Use: ask, auto, plan.`, 2);
   const cwd = resolveWorkspace(flags.cwd);
 
   let prompt = parsed.positionals.join(' ').trim();

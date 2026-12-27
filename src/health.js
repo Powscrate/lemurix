@@ -70,20 +70,34 @@ function saveHealth(health) {
 }
 
 /** Record a successful response for a model spec ("provider/model"). */
-export function recordModelSuccess(spec, { latencyMs = null, now = Date.now() } = {}) {
+export function recordModelSuccess(spec, { latencyMs = null, now = Date.now(), credentialId = null } = {}) {
   if (!spec) return;
   const health = loadHealth();
   const prev = health.models[spec] || {};
-  health.models[spec] = {
+  const next = {
     ...prev,
     ok: true,
     lastOkAt: now,
-    lastErrorCode: null,
-    lastError: null,
-    cooldownUntil: 0,
     lastLatencyMs: Number.isFinite(latencyMs) ? Math.round(latencyMs) : prev.lastLatencyMs || null,
     okCount: (prev.okCount || 0) + 1,
   };
+  if (credentialId && prev.credentialCooldowns && typeof prev.credentialCooldowns === 'object') {
+    next.credentialCooldowns = { ...prev.credentialCooldowns };
+    delete next.credentialCooldowns[credentialId];
+    if (!Object.keys(next.credentialCooldowns).length) delete next.credentialCooldowns;
+  }
+  // A key-specific rate limit must not be cleared for every other key. Other
+  // model-level errors are cleared by any successful response.
+  if (credentialId && prev.lastErrorCode === 'rate_limited' && prev.cooldownUntil > now) {
+    next.cooldownUntil = prev.cooldownUntil;
+    next.lastErrorCode = prev.lastErrorCode;
+    next.lastError = prev.lastError;
+  } else {
+    next.cooldownUntil = 0;
+    next.lastErrorCode = null;
+    next.lastError = null;
+  }
+  health.models[spec] = next;
   saveHealth(health);
 }
 
@@ -91,7 +105,7 @@ export function recordModelSuccess(spec, { latencyMs = null, now = Date.now() } 
  * Record a model-specific failure. Returns the cooldown in ms (or 0 when the
  * error does not warrant cooling down the model).
  */
-export function recordModelFailure(spec, err, { now = Date.now() } = {}) {
+export function recordModelFailure(spec, err, { now = Date.now(), credentialId = null } = {}) {
   if (!spec || !err) return 0;
   const code = err.code || 'error';
   const base = HEALTH_COOLDOWNS[code];
@@ -102,22 +116,41 @@ export function recordModelFailure(spec, err, { now = Date.now() } = {}) {
   const cooldownMs = code === 'rate_limited' && upstream ? Math.min(base, 3 * 60_000) : base;
   const health = loadHealth();
   const prev = health.models[spec] || {};
-  health.models[spec] = {
+  const next = {
     ...prev,
     ok: false,
     lastFailAt: now,
     lastErrorCode: code,
     lastError: truncate(err.message || String(code), 220),
-    cooldownUntil: Math.max(prev.cooldownUntil || 0, now + cooldownMs),
     failCount: (prev.failCount || 0) + 1,
   };
+  if (credentialId && code === 'rate_limited') {
+    // Rate limits are often key/account specific. Keep a separate cooldown so
+    // another key for the same model can immediately take over.
+    next.credentialCooldowns = { ...(prev.credentialCooldowns || {}) };
+    next.credentialCooldowns[credentialId] = Math.max(next.credentialCooldowns[credentialId] || 0, now + cooldownMs);
+    next.cooldownUntil = prev.cooldownUntil || 0;
+  } else {
+    next.cooldownUntil = Math.max(prev.cooldownUntil || 0, now + cooldownMs);
+  }
+  health.models[spec] = next;
   saveHealth(health);
   return cooldownMs;
 }
 
 /** Status for one spec: { status: 'unknown'|'ok'|'limited'|'failed'|'degraded', ... }. */
-export function statusFromEntry(entry, now = Date.now()) {
+export function statusFromEntry(entry, now = Date.now(), credentialId = null) {
   if (!entry) return { status: 'unknown' };
+  const specificUntil = credentialId ? entry.credentialCooldowns?.[credentialId] : null;
+  if (typeof specificUntil === 'number' && specificUntil > now) {
+    return {
+      status: entry.lastErrorCode === 'rate_limited' ? 'limited' : 'failed',
+      cooldownUntil: specificUntil,
+      lastErrorCode: entry.lastErrorCode || null,
+      lastError: entry.lastError || null,
+      lastOkAt: entry.lastOkAt || null,
+    };
+  }
   if (typeof entry.cooldownUntil === 'number' && entry.cooldownUntil > now) {
     return {
       status: entry.lastErrorCode === 'rate_limited' ? 'limited' : 'failed',
@@ -148,9 +181,9 @@ export function statusFromEntry(entry, now = Date.now()) {
   return { status: 'unknown' };
 }
 
-export function modelHealth(spec, { now = Date.now() } = {}) {
+export function modelHealth(spec, { now = Date.now(), credentialId = null } = {}) {
   if (!spec) return { status: 'unknown' };
-  return statusFromEntry(loadHealth().models[spec], now);
+  return statusFromEntry(loadHealth().models[spec], now, credentialId);
 }
 
 /** Load once and compute statuses + active cooldowns for many models. */
@@ -161,6 +194,14 @@ export function healthSnapshot({ now = Date.now() } = {}) {
   for (const [spec, entry] of Object.entries(health.models)) {
     statuses[spec] = statusFromEntry(entry, now);
     if (typeof entry.cooldownUntil === 'number' && entry.cooldownUntil > now) cooldowns[spec] = entry.cooldownUntil;
+    if (entry.credentialCooldowns && typeof entry.credentialCooldowns === 'object') {
+      for (const [credentialId, until] of Object.entries(entry.credentialCooldowns)) {
+        if (typeof until !== 'number' || until <= now) continue;
+        const key = `${spec}::${credentialId}`;
+        cooldowns[key] = until;
+        statuses[key] = statusFromEntry(entry, now, credentialId);
+      }
+    }
   }
   return { models: health.models, statuses, cooldowns };
 }

@@ -8,15 +8,15 @@ Lemurix talks to every provider through the OpenAI-compatible **Chat Completions
 
 Three ways, in priority order:
 
-1. **Stored key** — `lemurix login <provider>` (CLI) or `/login` (TUI). Keys are written to `~/.config/lemurix/auth.json` (`0600`). For OpenRouter you can sign in through the browser instead of pasting a key (see below).
-2. **Environment variable** — e.g. `export GROQ_API_KEY=...`. Checked only when no stored key exists for that provider.
+1. **Stored keys** — `lemurix login <provider>` (CLI) or `/login` (TUI). Logging in again adds another key to the provider's pool (use `--label` to name keys); `lemurix keys <provider> list|use|rm|add` and `/keys` manage the pool, always masked. Keys are written to `~/.config/lemurix/auth.json` (`0600`). Requests rotate through the pool: an auth-rejected or rate-limited key is cooled down per-key and the next key is tried before failover moves to another model/provider. For OpenRouter you can sign in through the browser instead of pasting a key (see below).
+2. **Environment variable** — e.g. `export GROQ_API_KEY=...`. Environment keys join the same pool after any stored keys, so both can be used for rotation.
 3. **No key** — Ollama, LM Studio and keyless custom endpoints.
 
 **Upgrading from FuseCode:** on the first `lemurix` run, the old `~/.config/fusecode`, `~/.local/share/fusecode` and `~/.cache/fusecode` folders are copied into the `lemurix` equivalents (keys, config, favorites, sessions, catalogs, health), keeping `0600` permissions. The old folders remain as a backup; the copy is skipped if the new folder already has data or if `LEMURIX_*_DIR` overrides are set. Project instruction files named `FUSE.md` are still read after `LEMURIX.md` / `.lemurix/instructions.md`.
 
 **OpenRouter browser sign-in (OAuth PKCE):** `lemurix login openrouter` offers **Browser (recommended)** or **key paste**. Browser mode starts a temporary localhost callback server on any free port, opens `https://openrouter.ai/auth` with a PKCE `code_challenge` (S256), and exchanges the returned code at `POST https://openrouter.ai/api/v1/auth/keys` for a key tied to your account. The result is stored exactly like a pasted key and validated with `GET /key`. Headless machines (SSH, no `DISPLAY`) or `--headless` print the URL and ask you to paste the authorization code. In the TUI login screen for OpenRouter, press `Ctrl+O` to start the same browser flow; the modal shows `Waiting for OpenRouter authorization in your browser…` and `Esc` cancels it.
 
-Environment variables can be convenient in containers and CI. Because a stored key takes precedence, run `lemurix logout <provider>` if an old stored key shadows a new environment variable.
+Environment variables can be convenient in containers and CI. Stored keys are tried first; run `lemurix logout <provider>` (all stored keys) or `lemurix keys <provider> rm <id>` (one key) if a stale stored key keeps being preferred.
 
 Check everything with:
 
@@ -159,7 +159,7 @@ Add a provider in `config.json`:
 
 | Symptom | Likely cause | Fix |
 | --- | --- | --- |
-| `HTTP 401` | Wrong/revoked key | `lemurix login <provider>`, or `lemurix logout <provider>` if a stale stored key shadows an env var |
+| `HTTP 401` | Wrong/revoked key | `lemurix login <provider>` to add a fresh key, `lemurix keys <provider> rm <id>` to drop the bad one, or `lemurix logout <provider>` to remove all stored keys |
 | `HTTP 403` "doesn't include model …" (`tier_not_allowed`) | Key is valid; the model is not in your plan's catalog | Pick another model with `/model` or `/model auto`; after login Lemurix avoids models missing from your live catalog |
 | `HTTP 402` | No API credits / plan excludes API (Mistral Free mode, some SambaNova accounts needing a payment method) | Add credits/a payment method, or pick a provider with a free API tier; `lemurix doctor --deep` shows which providers can actually chat |
 | `HTTP 429` / "rate-limited" | Free quota exhausted (upstream per-model cap or OpenRouter `free-models-per-day`) | Run `lemurix limits` / `/limits` to see OpenRouter's daily counter; add another provider so failover has somewhere to go (`lemurix login gemini`, `lemurix login groq`, …); wait for reset or pick a different model with `/model` |
