@@ -432,7 +432,12 @@ function renderNoticeItem(item, W, P, theme, glyphs) {
 
 export function renderTranscript(state, W, { P, theme, glyphs, now = Date.now() }) {
   const out = [];
+  // Absolute transcript-row index of each item's first row, so a mouse
+  // click can be hit-tested against reasoning headers (see tui routing).
+  const itemRows = [];
+  state._itemRows = itemRows;
   for (const item of state.items || []) {
+    itemRows.push(out.length);
     if (item.type === 'user') out.push(...renderUserItem(item, W, P, theme, glyphs));
     else if (item.type === 'assistant') out.push(...renderAssistantItem(item, W, P, theme, glyphs, state, now));
     else if (item.type === 'tool') out.push(...renderToolItem(item, W, P, theme, glyphs, state, now));
@@ -1216,7 +1221,8 @@ function renderLoginOverlay(state, overlay, { width, height, P, theme, glyphs, n
   const masked = overlay.stage === 'account' ? value : '•'.repeat(value.length);
   const shownVal = masked.length > maxInputW ? masked.slice(-maxInputW) : masked;
   const label = overlay.stage === 'account' ? 'Account ID' : 'API key';
-  lines.push(P.fg(theme.textFaint, label + (overlay.stage === 'key' ? ' (hidden)' : '')));
+  const optionalTag = overlay.stage === 'optkey' ? ' (optional)' : '';
+  lines.push(P.fg(theme.textFaint, label + (overlay.stage === 'key' || overlay.stage === 'optkey' ? ' (hidden)' : '') + optionalTag));
   const cur = P.level > 0 ? P.style(' ', { inverse: true }) : P.fg(theme.accent, '▏');
   lines.push(P.fg(theme.accent, g.pointer) + ' ' + P.fg(theme.text, shownVal) + (overlay.busy ? '' : cur));
   if (overlay.busy) {
@@ -1228,6 +1234,7 @@ function renderLoginOverlay(state, overlay, { width, height, P, theme, glyphs, n
     lines.push('');
   }
   let keyHint = 'Input hidden · Enter verify & save · Esc back';
+  if (overlay.stage === 'optkey') keyHint = 'Input hidden · Enter verify & save · Enter on empty skips the key · Esc back';
   if (overlay.stage === 'account') keyHint = 'Enter verify & save · Esc back';
   else if (provider?.id === 'openrouter') keyHint = overlay.busy ? 'Esc cancel browser sign-in' : 'Ctrl+O browser sign-in · Enter verify & save · Esc back';
   lines.push(P.fg(theme.textFaint, keyHint));
@@ -1908,12 +1915,10 @@ export function renderFrame(state, { width, height, P, theme = THEME, glyphs = g
     if (all.length <= bodyH) start = 0;
     else start = Math.max(0, all.length - bodyH - state.scroll);
     viewStart = start;
-    if (state.transcriptSearch?.query) {
-      findMatches = computeFindMatches(all, state.transcriptSearch.query);
-      state._find = { matches: findMatches, bodyH, total: all.length, maxScroll };
-    } else {
-      state._find = null;
-    }
+    // Layout metrics are stashed unconditionally (not just during find):
+    // the mouse-click reasoning hit-test needs viewStart/bodyH/total.
+    findMatches = state.transcriptSearch?.query ? computeFindMatches(all, state.transcriptSearch.query) : [];
+    state._find = { matches: findMatches, bodyH, viewStart: start, total: all.length, maxScroll };
     const visible = all.slice(start, start + bodyH);
     base = visible.map((l) => (l ? ' '.repeat(marginL) + l : ''));
   }

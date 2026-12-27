@@ -62,9 +62,21 @@ export async function cmdLogin(parsed, ui) {
     }
     if (!parsed.flags.key) {
       ui.out(P.fg(THEME.green, `  ${ui.glyphs.check} ${provider.name} is ready`) + P.fg(THEME.textDim, ` — ${result.modelCount} model${result.modelCount === 1 ? '' : 's'} available.`));
-      ui.out(P.fg(THEME.textFaint, `  Try: lemurix --model ${provider.id}/<model> "hello"`) + (provider.local ? '' : P.fg(THEME.textFaint, `  (custom endpoints can also store a key: lemurix login ${provider.id} --key …)`)));
+      ui.out(P.fg(THEME.textFaint, `  Try: lemurix --model ${provider.id}/<model> "hello"`) + (provider.local ? '' : P.fg(THEME.textFaint, `  (add an optional key with: lemurix keys ${provider.id} add)`)));
       return;
     }
+    // --key given for a keyless provider: validate it, then store it below
+    // (falls through to the shared save path instead of dropping the key).
+    const keyResult = await withSpinner(ui, `Checking your ${provider.name} key`, () => validateCredential(provider, { key: String(parsed.flags.key).trim(), accountId: '' }));
+    if (!keyResult.ok && (keyResult.code === 'auth_error' || keyResult.code === 'config_error')) {
+      throw new CliError(`${keyResult.error}${provider.keysUrl ? `\nCreate or copy a key from ${provider.keysUrl}` : ''}`);
+    }
+    addStoredCredential(provider.id, { key: String(parsed.flags.key).trim(), label: parsed.flags.label || undefined });
+    ui.out(P.fg(THEME.green, `  ${ui.glyphs.check} Saved ${provider.name} key`) + P.fg(THEME.textDim, ' (stored locally with 0600 permissions).'));
+    if (!keyResult.ok) {
+      ui.out(P.fg(THEME.yellow, `  ! Saved, but the key could not be verified right now: ${keyResult.error}`));
+    }
+    return;
   }
 
   // OpenRouter browser sign-in (OAuth PKCE) — no key copying needed.
