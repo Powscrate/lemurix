@@ -296,6 +296,7 @@ export class TuiApp {
       input: { value: '', cursor: 0, history: historyFromSession(session), historyIndex: -1, draft: '' },
       overlay: null,
       historySearch: null,
+      transcriptSearch: null,
       slashIndex: 0,
       pickerMemory: null,
       fileIndex: null,
@@ -722,6 +723,7 @@ export class TuiApp {
 
   handleComposerKey(key) {
     if (this.state.historySearch) return this.handleHistorySearchKey(key);
+    if (this.state.transcriptSearch) return this.handleTranscriptSearchKey(key);
     const k = key.name;
     const st = this.state;
     const matches = this._matches();
@@ -855,6 +857,10 @@ export class TuiApp {
       this.openHistorySearch();
       return;
     }
+    if (k === 'ctrl-f') {
+      this.openTranscriptFind();
+      return;
+    }
     if (k === 'ctrl-o') {
       st.verboseTools = !st.verboseTools;
       this.toast(st.verboseTools ? 'Tool output: expanded' : 'Tool output: collapsed', 'info', 1400);
@@ -942,6 +948,116 @@ export class TuiApp {
       this.state.historySearch = null;
       this.requestRender();
     }
+  }
+
+  // -------------------------------------------------------------------------
+  // Transcript find (Ctrl+F)
+  // -------------------------------------------------------------------------
+
+  openTranscriptFind() {
+    const st = this.state;
+    if (st.historySearch) st.historySearch = null;
+    st.transcriptSearch = { query: '', index: 0 };
+    st._find = null;
+    this.requestRender();
+  }
+
+  _setFindQuery(q) {
+    const ts = this.state.transcriptSearch;
+    if (!ts) return;
+    ts.query = q;
+    ts.index = 0;
+    this.flush(); // recompute _find matches for the new query
+    this._jumpToFindMatch(0);
+    this.requestRender();
+  }
+
+  _jumpToFindMatch(dir) {
+    const ts = this.state.transcriptSearch;
+    const f = this.state._find;
+    if (!ts || !f || !f.matches?.length) return;
+    const n = f.matches.length;
+    ts.index = (((ts.index || 0) + dir) % n + n) % n;
+    const row = f.matches[ts.index].row;
+    const maxStart = Math.max(0, f.total - f.bodyH);
+    const start = Math.max(0, Math.min(maxStart, row - Math.floor(f.bodyH / 3)));
+    this.state.scroll = Math.max(0, f.maxScroll - start);
+  }
+
+  handleTranscriptSearchKey(key) {
+    const ts = this.state.transcriptSearch;
+    if (!ts) return;
+    const k = key.name;
+    const close = () => {
+      this.state.transcriptSearch = null;
+      this.state._find = null;
+      this.requestRender();
+    };
+    if (k === 'escape' || k === 'ctrl-c' || k === 'ctrl-g') { close(); return; }
+    if (k === 'enter' || k === 'ctrl-n') { this._jumpToFindMatch(1); this.requestRender(); return; }
+    if (k === 'ctrl-p') { this._jumpToFindMatch(-1); this.requestRender(); return; }
+    if (k === 'pageup' || k === 'wheel-up') return this.scrollBy(k === 'pageup' ? 10 : 3);
+    if (k === 'pagedown' || k === 'wheel-down') return this.scrollBy(k === 'pagedown' ? -10 : -3);
+    if (k === 'up') return this.scrollBy(3);
+    if (k === 'down') return this.scrollBy(-3);
+    if (k === 'home') { this.state.scroll = this.state.maxScroll || 0; this.requestRender(); return; }
+    if (k === 'end') { this.state.scroll = 0; this.requestRender(); return; }
+    if (k === 'backspace') { this._setFindQuery([...(ts.query || '')].slice(0, -1).join('')); return; }
+    if (k === 'ctrl-u') { this._setFindQuery(''); return; }
+    if (k === 'text' || k === 'paste') {
+      this._setFindQuery((ts.query || '') + sanitizeTerminal(key.text || '').replace(/[\r\n]+/g, ' '));
+      return;
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Undo last exchange (/undo)
+  // -------------------------------------------------------------------------
+
+  undoLastExchange() {
+    const st = this.state;
+    if (st.running || st.compacting) {
+      this.toast('Agent is busy — press Esc to cancel first.', 'warn', 2200);
+      return;
+    }
+    if (st.overlay) {
+      this.toast('Close the current overlay first (Esc).', 'warn', 2000);
+      return;
+    }
+    const msgs = this.session?.messages || [];
+    let idx = -1;
+    for (let i = msgs.length - 1; i >= 0; i--) {
+      if (msgs[i].role === 'user') { idx = i; break; }
+    }
+    if (idx < 0) {
+      this.toast('Nothing to undo yet.', 'info', 1800);
+      return;
+    }
+    const undone = msgs[idx];
+    this.session.messages = msgs.slice(0, idx);
+    try { this.store.save(this.session); } catch { /* best effort */ }
+    // Mirror in the transcript: drop everything from the last user item on.
+    let itemIdx = -1;
+    for (let i = st.items.length - 1; i >= 0; i--) {
+      if (st.items[i].type === 'user') { itemIdx = i; break; }
+    }
+    if (itemIdx >= 0) st.items = st.items.slice(0, itemIdx);
+    st.scroll = 0;
+    st.selection = null;
+    // Restore the undone prompt (as typed, before @mention expansion).
+    const prompt = String(undone.displayText || undone.content || '');
+    st.input.value = prompt;
+    st.input.cursor = prompt.length;
+    st.input.historyIndex = -1;
+    st.input.draft = '';
+    st.slashIndex = 0;
+    // Recount context exactly like session load does.
+    const lastAssistant = [...this.session.messages].reverse().find((m) => m.role === 'assistant' && m.usage);
+    st.context.tokens = this.session.messages.length
+      ? Math.max(lastAssistant?.usage?.totalTokens || 0, estimateTokens(this.session.messages))
+      : 0;
+    this.toast('Undid the last exchange — prompt restored in the composer.', 'success', 2400);
+    this.requestRender();
   }
 
   _applyEdit(res) {
@@ -1173,6 +1289,9 @@ export class TuiApp {
         break;
       case 'retry':
         this.retryLastTurn();
+        break;
+      case 'undo':
+        this.undoLastExchange();
         break;
       case 'queue':
         this.openQueueOverlay();
@@ -2888,6 +3007,20 @@ export class TuiApp {
     }
   }
 
+  /** Desktop notification (OSC 777) or bell for long finished runs. */
+  _maybeNotifyTurnComplete(startedAt) {
+    try {
+      const mode = this.config?.ui?.notify ?? 'auto';
+      if (mode === 'off' || mode === false) return;
+      const elapsed = startedAt ? Date.now() - startedAt : 0;
+      if (elapsed < 10_000) return; // short turns already have your attention
+      if (mode === 'bell') process.stdout.write('\x07');
+      else process.stdout.write('\x1b]777;notify;Lemurix;Turn complete\x07');
+    } catch {
+      /* best effort */
+    }
+  }
+
   onAgentEvent(ev) {
     // Streaming deltas rewrite the frame under any mouse selection, but the
     // selection now tracks its anchor row (see _trackSelection) and copies
@@ -3039,6 +3172,7 @@ export class TuiApp {
         break;
       }
       case 'done': {
+        this._maybeNotifyTurnComplete(st.runStartedAt);
         st.running = false;
         st.runAbort = null;
         st.currentStreamId = null;

@@ -333,7 +333,7 @@ test('render: slash command menu appears only for a bare slash query and selects
   assert.match(f.text, /\/help/);
   assert.match(f.text, /\/model/);
   // selected row follows slashIndex; selecting a command far down scrolls it into view
-  const stLast = baseState({ input: { value: '/', cursor: 1, history: [], historyIndex: -1, draft: '' }, slashIndex: 22 });
+  const stLast = baseState({ input: { value: '/', cursor: 1, history: [], historyIndex: -1, draft: '' }, slashIndex: 23 });
   assert.match(frameLines(stLast, { height: 44 }).text, /❯ \/quit/);
   const st2 = baseState({ input: { value: '/m', cursor: 2, history: [], historyIndex: -1, draft: '' }, slashIndex: 1 });
   const comp = computeComposer(st2, 90, createPainter(0), THEME, getGlyphs(st2.config));
@@ -661,11 +661,11 @@ test('render: approval overlay shows preview, warning, buttons and border', () =
 });
 
 test('render: help and sessions overlays render and scroll', () => {
-  const help = frameLines(baseState({ overlay: { type: 'help', scroll: 0 } }), { height: 40 });
+  const help = frameLines(baseState({ overlay: { type: 'help', scroll: 0 } }), { height: 41 });
   assert.match(help.text, /Help/);
   assert.match(help.text, /Keyboard/);
   assert.match(help.text, /Slash commands/);
-  const helpMid = frameLines(baseState({ overlay: { type: 'help', scroll: 36 } }), { height: 30 });
+  const helpMid = frameLines(baseState({ overlay: { type: 'help', scroll: 40 } }), { height: 30 });
   assert.match(helpMid.text, /Permission modes/);
   const helpBottom = frameLines(baseState({ overlay: { type: 'help', scroll: 9999 } }), { height: 28 });
   assert.match(helpBottom.text, /How Lemurix works/);
@@ -1650,6 +1650,120 @@ test('ux: Alt+H and /health open the provider health dashboard; x clears cooldow
     await app.runSlash('/health');
     assert.equal(app.state.overlay?.type, 'health', '/health reopens the dashboard');
   } finally {
+    restore();
+  }
+});
+
+test('render: transcript find bar, match count and current-match highlight', () => {
+  const st = baseState({
+    items: [
+      { type: 'user', text: 'find the needle please', at: 1700000000000 },
+      { type: 'assistant', id: 'a1', text: 'here is the needle in a haystack', reasoning: '', streaming: false, hasToolCalls: false },
+      { type: 'assistant', id: 'a2', text: 'another Needle at the end', reasoning: '', streaming: false, hasToolCalls: false },
+    ],
+    transcriptSearch: { query: 'needle', index: 1 },
+  });
+  // First render computes _find; the bar counter reflects it from the next frame.
+  renderFrame(st, { width: 100, height: 30, P: createPainter(3), now: 1700000000000 });
+  const frame = renderFrame(st, { width: 100, height: 30, P: createPainter(3), now: 1700000000000 });
+  const text = stripAnsi(frame);
+  assert.match(text, /Find: needle/);
+  assert.match(text, /2\/3/, 'counter shows current match of total');
+  assert.ok(frame.includes('48;2;255;176;0'), 'current match painted with the accent background');
+  assert.ok(frame.includes('48;2;92;67;15'), 'other matches painted with the soft background');
+  assert.equal(st._find.matches.length, 3, 'case-insensitive matches over rendered lines (user + 2 assistant)');
+});
+
+test('ux: Ctrl+F find navigates matches and leaves the composer untouched', async () => {
+  const { app, restore } = isolatedTui();
+  try {
+    const F = (n) => ({ type: 'assistant', id: 'f' + n, text: `filler block ${n} with plain words`, reasoning: '', streaming: false, hasToolCalls: false });
+    app.state.items = [
+      { type: 'user', text: 'find the needle please', at: Date.now() },
+      ...Array.from({ length: 5 }, (_, i) => F(i)),
+      { type: 'assistant', id: 'n1', text: 'here is the needle in a haystack', reasoning: '', streaming: false, hasToolCalls: false },
+      ...Array.from({ length: 6 }, (_, i) => F(i + 5)),
+      { type: 'assistant', id: 'n2', text: 'another Needle at the very end', reasoning: '', streaming: false, hasToolCalls: false },
+    ];
+    app.onKey({ name: 'ctrl-f' });
+    assert.ok(app.state.transcriptSearch, 'Ctrl+F opens find');
+    for (const ch of 'needle') app.onKey({ name: 'text', text: ch });
+    assert.equal(app.state.transcriptSearch.query, 'needle');
+    // isolatedTui stubs flush(); render once so _find matches the query.
+    renderFrame(app.state, { width: 100, height: 24, P: createPainter(3), now: Date.now() });
+    assert.ok(app.state._find.matches.length >= 3, `matches computed (${app.state._find.matches.length})`);
+    app.onKey({ name: 'enter' });
+    assert.equal(app.state.transcriptSearch.index, 1, 'Enter advances to the next match');
+    app.onKey({ name: 'ctrl-p' });
+    assert.equal(app.state.transcriptSearch.index, 0, 'Ctrl+P goes to the previous match');
+    app.onKey({ name: 'escape' });
+    assert.equal(app.state.transcriptSearch, null, 'Esc closes find');
+    assert.equal(app.state.input.value, '', 'composer untouched by find');
+  } finally {
+    restore();
+  }
+});
+
+test('ux: /undo removes the last exchange and restores its prompt', async () => {
+  const { app, restore } = isolatedTui();
+  try {
+    const { newSession } = await import('../src/session.js');
+    app.session = newSession({ cwd: app.cwd });
+    app.session.messages = [
+      { role: 'user', content: 'first ask', displayText: 'first ask' },
+      { role: 'assistant', content: 'first answer', usage: { totalTokens: 500 } },
+      { role: 'user', content: 'second ask with expanded file contents', displayText: 'second ask @src/a.js' },
+      { role: 'assistant', content: 'second answer', usage: { totalTokens: 900 } },
+      { role: 'tool', name: 'shell', content: 'ok' },
+    ];
+    app.state.items = [
+      { type: 'user', text: 'first ask' },
+      { type: 'assistant', id: 'a1', text: 'first answer', reasoning: '', streaming: false, hasToolCalls: false },
+      { type: 'user', text: 'second ask @src/a.js' },
+      { type: 'assistant', id: 'a2', text: 'second answer', reasoning: '', streaming: false, hasToolCalls: false },
+      { type: 'tool', name: 'shell', output: 'ok' },
+    ];
+    app.store.save(app.session);
+    await app.runSlash('/undo');
+    assert.equal(app.session.messages.length, 2, 'session trimmed to the first exchange');
+    assert.equal(app.state.items.length, 2, 'transcript trimmed in parallel');
+    assert.equal(app.state.input.value, 'second ask @src/a.js', 'restores the prompt as typed, not the expanded form');
+    assert.equal(app.store.load(app.session.id).messages.length, 2, 'undo persisted to disk');
+    await app.runSlash('/undo');
+    assert.equal(app.session.messages.length, 0);
+    assert.equal(app.state.input.value, 'first ask');
+    await app.runSlash('/undo');
+    assert.equal(app.session.messages.length, 0, 'third undo is a harmless no-op');
+  } finally {
+    restore();
+  }
+});
+
+test('ux: long finished runs emit a desktop notification; short or opted-out runs do not', () => {
+  const { app, restore } = isolatedTui();
+  const origWrite = process.stdout.write;
+  const writes = [];
+  const capture = (fn) => {
+    writes.length = 0;
+    process.stdout.write = (chunk) => { writes.push(String(chunk)); return true; };
+    try { fn(); } finally { process.stdout.write = origWrite; }
+  };
+  try {
+    app.state.runStartedAt = Date.now() - 30_000;
+    capture(() => app.onAgentEvent({ type: 'done' }));
+    assert.ok(writes.join('').includes('\x1b]777;notify;Lemurix;Turn complete'), 'OSC 777 emitted for a 30s run');
+    app.state.runStartedAt = Date.now() - 1_000;
+    capture(() => app.onAgentEvent({ type: 'done' }));
+    assert.ok(!writes.join('').includes('777'), 'no notification for a 1s run');
+    app.config.ui = { notify: 'off' };
+    app.state.runStartedAt = Date.now() - 30_000;
+    capture(() => app.onAgentEvent({ type: 'done' }));
+    assert.ok(!writes.join('').includes('777'), 'ui.notify=off stays silent');
+    app.config.ui = { notify: 'bell' };
+    capture(() => app.onAgentEvent({ type: 'done' }));
+    assert.ok(writes.join('').includes('\x07') && !writes.join('').includes('777'), 'ui.notify=bell rings the bell instead');
+  } finally {
+    process.stdout.write = origWrite;
     restore();
   }
 });
