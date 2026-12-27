@@ -8,6 +8,7 @@ import { renderMarkdown } from './markdown.js';
 import { gradientText, gradientColorAt, renderLogo } from './logo.js';
 import { renderBox } from './log.js';
 import { TUI_COMMANDS, slashMenuMatches } from './commands.js';
+import { activeMention, filterMentionFiles } from '../util/mentions.js';
 import { layoutInput, windowRows } from './editor.js';
 
 const DARK = THEME.bg;
@@ -150,6 +151,7 @@ export function renderFooter(state, width, P, theme, glyphs, now = Date.now()) {
     else if (ov.type === 'login') left = ov.stage === 'pick' ? '  ' + key('↑↓') + txt(' move') + dot + key('Enter') + txt(' connect') + dot + key('Esc') + txt(' close') : '  ' + key('Enter') + txt(' verify & save') + dot + key('Esc') + txt(' back');
     else if (ov.type === 'help') left = '  ' + key('↑↓ / PgUp / PgDn') + txt(' scroll') + dot + key('Esc') + txt(' close');
     else if (ov.type === 'sessions') left = '  ' + key('↑↓') + txt(' move') + dot + key('type') + txt(' search') + dot + key('Enter') + txt(' resume') + dot + key('Esc') + txt(' close');
+    else if (ov.type === 'queue') left = '  ' + key('↑↓') + txt(' select') + dot + key('Shift+↑↓') + txt(' reorder') + dot + key('Enter') + txt(' edit') + dot + key('⌫') + txt(' remove') + dot + key('Esc') + txt(' close · run continues');
     else left = '  ' + key('Esc') + txt(' close');
     return fit(left, width);
   }
@@ -207,12 +209,14 @@ export function renderFooter(state, width, P, theme, glyphs, now = Date.now()) {
   let left;
   if (state.compacting) left = '  ' + key('Esc') + txt(' cancel compaction');
   else if (state.running) {
-    left = joinHints([
+    const runHints = [
       key('Esc') + txt(' cancel'),
       key('Enter') + txt(' queue next'),
       key('Ctrl+O') + txt(' tools'),
       key('PgUp/PgDn') + txt(' scroll'),
-    ], budget);
+    ];
+    if (state.queued?.length) runHints.splice(2, 0, key('Alt+Q') + txt(' manage queue'));
+    left = joinHints(runHints, budget);
   } else if (state.scroll > 0) {
     left = joinHints([key('Esc/End') + txt(' jump to latest'), key('↑↓/PgUp') + txt(' scroll')], budget);
   } else {
@@ -700,6 +704,46 @@ function renderSlashMenu(state, matches, W, P, theme, glyphs) {
   return boxModal({ width: menuW, title: 'Commands', rightText: right, lines, P, theme, glyphs, borderColor: theme.border, titleColor: theme.accentHi });
 }
 
+/** Active @file completion menu for the composer, or null. Shared by the
+ *  renderer and the TUI key handler so both agree on matches/selection. */
+export function computeMentionMenu(state) {
+  if (!state || state.overlay || state.historySearch || state.compacting) return null;
+  const mention = activeMention(state.input?.value || '', state.input?.cursor ?? 0);
+  if (!mention || !Array.isArray(state.fileIndex)) return null;
+  const matches = filterMentionFiles(state.fileIndex, mention.query);
+  if (!matches.length) return null;
+  const sel = Math.max(0, Math.min(matches.length - 1, state.mentionIndex || 0));
+  return { mention, matches, sel };
+}
+
+function renderMentionMenu(state, menu, W, P, theme, glyphs) {
+  const menuW = Math.min(W, 88);
+  const innerW = menuW - 4;
+  const visibleCount = Math.min(7, menu.matches.length);
+  const sel = menu.sel;
+  const start = Math.max(0, Math.min(menu.matches.length - visibleCount, sel - visibleCount + 1));
+  const shown = menu.matches.slice(start, start + visibleCount);
+  const lines = shown.map((file, i) => {
+    const idx = start + i;
+    const selected = idx === sel;
+    const ptr = selected ? P.fg(theme.accent, glyphs.pointer) + ' ' : '  ';
+    const slash = file.lastIndexOf('/');
+    const dirPart = slash >= 0 ? file.slice(0, slash + 1) : '';
+    const basePart = slash >= 0 ? file.slice(slash + 1) : file;
+    const room = Math.max(6, innerW - 2);
+    const display = file.length > room ? truncate(file, room) : file;
+    if (selected) {
+      return ptr + P.style(display.padEnd(room), { fg: theme.accentHi, bg: theme.panelHi, bold: true });
+    }
+    const styled = dirPart && display === file
+      ? P.fg(theme.textFaint, dirPart) + P.fg(theme.text, basePart)
+      : P.fg(theme.text, display);
+    return ptr + styled;
+  });
+  const right = P.fg(theme.textFaint, `${sel + 1}/${menu.matches.length}`);
+  return boxModal({ width: menuW, title: 'Files', rightText: right, lines, P, theme, glyphs, borderColor: theme.border, titleColor: theme.accentHi });
+}
+
 /**
  * Build the composer block (optional slash menu + input box).
  * Returns { lines: [...], height, layout, window }.
@@ -708,6 +752,8 @@ export function computeComposer(state, contentW, P, theme, glyphs, now = Date.no
   const disabled = Boolean(state.overlay) || Boolean(state.compacting);
   const matches = !disabled && !state.running ? slashMenuMatches(state.input.value) : null;
   const menuLines = matches ? renderSlashMenu(state, matches, contentW, P, theme, glyphs) : [];
+  const mentionMenu = computeMentionMenu(state);
+  const mentionLines = mentionMenu ? renderMentionMenu(state, mentionMenu, contentW, P, theme, glyphs) : [];
   const layout = layoutInput(state.input.value, contentW - 6, state.input.cursor);
   const maxRows = 6;
   const win = windowRows(layout.rows, layout.cursorRow, maxRows);
@@ -756,7 +802,7 @@ export function computeComposer(state, contentW, P, theme, glyphs, now = Date.no
   });
   const bottom = b(glyphs.bl + glyphs.h.repeat(Math.max(0, contentW - 2)) + glyphs.br);
   const boxLines = [top, ...rows, bottom];
-  const lines = [...menuLines, ...boxLines].map((l) => (stringWidth(l) > contentW ? truncateAnsi(l, contentW) : l));
+  const lines = [...menuLines, ...mentionLines, ...boxLines].map((l) => (stringWidth(l) > contentW ? truncateAnsi(l, contentW) : l));
   return { lines, height: lines.length, layout, window: win, boxLines, menuLines, matches };
 }
 
@@ -1310,6 +1356,8 @@ function renderHelpOverlay(state, overlay, { width, height, P, theme, glyphs }) 
   row('Alt+C', 'Open copy viewer (select/copy any transcript text)');
   row('Alt+Y', 'Copy the last assistant answer');
   row('Alt+1…3', 'Insert an example prompt from the home screen into the composer');
+  row('Alt+Q', 'Manage queued messages while the agent runs (↑↓ select, Shift+↑↓ reorder, Enter edit, ⌫ remove)');
+  row('@path', 'Attach a workspace file to your prompt — Tab completes it, contents are attached on send');
   row('F1', 'Open this help screen');
   row('Ctrl+R', 'Search prompt history (reverse-i-search)');
   row('Esc', 'Cancel a run · close overlay · clear input · jump to latest');
@@ -1398,6 +1446,33 @@ function renderSessionsOverlay(state, overlay, { width, height, P, theme, glyphs
   return boxModal({ width: modalW, title: 'Resume a session', rightText: right, lines, P, theme, glyphs, borderColor: theme.accent });
 }
 
+function renderQueueOverlay(state, overlay, { width, P, theme, glyphs }) {
+  const modalW = Math.max(46, Math.min(width - 4, 84));
+  const innerW = modalW - 4;
+  const q = state.queued || [];
+  const sel = q.length ? Math.max(0, Math.min(q.length - 1, overlay.index || 0)) : 0;
+  const lines = [];
+  if (!q.length) {
+    lines.push(P.fg(theme.textFaint, 'Queue is empty.'));
+  } else {
+    q.forEach((text, i) => {
+      const selected = i === sel;
+      const ptr = selected ? P.fg(theme.accent, glyphs.pointer) + ' ' : '  ';
+      const num = `${i + 1}.`;
+      const body = truncate(sanitizeTerminal(String(text)).replace(/\s+/g, ' '), Math.max(8, innerW - 5));
+      if (selected) {
+        lines.push(ptr + P.style(num.padEnd(3), { fg: theme.accentHi, bg: theme.panelHi, bold: true }) + P.style(body.padEnd(Math.max(0, innerW - 5)), { fg: theme.text, bg: theme.panelHi, bold: true }));
+      } else {
+        lines.push(ptr + P.fg(theme.textFaint, num.padEnd(3)) + P.fg(theme.textDim, body));
+      }
+    });
+  }
+  lines.push('');
+  lines.push(P.fg(theme.textFaint, truncate('↑↓ select · Shift+↑↓ reorder · Enter edit · ⌫ remove · Esc close (run continues)', innerW)));
+  const right = q.length ? P.fg(theme.textFaint, `${sel + 1}/${q.length}`) : '';
+  return boxModal({ width: modalW, title: 'Queued messages', rightText: right, lines, P, theme, glyphs, borderColor: theme.accent });
+}
+
 export function renderOverlay(state, overlay, opts) {
   switch (overlay.type) {
     case 'model':
@@ -1412,6 +1487,8 @@ export function renderOverlay(state, overlay, opts) {
       return renderSessionsOverlay(state, overlay, opts);
     case 'copy':
       return renderCopyOverlay(state, overlay, opts);
+    case 'queue':
+      return renderQueueOverlay(state, overlay, opts);
     default:
       return [];
   }

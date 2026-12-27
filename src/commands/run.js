@@ -7,6 +7,7 @@ import { renderMarkdown } from '../ui/markdown.js';
 import { displayPath, shortPath } from '../paths.js';
 import { sanitizeTerminal, truncateAnsi, stringWidth, wrapAnsi } from '../util/ansi.js';
 import { firstLine, formatDuration, formatTokens, truncate } from '../util/misc.js';
+import { expandFileMentions } from '../util/mentions.js';
 import { CliError, promptLine, readStdin, resolveWorkspace, resumeArg } from './util.js';
 
 class StatusSpinner {
@@ -334,6 +335,18 @@ export async function cmdRun(parsed, ui) {
         break;
     }
   };
+
+  // @file mentions attach workspace files to the prompt (same rules as the TUI).
+  if (prompt.includes('@')) {
+    const expanded = expandFileMentions(prompt, { cwd, roots: permissions.roots() });
+    if (expanded.attached.length || expanded.skipped.length) {
+      prompt = expanded.text;
+      if (!jsonMode) {
+        if (expanded.attached.length) errLine(E.fg(theme.textFaint, `  Attached ${expanded.attached.length} file${expanded.attached.length === 1 ? '' : 's'}: ${expanded.attached.map((a) => a.path).join(', ')}`));
+        for (const skipped of expanded.skipped) errLine(E.fg(theme.yellow, `  @${skipped.path} not attached (${skipped.reason})`));
+      }
+    }
+  }
 
   let res;
   try {

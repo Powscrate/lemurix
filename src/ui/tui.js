@@ -17,7 +17,8 @@ import { createPainter, detectColorLevel, sanitizeTerminal } from '../util/ansi.
 import { formatTokens, truncate, estimateTokens, parseModelSpec, maskKey } from '../util/misc.js';
 import { displayPath, expandHome } from '../paths.js';
 import { THEME, getGlyphs } from './theme.js';
-import { renderFrame, pickerFilteredEntries, filteredSessions, lastTurnFailed, EXAMPLE_PROMPTS } from './render.js';
+import { renderFrame, pickerFilteredEntries, filteredSessions, lastTurnFailed, EXAMPLE_PROMPTS, computeMentionMenu } from './render.js';
+import { activeMention, expandFileMentions, listWorkspaceFiles } from '../util/mentions.js';
 import { KeyStream } from './keyboard.js';
 import * as Ed from './editor.js';
 import { findCommand, parseSlash, slashMenuMatches } from './commands.js';
@@ -296,6 +297,9 @@ export class TuiApp {
       overlay: null,
       historySearch: null,
       slashIndex: 0,
+      pickerMemory: null,
+      fileIndex: null,
+      mentionIndex: 0,
       scroll: 0,
       toast: null,
       running: false,
@@ -661,6 +665,9 @@ export class TuiApp {
           return;
         }
       }
+      if (key.name === 'alt-q' && !this.state.historySearch) {
+        return this.openQueueOverlay();
+      }
       if (key.name === 'mouse-click') {
         // Toggle reasoning expansion on mouse click in the transcript
         this.state.showReasoning = !this.state.showReasoning;
@@ -676,6 +683,7 @@ export class TuiApp {
       if (ov.type === 'help') return this.handleHelpKey(key);
       if (ov.type === 'sessions') return this.handleSessionsKey(key);
       if (ov.type === 'copy') return this.handleCopyKey(key);
+      if (ov.type === 'queue') return this.handleQueueKey(key);
       return;
     }
     this.handleComposerKey(key);
@@ -700,6 +708,11 @@ export class TuiApp {
     const k = key.name;
     const st = this.state;
     const matches = this._matches();
+    const mentionMenu = computeMentionMenu(st);
+    const mentionNav = (dir) => {
+      st.mentionIndex = (mentionMenu.sel + dir + mentionMenu.matches.length) % mentionMenu.matches.length;
+      this.requestRender();
+    };
 
     if (k === 'text') return this.insertInput(key.text);
     if (k === 'paste') return this.insertInput(key.text, { paste: true });
@@ -708,6 +721,10 @@ export class TuiApp {
         const cmd = matches[this._clampSlash(matches)];
         this.clearInput();
         this._runAsync(this.runSlash('/' + cmd.name));
+        return;
+      }
+      if (mentionMenu) {
+        this._completeMention(mentionMenu);
         return;
       }
       if (!st.input.value && !st.running && !st.compacting && lastTurnFailed(st)) {
@@ -719,6 +736,10 @@ export class TuiApp {
     }
     if (k === 'newline') return this.insertInput('\n');
     if (k === 'tab') {
+      if (mentionMenu) {
+        this._completeMention(mentionMenu);
+        return;
+      }
       if (matches) {
         const cmd = matches[this._clampSlash(matches)];
         const v = `/${cmd.name} `;
@@ -760,6 +781,8 @@ export class TuiApp {
       if (matches) {
         st.slashIndex = (this._clampSlash(matches) + (k === 'history-prev' ? -1 : 1) + matches.length) % matches.length;
         this.requestRender();
+      } else if (mentionMenu) {
+        mentionNav(k === 'history-prev' ? -1 : 1);
       } else if (k === 'history-prev') this.historyPrev();
       else this.historyNext();
       return;
@@ -768,6 +791,10 @@ export class TuiApp {
       if (matches) {
         st.slashIndex = (this._clampSlash(matches) + (k === 'up' ? -1 : 1) + matches.length) % matches.length;
         this.requestRender();
+        return;
+      }
+      if (mentionMenu) {
+        mentionNav(k === 'up' ? -1 : 1);
         return;
       }
       const typingOrHistory = st.input.value.length > 0 || st.input.historyIndex !== -1;
@@ -786,6 +813,12 @@ export class TuiApp {
         this.abortRun();
       } else if (st.compacting) {
         this.abortRun();
+      } else if (mentionMenu) {
+        const inp = st.input;
+        inp.value = inp.value.slice(0, mentionMenu.mention.start) + inp.value.slice(inp.cursor);
+        inp.cursor = mentionMenu.mention.start;
+        st.mentionIndex = 0;
+        this.requestRender();
       } else if (st.input.value) {
         this.clearInput();
       } else if (st.scroll > 0) {
@@ -921,6 +954,32 @@ export class TuiApp {
     this.requestRender();
   }
 
+  _ensureFileIndex() {
+    if (this.state.fileIndex != null) return;
+    try {
+      this.state.fileIndex = listWorkspaceFiles(this.cwd);
+    } catch {
+      this.state.fileIndex = [];
+    }
+  }
+
+  _completeMention(menu) {
+    const st = this.state;
+    const inp = st.input;
+    const file = menu.matches[menu.sel];
+    if (!file) return;
+    const before = inp.value.slice(0, menu.mention.start);
+    const after = inp.value.slice(inp.cursor);
+    const insert = `@${file} `;
+    inp.value = before + insert + after;
+    inp.cursor = before.length + insert.length;
+    inp.historyIndex = -1;
+    inp.draft = '';
+    st.mentionIndex = 0;
+    st.slashIndex = 0;
+    this.requestRender();
+  }
+
   insertInput(text, { paste = false } = {}) {
     const inp = this.state.input;
     let t = sanitizeTerminal(paste ? text : String(text ?? ''));
@@ -930,6 +989,7 @@ export class TuiApp {
       return;
     }
     this._applyEdit(Ed.insertAt(inp.value, inp.cursor, t));
+    if (this.state.fileIndex == null && activeMention(inp.value, inp.cursor)) this._ensureFileIndex();
   }
 
   historyPrev() {
@@ -991,6 +1051,7 @@ export class TuiApp {
 
   abortRun() {
     const st = this.state;
+    if (st.overlay?.type === 'queue') st.overlay = null;
     if (st.runAbort) {
       st.runAbort.abort();
       const dropped = (st.queued || []).length;
@@ -1095,6 +1156,9 @@ export class TuiApp {
         break;
       case 'retry':
         this.retryLastTurn();
+        break;
+      case 'queue':
+        this.openQueueOverlay();
         break;
       case 'login':
         this.handleLoginCommand(args);
@@ -2142,15 +2206,17 @@ export class TuiApp {
   openModelPicker() {
     const entries = this.buildModelEntries();
     const hasReady = entries.some((e) => e.kind !== 'auto' && e.configured);
-    const tab = hasReady ? 'ready' : 'all';
+    // Session memory: reopen where you left off (tab + search text).
+    const mem = this.state.pickerMemory || null;
+    const tab = mem?.tab && ['ready', 'free', 'favorites', 'all'].includes(mem.tab) ? mem.tab : hasReady ? 'ready' : 'all';
     const overlay = {
       type: 'model',
       entries,
-      query: '',
+      query: typeof mem?.query === 'string' ? mem.query : '',
       index: 0,
       tab,
-      freeOnly: false,
-      favoritesOnly: false,
+      freeOnly: tab === 'free',
+      favoritesOnly: tab === 'favorites',
       refreshing: false,
       error: null,
     };
@@ -2204,11 +2270,15 @@ export class TuiApp {
     const filtered = pickerFilteredEntries(ov);
     const sel = Math.max(0, Math.min(Math.max(0, filtered.length - 1), ov.index || 0));
     const tabs = ['ready', 'free', 'favorites', 'all'];
+    const remember = () => {
+      this.state.pickerMemory = { tab: ov.tab, query: ov.query || '' };
+    };
     const setTab = (next) => {
       ov.tab = next;
       ov.freeOnly = next === 'free';
       ov.favoritesOnly = next === 'favorites';
       ov.index = 0;
+      remember();
       this.requestRender();
     };
     if (k === 'escape' || k === 'ctrl-c') {
@@ -2296,6 +2366,7 @@ export class TuiApp {
       if (t) {
         ov.query = (ov.query || '') + t;
         ov.index = 0;
+        remember();
         this.requestRender();
       }
       return;
@@ -2305,12 +2376,14 @@ export class TuiApp {
       arr.pop();
       ov.query = arr.join('');
       ov.index = 0;
+      remember();
       this.requestRender();
       return;
     }
     if (k === 'ctrl-u') {
       ov.query = '';
       ov.index = 0;
+      remember();
       this.requestRender();
       return;
     }
@@ -2433,7 +2506,22 @@ export class TuiApp {
     if (st.running || st.compacting || this.disposed) return;
     if (!this.session) this.session = newSession({ cwd: this.cwd, model: st.modelSpec, mode: st.mode });
     this.session.cwd = this.cwd;
-    if (appendUserItem) st.items.push({ type: 'user', text: displayText ?? promptText, at: Date.now() });
+    const shownText = displayText ?? promptText;
+    const attachmentNotices = [];
+    if (appendSessionUser && typeof promptText === 'string' && promptText.includes('@')) {
+      const expanded = expandFileMentions(promptText, { cwd: this.cwd, roots: this.permissions?.roots?.() || [this.cwd] });
+      if (expanded.attached.length || expanded.skipped.length) {
+        promptText = expanded.text;
+        if (expanded.attached.length) {
+          attachmentNotices.push({ level: 'info', text: `Attached ${expanded.attached.length} file${expanded.attached.length === 1 ? '' : 's'}: ${expanded.attached.map((a) => a.path).join(', ')}` });
+        }
+        for (const skipped of expanded.skipped) {
+          attachmentNotices.push({ level: 'warn', text: `@${skipped.path} not attached (${skipped.reason})` });
+        }
+      }
+    }
+    if (appendUserItem) st.items.push({ type: 'user', text: shownText, at: Date.now() });
+    for (const notice of attachmentNotices) st.items.push({ type: 'notice', level: notice.level, text: notice.text });
     st.scroll = 0;
     st.running = true;
     st.runStartedAt = Date.now();
@@ -2446,7 +2534,7 @@ export class TuiApp {
     try {
       const res = await runAgent({
         prompt: appendSessionUser ? promptText : null,
-        displayText: appendSessionUser ? displayText ?? promptText : null,
+        displayText: appendSessionUser ? shownText : null,
         session: this.session,
         store: this.store,
         config: this.config,
@@ -2479,12 +2567,102 @@ export class TuiApp {
     }
   }
 
+  openQueueOverlay() {
+    const st = this.state;
+    if (!st.queued?.length) {
+      this.toast('Queue is empty — type a message and press Enter while the agent runs to queue it.', 'info', 3000);
+      return;
+    }
+    st.overlay = { type: 'queue', index: 0 };
+    this.requestRender();
+  }
+
+  handleQueueKey(key) {
+    const st = this.state;
+    const ov = st.overlay;
+    if (!ov || ov.type !== 'queue') return;
+    const q = st.queued || [];
+    const clamp = () => {
+      ov.index = q.length ? Math.max(0, Math.min(q.length - 1, ov.index || 0)) : 0;
+    };
+    clamp();
+    const k = key.name;
+    const close = () => {
+      st.overlay = null;
+      this.requestRender();
+    };
+    if (k === 'escape') return close();
+    if (k === 'ctrl-c') {
+      close();
+      this.abortRun();
+      return;
+    }
+    if (k === 'up' || k === 'history-prev' || k === 'wheel-up' || (k === 'text' && key.text === 'k')) {
+      if (q.length) ov.index = (ov.index - 1 + q.length) % q.length;
+      this.requestRender();
+      return;
+    }
+    if (k === 'down' || k === 'history-next' || k === 'wheel-down' || (k === 'text' && key.text === 'j')) {
+      if (q.length) ov.index = (ov.index + 1) % q.length;
+      this.requestRender();
+      return;
+    }
+    if (k === 'pageup' || k === 'pagedown') {
+      ov.index += k === 'pageup' ? -3 : 3;
+      clamp();
+      this.requestRender();
+      return;
+    }
+    if (k === 'shift-up' || k === 'shift-down') {
+      const dir = k === 'shift-up' ? -1 : 1;
+      const target = ov.index + dir;
+      if (target >= 0 && target < q.length) {
+        const [item] = q.splice(ov.index, 1);
+        q.splice(target, 0, item);
+        ov.index = target;
+      }
+      this.requestRender();
+      return;
+    }
+    if (k === 'backspace' || k === 'delete') {
+      if (!q.length) return;
+      q.splice(ov.index, 1);
+      clamp();
+      if (!q.length) {
+        close();
+        this.toast('Queue cleared.', 'info', 1800);
+      } else {
+        this.toast(`Removed queued message — ${q.length} left`, 'info', 1600);
+        this.requestRender();
+      }
+      return;
+    }
+    if (k === 'enter') {
+      if (!q.length) return close();
+      const [text] = q.splice(ov.index, 1);
+      st.overlay = null;
+      const inp = st.input;
+      inp.value = text;
+      inp.cursor = text.length;
+      inp.historyIndex = -1;
+      inp.draft = '';
+      st.slashIndex = 0;
+      this.toast(st.running ? 'Editing queued message in the composer — Enter re-queues it' : 'Editing queued message in the composer — Enter sends it', 'info', 2800);
+      this.requestRender();
+      return;
+    }
+  }
+
   /** Start the next queued prompt (if any) once the current run finishes. */
   drainQueue() {
     const st = this.state;
     if (this.disposed || st.compacting) return;
     const next = st.queued?.shift();
     if (next) {
+      if (st.overlay?.type === 'queue') {
+        if (!st.queued.length) st.overlay = null;
+        else st.overlay.index = Math.max(0, Math.min(st.queued.length - 1, st.overlay.index || 0));
+      }
       this.toast('Running queued message…', 'info', 1400);
       this._runAsync(this.startAgentTurn(next));
     }
