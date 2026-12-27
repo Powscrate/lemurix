@@ -603,3 +603,80 @@ test('sessions: store saves, lists, loads by prefix, deletes and exports markdow
 
 // Keep unused helper import checked.
 void baseHandler;
+
+test('agent: image prompts fail fast with a clear error when no vision model is connected', async () => {
+  const { ws, store } = setup();
+  let chatCalled = false;
+  const mock = await startMock(async (req, res) => {
+    if (req.url === '/v1/models') return sendJson(res, 200, { data: [{ id: 'mock-model', context_length: 32000 }] });
+    if (req.url === '/v1/chat/completions') {
+      chatCalled = true;
+      return sendSSE(res, textAnswer(['should not happen']));
+    }
+    sendJson(res, 404, {});
+  });
+  try {
+    const config = makeConfig({ mock: mockDef(mock.url) }, ['mock']);
+    const session = newSession({ cwd: ws });
+    const permissions = new PermissionManager({ cwd: ws, mode: 'auto', extraRoots: [] });
+    const events = [];
+    const res = await runAgent({
+      prompt: '[image: shot.png] what is this?',
+      images: [{ path: 'shot.png', mediaType: 'image/png', data: 'QUJD' }],
+      session, store, config, permissions, workspace: ws, emit: (e) => events.push(e),
+    });
+    assert.equal(res.finishReason, 'error');
+    assert.equal(chatCalled, false, 'no request is sent to a text-only model');
+    const err = events.find((e) => e.type === 'error');
+    assert.equal(err.code, 'vision_unsupported');
+    assert.match(err.message, /none of your connected models can see images/);
+    assert.equal(session.messages[0].images.length, 1, 'the prompt (and its image) is still recorded');
+  } finally {
+    await mock.close();
+  }
+});
+
+test('agent: image prompts reach a vision-capable model as multimodal parts', async () => {
+  const { ws, store } = setup();
+  let seenBody = null;
+  const mock = await startMock(async (req, res, body) => {
+    if (req.url === '/v1/models') return sendJson(res, 200, { data: [{ id: 'gpt-4o-mini', context_length: 128000 }] });
+    if (req.url === '/v1/chat/completions') {
+      seenBody = body;
+      return sendSSE(res, textAnswer(['a red square']));
+    }
+    sendJson(res, 404, {});
+  });
+  try {
+    const config = makeConfig({ mock: mockDef(mock.url, { id: 'gpt-4o-mini' }) }, ['mock']);
+    const session = newSession({ cwd: ws });
+    const permissions = new PermissionManager({ cwd: ws, mode: 'auto', extraRoots: [] });
+    const res = await runAgent({
+      prompt: '[image: shot.png] what color?',
+      images: [{ path: 'shot.png', mediaType: 'image/png', data: 'QUJD' }],
+      session, store, config, permissions, workspace: ws, emit: () => {},
+    });
+    assert.equal(res.finishReason, 'complete');
+    const user = seenBody.messages.find((m) => m.role === 'user');
+    assert.ok(Array.isArray(user.content), 'user content is multimodal parts');
+    assert.equal(user.content[0].type, 'text');
+    assert.equal(user.content[1].type, 'image_url');
+    assert.equal(user.content[1].image_url.url, 'data:image/png;base64,QUJD');
+  } finally {
+    await mock.close();
+  }
+});
+
+test('sessions: store.rename updates titles by id/prefix and validates input', async () => {
+  const { ws, store } = setup();
+  const s1 = newSession({ cwd: ws });
+  s1.title = 'Generated from prompt';
+  s1.messages.push({ role: 'user', content: 'hello' });
+  store.save(s1);
+  const renamed = store.rename(s1.id.slice(0, 14), '  My   project  ');
+  assert.equal(renamed.title, 'My project');
+  assert.equal(store.load(s1.id).title, 'My project');
+  assert.equal(store.list({ cwd: ws })[0].title, 'My project');
+  assert.throws(() => store.rename(s1.id, '   '), /cannot be empty/);
+  assert.throws(() => store.rename('ses_missing000', 'Nope'), /Session not found/);
+});

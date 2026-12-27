@@ -22,6 +22,8 @@ export const TUI_COMMANDS = [
   { name: 'think', args: '', desc: 'Toggle expanded model reasoning' },
   { name: 'copy', args: '', desc: 'Copy the last answer (or open copy viewer with Alt+C)' },
   { name: 'queue', args: '', desc: 'Manage queued messages — reorder, edit or remove them' },
+  { name: 'diff', args: '', desc: 'Show working-tree changes (git diff + untracked files)' },
+  { name: 'edit', args: '', desc: 'Edit the current prompt in your $EDITOR (Ctrl+X)' },
   { name: 'quit', args: '', desc: 'Exit Lemurix' },
 ];
 

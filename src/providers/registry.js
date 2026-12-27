@@ -36,6 +36,15 @@ export const PROVIDER_ORDER = [
   'moonshot',
   'minimax',
   'cloudflare',
+  'puter',
+  'llm7',
+  'aihubmix',
+  'tokenhub',
+  'volcengine',
+  'bytez',
+  'gonka',
+  'ai302',
+  'ollama-cloud',
   'pollinations',
   'ollama',
   'lmstudio',
@@ -314,6 +323,167 @@ export const BUILTIN_PROVIDERS = [
       { id: '@cf/openai/gpt-oss-120b', name: 'GPT-OSS 120B (Workers AI)', context: 131072, free: true, recommended: true, tags: ['reasoning'] },
       { id: '@cf/qwen/qwen3-30b-a3b-fp8', name: 'Qwen3 30B (Workers AI)', context: 131072, free: true, tags: ['coding', 'fast'] },
       { id: '@cf/meta/llama-3.3-70b-instruct-fp8-fast', name: 'Llama 3.3 70B (Workers AI)', context: 131072, free: true, tags: ['fast'] },
+    ],
+  },
+  {
+    id: 'puter',
+    name: 'Puter',
+    baseUrl: 'https://api.puter.com/puterai/openai/v1',
+    envKeys: ['PUTER_AUTH_TOKEN'],
+    keysUrl: 'https://puter.com/dashboard',
+    homepage: 'https://puter.com',
+    tier: 'free',
+    tierLabel: 'Free via your Puter account',
+    requiresKey: true,
+    freeNote:
+      'Puter\'s OpenAI-compatible gateway ("User Pays"): requests bill to your free Puter account, so there is no per-token bill from Lemurix. Paste an auth token from the Puter dashboard. Model availability follows your account; the live list loads when connected.',
+    staticModels: [
+      { id: 'gpt-5-mini', name: 'GPT-5 Mini (Puter)', context: 400000, free: true, tools: true, recommended: true, tags: ['coding', 'agentic'] },
+      { id: 'claude-sonnet-4-5', name: 'Claude Sonnet 4.5 (Puter)', context: 200000, free: true, tools: true, tags: ['coding'] },
+    ],
+  },
+  {
+    id: 'llm7',
+    name: 'LLM7.io',
+    shortName: 'LLM7',
+    baseUrl: 'https://api.llm7.io/v1',
+    envKeys: ['LLM7_API_KEY'],
+    keysUrl: 'https://llm7.io/dashboard',
+    homepage: 'https://llm7.io',
+    tier: 'free',
+    tierLabel: 'Free · keyless (best-effort)',
+    requiresKey: false,
+    freeNote:
+      'Anonymous free lane: turbo-class models answer with no key at all, but limits are unpublished and rotate. The gateway moved pay-as-you-go in late 2026, so treat this as a best-effort bonus lane, not a primary provider. A free LLM7 token (LLM7_API_KEY) raises limits when offered.',
+    staticModels: [
+      { id: 'gpt-oss:20b', name: 'GPT-OSS 20B (LLM7)', context: 131072, free: true, tools: true, recommended: true, tags: ['fast', 'coding'] },
+      { id: 'codestral-latest', name: 'Codestral (LLM7)', context: 256000, free: true, tools: true, tags: ['coding'] },
+      { id: 'mistral-nemo', name: 'Mistral Nemo (LLM7)', context: 128000, free: true, tools: true, tags: ['fast'] },
+    ],
+  },
+  {
+    id: 'aihubmix',
+    name: 'AiHubMix',
+    baseUrl: 'https://aihubmix.com/v1',
+    envKeys: ['AIHUBMIX_API_KEY'],
+    keysUrl: 'https://aihubmix.com/apikeys',
+    homepage: 'https://aihubmix.com',
+    tier: 'free',
+    tierLabel: '42 free models · no card to start',
+    requiresKey: true,
+    dynamic: 'aihubmix-free',
+    freeNote:
+      '42 genuinely free models (GLM 5.x, MiniMax M3, MiMo…) served at $0: every account starts with 10 trial calls and no card; a one-time $1 top-up switches the free catalog to permanent daily quotas (100 requests/day, 10/min, 1M tokens/day). Lemurix lists only *-free models from the live catalog.',
+    staticModels: [
+      { id: 'coding-glm-5.3-free', name: 'GLM 5.3 Coding (free)', context: 1048576, free: true, tools: true, recommended: true, tags: ['coding', 'agentic'] },
+      { id: 'coding-glm-5.3-flash-free', vision: true, name: 'GLM 5.3 Flash (free)', context: 1000000, free: true, tools: true, tags: ['fast', 'coding'] },
+      { id: 'coding-glm-5.4-free', vision: true, name: 'GLM 5.4 (free)', context: 1048576, free: true, tools: true, tags: ['coding', 'agentic'] },
+      { id: 'coding-minimax-m3-free', name: 'MiniMax M3 Coding (free)', context: 1000000, free: true, tools: true, tags: ['coding'] },
+      { id: 'xiaomi-mimo-v2.6-pro-free', name: 'MiMo V2.6 Pro (free)', context: 262144, free: true, tools: true, tags: ['reasoning', 'coding'] },
+      { id: 'coding-glm-5.2-free', name: 'GLM 5.2 (free)', context: 1000000, free: true, tools: true, tags: ['coding'] },
+      { id: 'coding-glm-5.1-free', name: 'GLM 5.1 (free)', context: 200000, free: true, tools: true, tags: ['coding'] },
+      { id: 'agents-a1-free', vision: true, name: 'Agents A1 (free)', context: 262144, free: true, tools: true, tags: ['agentic'] },
+    ],
+  },
+  {
+    id: 'tokenhub',
+    name: 'Tencent TokenHub',
+    shortName: 'TokenHub',
+    baseUrl: 'https://tokenhub-intl.tencentcloudmaas.com/v1',
+    envKeys: ['TENCENT_TOKENHUB_API_KEY', 'TOKENHUB_API_KEY'],
+    keysUrl: 'https://console.tencentcloud.com/tokenhub',
+    homepage: 'https://www.tencentcloud.com/products/tokenhub',
+    tier: 'trial',
+    tierLabel: '1M free tokens per model (trial)',
+    requiresKey: true,
+    freeNote:
+      'Tencent\'s international TokenHub endpoint grants 1M free tokens per model (shared per account, 1-year validity; real-name verification required). It aggregates DeepSeek, GLM, Kimi and Hunyuan models — Lemurix loads the live list. In China use https://tokenhub.tencentmaas.com/v1 instead.',
+    staticModels: [],
+  },
+  {
+    id: 'volcengine',
+    name: 'Volcengine Ark',
+    shortName: 'Volcengine',
+    baseUrl: 'https://ark.cn-beijing.volces.com/api/v3',
+    envKeys: ['ARK_API_KEY', 'VOLCENGINE_API_KEY'],
+    keysUrl: 'https://console.volcengine.com/ark',
+    homepage: 'https://www.volcengine.com/product/ark',
+    tier: 'trial',
+    tierLabel: '500k free tokens per model',
+    requiresKey: true,
+    freeNote:
+      'Ark grants 500k free inference tokens per model after identity verification (30-day window; enable each model in the console first). Lemurix loads the live list; endpoint IDs (ep-…) also work if you paste one as the model.',
+    staticModels: [
+      { id: 'doubao-seed-1-6-250615', name: 'Doubao Seed 1.6', context: 256000, free: false, tools: true, recommended: true, tags: ['coding', 'agentic'] },
+    ],
+  },
+  {
+    id: 'bytez',
+    name: 'Bytez',
+    baseUrl: 'https://api.bytez.com/models/v2/openai/v1',
+    envKeys: ['BYTEZ_API_KEY'],
+    keysUrl: 'https://bytez.com/api',
+    homepage: 'https://bytez.com',
+    tier: 'credits',
+    tierLabel: '$1 free credit every 4 weeks',
+    requiresKey: true,
+    freeNote:
+      'Free plan, no card: $1 of credit refreshed every 4 weeks. Open models up to 7B (1 concurrent request); closed models at provider price +2%. A renewable trickle — good for sampling their huge open-model catalog.',
+    staticModels: [
+      { id: 'Qwen/Qwen3-4B', name: 'Qwen3 4B (Bytez)', context: 131072, free: false, tools: true, recommended: true, tags: ['fast', 'coding'] },
+    ],
+  },
+  {
+    id: 'gonka',
+    name: 'Gonka',
+    baseUrl: 'https://api.proxy.gonka.gg/v1',
+    envKeys: ['GONKA_API_KEY'],
+    keysUrl: 'https://proxy.gonka.gg/dashboard',
+    homepage: 'https://gonka.gg',
+    tier: 'credits',
+    tierLabel: '1M free tokens on signup',
+    requiresKey: true,
+    freeNote:
+      'Decentralized inference network behind Gonka\'s proxy: registration starts you with 1M free tokens, then usage bills per token. Models come and go with the network — Lemurix loads the live list.',
+    staticModels: [
+      { id: 'zai-org/GLM-5.3-Flash', name: 'GLM 5.3 Flash (Gonka)', context: 200000, free: false, tools: true, tags: ['fast', 'coding'] },
+      { id: 'deepseek-ai/DeepSeek-V4-Flash', name: 'DeepSeek V4 Flash (Gonka)', context: 1048576, free: false, tools: true, tags: ['coding', 'reasoning'] },
+    ],
+  },
+  {
+    id: 'ai302',
+    name: '302.AI',
+    shortName: '302.AI',
+    baseUrl: 'https://api.302.ai/v1',
+    envKeys: ['AI302_API_KEY', 'API_302_KEY'],
+    keysUrl: 'https://dash.302.ai/',
+    homepage: 'https://302.ai',
+    tier: 'credits',
+    tierLabel: 'PAYG · ~$5 minimum top-up',
+    requiresKey: true,
+    freeNote:
+      'Pay-as-you-go aggregator (about $5 minimum top-up; balance never expires, new accounts sometimes receive a small grant). No standing free tier — only connect it if you already fund 302.AI.',
+    staticModels: [
+      { id: 'gpt-4o-mini', name: 'GPT-4o Mini (302.AI)', context: 128000, free: false, tools: true, tags: ['fast'] },
+      { id: 'deepseek-v3', name: 'DeepSeek V3 (302.AI)', context: 131072, free: false, tools: true, tags: ['coding'] },
+    ],
+  },
+  {
+    id: 'ollama-cloud',
+    name: 'Ollama Cloud',
+    shortName: 'Ollama Cloud',
+    baseUrl: 'https://ollama.com/v1',
+    envKeys: ['OLLAMA_API_KEY'],
+    keysUrl: 'https://ollama.com/settings/keys',
+    homepage: 'https://ollama.com/cloud',
+    tier: 'credits',
+    tierLabel: 'Ollama Cloud · pay-as-you-go',
+    requiresKey: true,
+    freeNote:
+      'Ollama\'s hosted cloud models (gpt-oss:120b-cloud, qwen3-coder:480b-cloud…). The free cloud tier ended in late 2026 — usage now draws prepaid credits, so this is not free. Local Ollama stays free and unlimited.',
+    staticModels: [
+      { id: 'gpt-oss:120b-cloud', name: 'GPT-OSS 120B Cloud', context: 131072, free: false, tools: true, recommended: true, tags: ['reasoning'] },
+      { id: 'qwen3-coder:480b-cloud', name: 'Qwen3 Coder 480B Cloud', context: 262144, free: false, tools: true, tags: ['coding', 'agentic'] },
     ],
   },
   {
@@ -923,6 +1093,7 @@ export function normalizeModel(m, provider) {
     context: Number(m.context) || null,
     free: m.free === undefined ? null : m.free,
     tools: m.tools === undefined || m.tools === null ? null : Boolean(m.tools),
+    vision: m.vision === undefined || m.vision === null ? null : Boolean(m.vision),
     recommended: Boolean(m.recommended),
     tags: Array.isArray(m.tags) ? m.tags : [],
     note: m.note || '',
@@ -932,6 +1103,32 @@ export function normalizeModel(m, provider) {
 // Non-chat / non-tool model families that must never enter the coding catalog.
 const NON_TOOL_RE =
   /(whisper|tts|text-to-speech|speech|transcribe|audio|realtime|embed|embedding|rerank|moderation|guard|safeguard|safety|orpheus|lyria|imagen|dall-?e|sora|veo|aqa|ocr|vision-encoder|reranker|classifier|reward|codex-mini|computer-use|antigravity|deep-research|customtools|nano-banana|translate|summarise|solaria|kokoro|stable-diffusion|image|live-preview|-live\b|robotics|decision-\d|bge-|minilm|paraphrase|gte-|jina-)/i;
+
+/**
+ * Can this model accept image input? Explicit `vision` flags win; otherwise
+ * a conservative family heuristic (Gemini, GPT-4o/5-class, Claude 3+, Qwen-VL,
+ * GLM-4V, Llama vision/4, Pixtral, Kimi-VL, Gemma 3+…). Unknown models are
+ * treated as text-only so image turns fail over to a capable model instead of
+ * erroring mid-request.
+ */
+export function modelSupportsVision(provider, model) {
+  if (!model) return false;
+  if (model.vision === true) return true;
+  if (model.vision === false) return false;
+  const raw = String(model.id || model.model || '');
+  const id = raw.toLowerCase().replace(/^models\//, '');
+  if (!id) return false;
+  if (/(embed|tts|transcri|audio|whisper|imagen|nano-banana|image-gen|dall-?e|sora|veo|rerank)/.test(id)) return false;
+  if (/(^|\/)gemini-/.test(id)) return true;
+  if (/(^|\/)gpt-4o|(^|\/)gpt-4\.1|(^|\/)gpt-5|chatgpt-4o/.test(id)) return true;
+  if (/(^|\/)o1(-|$)|(^|\/)o3(-|$)|(^|\/)o4(-|$)/.test(id)) return true;
+  if (/(^|\/)claude-(3|4|5|sonnet|opus|haiku)/.test(id)) return true;
+  if (/qwen\d*(\.\d+)?-vl/.test(id)) return true;
+  if (/(^|\/)glm-4(\.\d+)?v(-|$)/.test(id)) return true;
+  if (/(^|\/)gemma-[34]/.test(id)) return true;
+  if (/llama-?3\.2-vision|llama-4|llava|moondream|internvl|minicpm-v|pixtral|kimi-vl|phi-3-vision|phi-4-vision/.test(id)) return true;
+  return false;
+}
 
 export function isToolCapableModelId(id, name = '', providerId = '') {
   const s = `${id} ${name}`.toLowerCase();

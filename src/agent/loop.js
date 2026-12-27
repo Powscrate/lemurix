@@ -1,4 +1,5 @@
 import { resolveCandidates, candidateCredentialLabel } from '../providers/router.js';
+import { modelSupportsVision } from '../providers/registry.js';
 import { recordCredentialFailure, recordCredentialSuccess } from '../auth.js';
 import { getCatalog } from '../providers/catalog.js';
 import { streamChat } from '../providers/client.js';
@@ -153,6 +154,7 @@ function pickOrderedCandidates(baseCandidates, activeSpec, session, activeCreden
 export async function runAgent({
   prompt = null,
   displayText = null,
+  images = null,
   session,
   store = null,
   config,
@@ -175,6 +177,9 @@ export async function runAgent({
   if (typeof prompt === 'string' && prompt.length) {
     if (!session.title || session.title === 'New session') session.title = makeTitle(prompt);
     const userMsg = { role: 'user', content: prompt, at: Date.now() };
+    if (Array.isArray(images) && images.length) {
+      userMsg.images = images.filter((i) => i?.data).map((i) => ({ path: i.path || '', mediaType: i.mediaType || 'image/png', data: i.data }));
+    }
     // Hidden prompts (e.g. /init) keep a short display label for transcript replay/retry.
     if (displayText && displayText !== prompt) userMsg.displayText = displayText;
     session.messages.push(userMsg);
@@ -223,11 +228,26 @@ export async function runAgent({
     return finish('error', { error: message });
   }
 
-  const baseCandidates = resolved.candidates;
+  let baseCandidates = resolved.candidates;
   if (!baseCandidates.length) {
     const message = describeUnavailable(resolved.notes);
     emit({ type: 'error', message, code: 'no_provider' });
     return finish('error', { error: message });
+  }
+  // Attached images need a vision-capable model: prefer capable candidates,
+  // and say so plainly instead of failing every request with a 400.
+  const lastUser = [...session.messages].reverse().find((m) => m?.role === 'user');
+  if (Array.isArray(lastUser?.images) && lastUser.images.length) {
+    const visionCandidates = baseCandidates.filter((c) => modelSupportsVision(c.provider, c.modelMeta || { id: c.model }));
+    if (!visionCandidates.length) {
+      const message = `This prompt includes ${lastUser.images.length} image${lastUser.images.length === 1 ? '' : 's'}, but none of your connected models can see images. Connect a vision model (e.g. the free Gemini tier, or a GPT-4o/5-class model via OpenRouter), pick one with /model, or remove the @image mention.`;
+      emit({ type: 'error', message, code: 'vision_unsupported' });
+      return finish('error', { error: message });
+    }
+    if (visionCandidates.length < baseCandidates.length && requestedSpec === 'auto') {
+      emit({ type: 'notice', level: 'info', message: `Image${lastUser.images.length === 1 ? '' : 's'} attached — using a vision-capable model (${visionCandidates[0].spec}).` });
+    }
+    baseCandidates = visionCandidates;
   }
   // If the user explicitly asked for something unavailable but failover found
   // another provider, tell them once.

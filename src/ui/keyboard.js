@@ -39,6 +39,9 @@ const CSI_KEYS = new Map(
     '\x1b\n': 'newline',
     '\x1bOP': 'f1',
     '\x1b[11~': 'f1',
+    '\x1bOQ': 'f2',
+    '\x1b[12~': 'f2',
+    '\x1br': 'alt-r',
     '\x1bm': 'alt-m',
     '\x1bs': 'alt-s',
     '\x1bl': 'alt-l',
@@ -77,6 +80,7 @@ const CONTROL_KEYS = new Map([
   ['\x14', 'ctrl-t'],
   ['\x0f', 'ctrl-o'],
   ['\x07', 'ctrl-g'],
+  ['\x18', 'ctrl-x'],
   ['\x1a', 'ctrl-z'],
 ]);
 

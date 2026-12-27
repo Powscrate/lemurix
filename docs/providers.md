@@ -145,6 +145,23 @@ lemurix models --free     # only genuinely free models across providers
 - Base URL: `https://text.pollinations.ai/openai` · no key needed (optional free key: <https://enter.pollinations.ai>)
 - GPT-OSS 20B on the anonymous lane, limited to roughly one request per 45 seconds per IP. Best-effort legacy service — Lemurix keeps it as the last resort in `auto`, after local providers.
 
+### Newer free gateways (December 2026)
+
+All verified against current pricing/docs; tiers stay honest — Lemurix never labels grant-funded models "free".
+
+- **AiHubMix** — `https://aihubmix.com/v1`, env `AIHUBMIX_API_KEY`. 42 genuinely free models (GLM 5.x coding, MiniMax M3, MiMo…): 10 trial calls with no card, then a one-time $1 top-up switches the free catalog to permanent daily quotas (100 requests/day, 10/min, 1M tokens/day). Lemurix lists only zero-price `*-free` models from the live catalog (dynamic `aihubmix-free`).
+- **Puter** — `https://api.puter.com/puterai/openai/v1`, env `PUTER_AUTH_TOKEN` (from your Puter dashboard). Puter's "User Pays" gateway bills requests to your free Puter account, so there is no per-token bill from Lemurix itself.
+- **LLM7.io** — `https://api.llm7.io/v1`, no key needed for the anonymous lane (optional `LLM7_API_KEY`). Turbo-class models answer anonymously, but limits are unpublished/rotating and the gateway went pay-as-you-go in late 2026 — treat it as a best-effort bonus lane, not a migration target.
+- **Bytez** — `https://api.bytez.com/models/v2/openai/v1`, env `BYTEZ_API_KEY`. Free plan grants $1 of credit every 4 weeks (open models up to 7B; closed models at provider price +2%), no card required.
+- **Gonka** — `https://api.proxy.gonka.gg/v1`, env `GONKA_API_KEY`. Decentralized inference network behind Gonka's proxy: 1M free tokens on signup, then per-token billing. Model availability follows the network; Lemurix loads the live list.
+
+### Trial-token hosts (country endpoints) and honest PAYG
+
+- **Tencent TokenHub** — `https://tokenhub-intl.tencentcloudmaas.com/v1`, env `TENCENT_TOKENHUB_API_KEY`. 1M free tokens per model (shared per account, 1-year validity; real-name verification required). Aggregates DeepSeek/GLM/Kimi/Hunyuan. China endpoint: `https://tokenhub.tencentmaas.com/v1`.
+- **Volcengine Ark** — `https://ark.cn-beijing.volces.com/api/v3`, env `ARK_API_KEY`. 500k free inference tokens per model after identity verification (30-day window; enable models in the console first). Endpoint IDs (`ep-…`) work as model names too.
+- **302.AI** — `https://api.302.ai/v1`, env `AI302_API_KEY`. Pure pay-as-you-go (~$5 minimum top-up, balance never expires); no standing free tier.
+- **Ollama Cloud** — `https://ollama.com/v1`, env `OLLAMA_API_KEY`. Ollama's hosted `*-cloud` models. The free cloud tier ended in late 2026 — usage now draws prepaid credits, so this is **not** free (local Ollama remains free and unlimited).
+
 ### Credit-based hosts (starter credits, then pay-as-you-go)
 
 These grant a small free credit so you can try their catalogs; models are **never** labelled free in Lemurix's picker free sections.

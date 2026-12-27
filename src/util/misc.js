@@ -71,6 +71,10 @@ export function estimateMessageTokens(m) {
     }
   }
   if (m.reasoning) n += Math.min(2000, estimateTokens(m.reasoning));
+  // Vision input is billed per image (provider-dependent, roughly 250-1500
+  // tokens); a flat estimate keeps context trimming honest without pretending
+  // precision. Stored base64 is deliberately NOT counted char-by-char.
+  if (Array.isArray(m.images)) n += 1000 * m.images.length;
   return n;
 }
 

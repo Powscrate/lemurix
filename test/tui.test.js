@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { spawnSync } from 'node:child_process';
 
 import { KeyStream } from '../src/ui/keyboard.js';
 import { clipboardSequence } from '../src/ui/clipboard.js';
@@ -14,7 +15,7 @@ import {
 } from '../src/ui/render.js';
 import { createPainter, stringWidth, stripAnsi } from '../src/util/ansi.js';
 import { THEME, getGlyphs } from '../src/ui/theme.js';
-import { TuiApp, detectGitBranch } from '../src/ui/tui.js';
+import { TuiApp, detectGitBranch, resolveEditorCommand, runEditorOnFile, readEditedPrompt, getWorkingTreeDiff } from '../src/ui/tui.js';
 import { parseArgv } from '../src/cli.js';
 
 const delay = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -333,7 +334,7 @@ test('render: slash command menu appears only for a bare slash query and selects
   assert.match(f.text, /\/help/);
   assert.match(f.text, /\/model/);
   // selected row follows slashIndex; selecting a command far down scrolls it into view
-  const stLast = baseState({ input: { value: '/', cursor: 1, history: [], historyIndex: -1, draft: '' }, slashIndex: 23 });
+  const stLast = baseState({ input: { value: '/', cursor: 1, history: [], historyIndex: -1, draft: '' }, slashIndex: 25 });
   assert.match(frameLines(stLast, { height: 44 }).text, /❯ \/quit/);
   const st2 = baseState({ input: { value: '/m', cursor: 2, history: [], historyIndex: -1, draft: '' }, slashIndex: 1 });
   const comp = computeComposer(st2, 90, createPainter(0), THEME, getGlyphs(st2.config));
@@ -664,8 +665,11 @@ test('render: help and sessions overlays render and scroll', () => {
   const help = frameLines(baseState({ overlay: { type: 'help', scroll: 0 } }), { height: 41 });
   assert.match(help.text, /Help/);
   assert.match(help.text, /Keyboard/);
-  assert.match(help.text, /Slash commands/);
-  const helpMid = frameLines(baseState({ overlay: { type: 'help', scroll: 40 } }), { height: 30 });
+  const helpSlash = frameLines(baseState({ overlay: { type: 'help', scroll: 30 } }), { height: 41 });
+  assert.match(helpSlash.text, /Slash commands/);
+  assert.match(helpSlash.text, /\/diff/);
+  assert.match(helpSlash.text, /\/edit/);
+  const helpMid = frameLines(baseState({ overlay: { type: 'help', scroll: 42 } }), { height: 30 });
   assert.match(helpMid.text, /Permission modes/);
   const helpBottom = frameLines(baseState({ overlay: { type: 'help', scroll: 9999 } }), { height: 28 });
   assert.match(helpBottom.text, /How Lemurix works/);
@@ -1764,6 +1768,143 @@ test('ux: long finished runs emit a desktop notification; short or opted-out run
     assert.ok(writes.join('').includes('\x07') && !writes.join('').includes('777'), 'ui.notify=bell rings the bell instead');
   } finally {
     process.stdout.write = origWrite;
+    restore();
+  }
+});
+
+test('keyboard: parses Ctrl+X, Alt+R and F2', async () => {
+  const keys = [];
+  const ks = new KeyStream({ onKey: (k) => keys.push(k), escDelayMs: 12 });
+  ks.feed('\x18\x1br\x1b[12~');
+  await delay(40);
+  assert.deepEqual(keys.map((k) => k.name), ['ctrl-x', 'alt-r', 'f2']);
+});
+
+test('editor: resolves $VISUAL/$EDITOR and round-trips an edited prompt', async () => {
+  assert.deepEqual(resolveEditorCommand({ EDITOR: 'code -w' }, 'linux'), { shell: 'code -w' });
+  assert.deepEqual(resolveEditorCommand({ EDITOR: 'vim' }, 'linux'), { command: 'vim', args: [] });
+  assert.deepEqual(resolveEditorCommand({ VISUAL: 'emacs', EDITOR: 'vim' }, 'linux'), { command: 'emacs', args: [] });
+  assert.deepEqual(resolveEditorCommand({}, 'linux'), { command: 'vi', args: [] });
+  assert.deepEqual(resolveEditorCommand({}, 'win32'), { command: 'notepad', args: [] });
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'lemurix-editor-'));
+  try {
+    const script = path.join(tmp, 'fake-editor.sh');
+    fs.writeFileSync(script, '#!/bin/sh\nprintf "appended line\\n" >> "$1"\n', { mode: 0o755 });
+    const file = path.join(tmp, 'prompt.md');
+    fs.writeFileSync(file, 'first line');
+    const res = runEditorOnFile(file, { EDITOR: script }, 'linux');
+    assert.equal(res.status, 0);
+    assert.equal(readEditedPrompt(file), 'first lineappended line');
+    fs.writeFileSync(file, 'a\r\nb\r\n');
+    assert.equal(readEditedPrompt(file), 'a\nb', 'CRLF normalized, one trailing newline dropped');
+    assert.equal(readEditedPrompt(path.join(tmp, 'missing.md')), null);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('diff: getWorkingTreeDiff reports tracked changes, summary and untracked files', async (t) => {
+  if (spawnSync('git', ['--version'], { encoding: 'utf8' }).status !== 0) { t.skip('git not available'); return; }
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'lemurix-diff-'));
+  const repo = path.join(tmp, 'repo');
+  fs.mkdirSync(repo, { recursive: true });
+  const git = (args) => spawnSync('git', args, { cwd: repo, encoding: 'utf8' });
+  try {
+    assert.equal(getWorkingTreeDiff(repo).error, 'not-a-repo');
+    git(['init', '-q']);
+    git(['config', 'user.email', 't@example.com']);
+    git(['config', 'user.name', 'Test']);
+    fs.writeFileSync(path.join(repo, 'a.txt'), 'one\ntwo\n');
+    git(['add', 'a.txt']);
+    git(['commit', '-qm', 'init']);
+    fs.writeFileSync(path.join(repo, 'a.txt'), 'one\nTWO\nthree\n');
+    fs.writeFileSync(path.join(repo, 'notes.txt'), 'scratch\n');
+    const res = getWorkingTreeDiff(repo);
+    assert.equal(res.error, undefined);
+    assert.match(res.summary, /1 file changed/);
+    assert.ok(res.lines.some((l) => l.startsWith('+TWO')), 'added line present');
+    assert.ok(res.lines.some((l) => l.startsWith('-two')), 'removed line present');
+    assert.deepEqual(res.untracked, ['notes.txt']);
+    assert.equal(res.freshRepo, false);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('render: diff overlay shows summary, colored changes and untracked files', () => {
+  const overlay = {
+    type: 'diff', scroll: 0, freshRepo: false, truncated: false,
+    summary: '1 file changed, 1 insertion(+), 1 deletion(-)',
+    lines: ['diff --git a/a.txt b/a.txt', '--- a/a.txt', '+++ b/a.txt', '@@ -1,2 +1,2 @@', ' one', '-two', '+TWO'],
+    untracked: ['notes.txt'],
+  };
+  const f = frameLines(baseState({ overlay }), { height: 26 });
+  assert.match(f.text, /Working-tree changes/);
+  assert.match(f.text, /1 file changed/);
+  assert.match(f.text, /\+TWO/);
+  assert.match(f.text, /Untracked files \(1\)/);
+  assert.match(f.text, /notes\.txt/);
+  const clean = frameLines(baseState({ overlay: { type: 'diff', scroll: 0, lines: [], summary: '', untracked: [], truncated: false, freshRepo: false } }), { height: 20 });
+  assert.match(clean.text, /Working tree is clean/);
+});
+
+test('tui: diff overlay scrolls and closes with q', () => {
+  const { app, restore } = isolatedTui();
+  try {
+    app.state.overlay = { type: 'diff', scroll: 0, lines: Array.from({ length: 60 }, (_, i) => `line ${i}`), summary: '', untracked: [], truncated: false, freshRepo: false };
+    app.onKey({ name: 'pagedown' });
+    assert.ok(app.state.overlay.scroll > 0);
+    app.onKey({ name: 'home' });
+    assert.equal(app.state.overlay.scroll, 0);
+    app.onKey({ name: 'text', text: 'q' });
+    assert.equal(app.state.overlay, null);
+  } finally {
+    restore();
+  }
+});
+
+test('tui: sessions overlay renames a session inline with Alt+R', () => {
+  const { app, restore } = isolatedTui();
+  try {
+    const saved = {
+      version: 1, id: 'ses_rename000001', title: 'Old title', createdAt: Date.now(), updatedAt: Date.now(),
+      cwd: app.cwd, model: 'auto', mode: 'auto',
+      messages: [{ role: 'user', content: 'hi' }],
+      usage: { requests: 0, promptTokens: 0, completionTokens: 0, totalTokens: 0, cachedTokens: 0 },
+    };
+    app.store.save(saved);
+    app.openSessionsOverlay();
+    assert.equal(app.state.overlay.list.length, 1);
+    app.onKey({ name: 'alt-r' });
+    assert.equal(app.state.overlay.rename.id, saved.id);
+    assert.equal(app.state.overlay.rename.value, 'Old title');
+    app.onKey({ name: 'text', text: '!' });
+    app.onKey({ name: 'backspace' });
+    app.onKey({ name: 'text', text: ' — polished' });
+    app.onKey({ name: 'enter' });
+    assert.equal(app.state.overlay.rename, null);
+    assert.equal(app.store.load(saved.id).title, 'Old title — polished');
+    assert.equal(app.state.overlay.list[0].title, 'Old title — polished');
+    // Esc cancels a rename without saving.
+    app.onKey({ name: 'alt-r' });
+    app.onKey({ name: 'text', text: 'XYZ' });
+    app.onKey({ name: 'escape' });
+    assert.equal(app.state.overlay.rename, null);
+    assert.equal(app.store.load(saved.id).title, 'Old title — polished');
+  } finally {
+    restore();
+  }
+});
+
+test('tui: sessions search still starts with r (Alt+R is the rename trigger)', () => {
+  const { app, restore } = isolatedTui();
+  try {
+    app.state.overlay = { type: 'sessions', index: 0, query: '', list: [{ id: 'ses_a', title: 'refactor parser', model: 'auto', messageCount: 3, updatedAt: 1 }] };
+    app.onKey({ name: 'text', text: 'r' });
+    assert.equal(app.state.overlay.query, 'r');
+    assert.equal(app.state.overlay.rename, undefined);
+  } finally {
     restore();
   }
 });

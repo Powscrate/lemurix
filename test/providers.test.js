@@ -566,7 +566,7 @@ test('config: autoOrder migration inserts new free providers without losing user
     const cfg = loadConfig();
     assert.equal(cfg.fallback, false);
     assert.deepEqual(cfg.favorites, ['gemini/models/gemini-2.5-flash']);
-    assert.deepEqual(cfg.autoOrder, ['openrouter', 'kilo', 'vaaya', 'requesty', 'zai', 'opencode-zen', 'ovh', 'novita', 'modelscope', 'groq']);
+    assert.deepEqual(cfg.autoOrder, ['openrouter', 'kilo', 'vaaya', 'requesty', 'aihubmix', 'puter', 'llm7', 'zai', 'opencode-zen', 'ovh', 'novita', 'modelscope', 'tokenhub', 'volcengine', 'bytez', 'gonka', 'ai302', 'ollama-cloud', 'groq']);
   } finally {
     if (prev === undefined) delete process.env.LEMURIX_CONFIG_DIR;
     else process.env.LEMURIX_CONFIG_DIR = prev;
@@ -625,6 +625,7 @@ test('registry: full free-provider roster (cloud free tiers, credits, paid, and 
     'qwen', 'mimo', 'stepfun', 'hyperbolic', 'upstage', 'deepseek', 'moonshot', 'minimax',
     'llamacpp', 'localai', 'vllm', 'sglang', 'aphrodite', 'koboldcpp', 'textgen',
     'gpt4all', 'jan', 'xinference', 'lmdeploy', 'litellm',
+    'puter', 'llm7', 'aihubmix', 'tokenhub', 'volcengine', 'bytez', 'gonka', 'ai302', 'ollama-cloud',
   ]) {
     assert.ok(ids.includes(id), `missing provider ${id}`);
   }
@@ -636,10 +637,20 @@ test('registry: full free-provider roster (cloud free tiers, credits, paid, and 
   assert.ok(getProvider('deepseek', {}).staticModels.every((m) => m.free === false));
   assert.ok(getProvider('moonshot', {}).staticModels.every((m) => m.free === false));
   assert.ok(getProvider('fireworks', {}).staticModels.every((m) => m.free === false));
+  // 2026 additions: genuinely-free lanes mark models free; credit/trial
+  // grants never do (their static lists may be empty when live-only).
+  assert.ok(getProvider('aihubmix', {}).staticModels.every((m) => m.free === true));
+  assert.ok(getProvider('puter', {}).staticModels.every((m) => m.free === true));
+  assert.ok(getProvider('llm7', {}).staticModels.every((m) => m.free === true));
+  assert.equal(getProvider('llm7', {}).requiresKey, false, 'LLM7 anonymous lane needs no key');
+  for (const id of ['volcengine', 'bytez', 'gonka', 'ai302', 'ollama-cloud']) {
+    assert.ok(getProvider(id, {}).staticModels.every((m) => m.free === false), `${id} credit models must not claim free`);
+  }
+  assert.equal(getProvider('ollama-cloud', {}).tier, 'credits', 'Ollama Cloud free tier ended — never label it free');
   assert.equal(getProvider('pollinations', {}).requiresKey, false, 'Pollinations keyless lane needs no key');
   assert.equal(getProvider('ollama', {}).native, 'ollama', 'Ollama uses the native transport');
   assert.ok(getProvider('llamacpp', {}).startHint?.includes('8080'));
-  assert.equal(ids.length, 47);
+  assert.equal(ids.length, 56);
 });
 
 test('health: local model_not_found never cools down, cloud models still do', async () => {
@@ -705,4 +716,27 @@ test('health: clearProviderCooldowns clears only that provider and keeps history
     if (prev === undefined) delete process.env.LEMURIX_CACHE_DIR;
     else process.env.LEMURIX_CACHE_DIR = prev;
   }
+});
+
+test('vision: modelSupportsVision honors explicit flags and known vision families', async () => {
+  const { modelSupportsVision } = await import('../src/providers/registry.js');
+  assert.equal(modelSupportsVision(null, { id: 'gemini-2.5-flash' }), true);
+  assert.equal(modelSupportsVision(null, { id: 'models/gemini-2.5-flash' }), true);
+  assert.equal(modelSupportsVision(null, { id: 'gpt-5-mini' }), true);
+  assert.equal(modelSupportsVision(null, { id: 'gpt-4o-mini' }), true);
+  assert.equal(modelSupportsVision(null, { id: 'claude-sonnet-4-5' }), true);
+  assert.equal(modelSupportsVision(null, { id: 'qwen2.5-vl-32b-instruct' }), true);
+  assert.equal(modelSupportsVision(null, { id: 'zai-org/GLM-4.6V' }), true);
+  assert.equal(modelSupportsVision(null, { id: 'llama3.2-vision:11b' }), true);
+  assert.equal(modelSupportsVision(null, { id: 'deepseek-v4-pro' }), false);
+  assert.equal(modelSupportsVision(null, { id: 'gpt-oss-120b' }), false);
+  assert.equal(modelSupportsVision(null, { id: 'text-embedding-3-small' }), false);
+  assert.equal(modelSupportsVision(null, { id: 'gemini-2.5-flash-tts' }), false, 'audio/TTS variants are not vision chat models');
+  assert.equal(modelSupportsVision(null, { id: 'some-unknown-model', vision: true }), true);
+  assert.equal(modelSupportsVision(null, { id: 'gemini-2.5-flash', vision: false }), false);
+  assert.equal(modelSupportsVision(null, null), false);
+  // AiHubMix free vision models carry the explicit flag in static metadata.
+  const aihub = getProvider('aihubmix', {});
+  assert.equal(aihub.staticModels.find((m) => m.id === 'coding-glm-5.3-flash-free').vision, true);
+  assert.equal(modelSupportsVision(aihub, aihub.staticModels.find((m) => m.id === 'coding-glm-5.3-flash-free')), true);
 });

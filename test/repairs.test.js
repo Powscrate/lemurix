@@ -439,3 +439,91 @@ test('client: local connection reset before any output is retried transparently'
     await mock.close();
   }
 });
+
+test('mentions: image files attach as vision input, fakes and oversize refused', async () => {
+  const { expandFileMentions, MAX_IMAGES_PER_PROMPT } = await import('../src/util/mentions.js');
+  tempEnv('mentions-img');
+  const dir = process.env.LEMURIX_DATA_DIR;
+  const ws = path.join(dir, 'ws');
+  fs.mkdirSync(ws, { recursive: true });
+  const png = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.from('png-body-padding')]);
+  fs.writeFileSync(path.join(ws, 'shot.png'), png);
+  fs.writeFileSync(path.join(ws, 'fake.png'), Buffer.from('this is not a png........'));
+  fs.writeFileSync(path.join(ws, 'anim.gif'), Buffer.from('GIF89a' + 'x'.repeat(20)));
+
+  const ok = expandFileMentions('what is in @shot.png ?', { cwd: ws });
+  assert.equal(ok.images.length, 1);
+  assert.equal(ok.images[0].path, 'shot.png');
+  assert.equal(ok.images[0].mediaType, 'image/png');
+  assert.equal(ok.images[0].data, png.toString('base64'));
+  assert.match(ok.text, /\[image: shot\.png\]/);
+  assert.equal(ok.attached.length, 0, 'images are not inlined as text');
+
+  const gif = expandFileMentions('@anim.gif', { cwd: ws });
+  assert.equal(gif.images[0].mediaType, 'image/gif');
+
+  const fake = expandFileMentions('@fake.png', { cwd: ws });
+  assert.equal(fake.images.length, 0);
+  assert.deepEqual(fake.skipped, [{ path: 'fake.png', reason: 'not a recognizable image' }]);
+
+  const many = expandFileMentions(Array.from({ length: MAX_IMAGES_PER_PROMPT + 1 }, () => '@shot.png').join(' '), { cwd: ws });
+  assert.equal(many.images.length, 1, 'the same image attaches once');
+});
+
+test('mentions: TUI image turn stores images and sends multimodal parts to a vision model', async () => {
+  const { TuiApp } = await import('../src/ui/tui.js');
+  const dir = tempEnv('mentions-tui-img');
+  const ws = path.join(dir, 'ws');
+  fs.mkdirSync(ws, { recursive: true });
+  const png = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.from('png-body-padding')]);
+  fs.writeFileSync(path.join(ws, 'shot.png'), png);
+  let seenBody = null;
+  const mock = await startMock(async (req, res, body) => {
+    if (req.url !== '/v1/chat/completions') return sendJson(res, 404, {});
+    seenBody = body;
+    return sendSSE(res, textAnswer(['a tiny test image']));
+  });
+  let app = null;
+  try {
+    const provider = { ...keyProvider(), baseUrl: mock.url, custom: true, defaultContext: 32000 };
+    const model = { id: 'gpt-4o-mini', name: 'GPT-4o Mini', context: 128000, recommended: true, free: false, tools: true };
+    const catalog = { providers: [provider], byProvider: { mock: { configured: true, source: 'live', models: [model] } } };
+    addStoredCredential('mock', { key: 'one', label: 'One' });
+    app = new TuiApp({
+      parsed: { flags: {}, positionals: [] },
+      ui: {},
+      config: { model: 'auto', mode: 'auto', fallback: true, maxSteps: 2, temperature: 0.2, autoOrder: ['mock'], providers: {}, ui: {} },
+      cwd: ws,
+    });
+    app.flush = () => {};
+    app.cleanup = () => { app.disposed = true; clearTimeout(app._renderTimer); clearTimeout(app._toastTimer); };
+    app.state.catalog = catalog;
+    await app.startAgentTurn('describe @shot.png please');
+    const userMsg = app.session.messages.find((m) => m.role === 'user');
+    assert.match(userMsg.content, /\[image: shot\.png\]/);
+    assert.equal(userMsg.images.length, 1);
+    assert.equal(userMsg.images[0].mediaType, 'image/png');
+    assert.equal(userMsg.displayText, 'describe @shot.png please');
+    assert.ok(app.state.items.some((i) => i.type === 'notice' && /Attached 1 image: shot\.png/.test(i.text)), 'image notice shown');
+    const wire = JSON.stringify(seenBody.messages);
+    assert.match(wire, /"type":"image_url"/, 'model receives an image_url part');
+    assert.match(wire, /data:image\/png;base64,/, 'part carries base64 data');
+  } finally {
+    app?.cleanup();
+    await mock.close();
+  }
+});
+
+test('ollama native: OpenAI image parts translate to base64 images array', async () => {
+  const { toOllamaNativeMessages } = await import('../src/providers/client.js');
+  const out = toOllamaNativeMessages([
+    { role: 'user', content: [{ type: 'text', text: 'look' }, { type: 'image_url', image_url: { url: 'data:image/png;base64,QUJD' } }] },
+    { role: 'user', content: 'raw', images: [{ mediaType: 'image/jpeg', data: 'REVG' }] },
+    { role: 'assistant', content: 'hi' },
+  ]);
+  assert.equal(out[0].content, 'look');
+  assert.deepEqual(out[0].images, ['QUJD']);
+  assert.equal(out[1].content, 'raw');
+  assert.deepEqual(out[1].images, ['REVG']);
+  assert.equal(out[2].images, undefined, 'assistant messages never carry images');
+});
