@@ -1,6 +1,6 @@
 import { MODE_INFO } from '../permissions.js';
 import { displayPath, shortPath } from '../paths.js';
-import { applyAnsiBg, padAnsi, sanitizeTerminal, stringWidth, truncateAnsi, wrapAnsi } from '../util/ansi.js';
+import { applyAnsiBg, padAnsi, sanitizeTerminal, stringWidth, stripAnsi, truncateAnsi, wrapAnsi } from '../util/ansi.js';
 import { formatDuration, formatTokens, parseModelSpec, relativeTime, truncate } from '../util/misc.js';
 import { THEME, MODE_COLORS, providerColor, modelBadge, getGlyphs } from './theme.js';
 import { copyVisibleLines, copySelectionText, normalizedSelection } from './copy.js';
@@ -811,6 +811,40 @@ export function computeComposer(state, contentW, P, theme, glyphs, now = Date.no
  * Reverse prompt history search (Ctrl+R in the composer). Rendered directly
  * above the composer so the user keeps visual context of the conversation.
  */
+/** Visible-cell matches of a transcript find query over rendered lines. */
+function computeFindMatches(lines, query) {
+  const q = String(query || '').toLowerCase();
+  if (!q) return [];
+  const out = [];
+  for (let row = 0; row < lines.length && out.length < 500; row++) {
+    const plain = stripAnsi(lines[row] || '');
+    const lower = plain.toLowerCase();
+    let from = 0;
+    while (out.length < 500) {
+      const idx = lower.indexOf(q, from);
+      if (idx < 0) break;
+      out.push({ row, col: stringWidth(plain.slice(0, idx)), len: stringWidth(plain.slice(idx, idx + q.length)) });
+      from = idx + Math.max(1, q.length);
+    }
+  }
+  return out;
+}
+
+export function renderFindBar(state, width, P, theme, glyphs) {
+  const ts = state.transcriptSearch;
+  if (!ts) return [];
+  const total = state._find?.matches?.length || 0;
+  const idx = Math.max(0, Math.min(Math.max(0, total - 1), ts.index || 0));
+  const q = sanitizeTerminal(ts.query || '');
+  const left = P.fg(theme.accent, 'Find:', { bold: true }) + ' ' + P.fg(theme.text, q) + (P.level > 0 ? P.style(' ', { inverse: true }) : P.fg(theme.accent, '▏'));
+  const count = q ? (total ? `${idx + 1}/${total}` : 'no matches') : '';
+  const right = count ? P.fg(theme.textDim, count) : '';
+  const gap = Math.max(1, width - stringWidth(left) - stringWidth(right));
+  const line1 = '  ' + left + ' '.repeat(gap) + right;
+  const line2 = '  ' + P.fg(theme.textFaint, 'Enter / Ctrl+N next · Ctrl+P prev · ↑↓ scroll · Esc close');
+  return [line1, line2];
+}
+
 export function renderHistorySearch(state, width, P, theme, glyphs, maxHeight = 12) {
   const hs = state.historySearch;
   if (!hs) return [];
@@ -1539,6 +1573,7 @@ function renderHelpOverlay(state, overlay, { width, height, P, theme, glyphs }) 
   row('@path', 'Attach a workspace file to your prompt — Tab completes it, contents are attached on send');
   row('F1', 'Open this help screen');
   row('Ctrl+R', 'Search prompt history (reverse-i-search)');
+  row('Ctrl+F', 'Find text in the transcript — Enter next, Ctrl+P prev, Esc close');
   row('Esc', 'Cancel a run · close overlay · clear input · jump to latest');
   row('Ctrl+C', 'Cancel a run, or press twice to quit');
   row('↑ / ↓ · wheel', 'Scroll the transcript (↑/↓ when the prompt is empty; wheel anywhere)');
@@ -1692,10 +1727,13 @@ export function renderFrame(state, { width, height, P, theme = THEME, glyphs = g
   const marginL = Math.max(2, Math.floor((width - contentW) / 2));
   const composer = computeComposer(state, contentW, P, theme, glyphs, now);
   const historyLines = state.historySearch ? renderHistorySearch(state, contentW, P, theme, glyphs, height - composer.height - 3) : [];
-  const bodyH = Math.max(1, height - 1 - 1 - composer.height - historyLines.length);
+  const findLines = state.transcriptSearch ? renderFindBar(state, contentW, P, theme, glyphs) : [];
+  const bodyH = Math.max(1, height - 1 - 1 - composer.height - historyLines.length - findLines.length);
 
   // Base body.
   let base = [];
+  let viewStart = 0;
+  let findMatches = [];
   state.maxScroll = 0;
   const hasItems = (state.items && state.items.length > 0) || state.compacting;
   if (hasItems) state._homeSince = null;
@@ -1706,12 +1744,20 @@ export function renderFrame(state, { width, height, P, theme = THEME, glyphs = g
     }
   } else {
     const all = renderTranscript(state, contentW, { P, theme, glyphs, now });
+    viewStart = 0;
     let start;
     const maxScroll = Math.max(0, all.length - bodyH);
     state.maxScroll = maxScroll;
     state.scroll = Math.max(0, Math.min(maxScroll, state.scroll || 0));
     if (all.length <= bodyH) start = 0;
     else start = Math.max(0, all.length - bodyH - state.scroll);
+    viewStart = start;
+    if (state.transcriptSearch?.query) {
+      findMatches = computeFindMatches(all, state.transcriptSearch.query);
+      state._find = { matches: findMatches, bodyH, total: all.length, maxScroll };
+    } else {
+      state._find = null;
+    }
     const visible = all.slice(start, start + bodyH);
     base = visible.map((l) => (l ? ' '.repeat(marginL) + l : ''));
   }
@@ -1752,11 +1798,26 @@ export function renderFrame(state, { width, height, P, theme = THEME, glyphs = g
   lines.push(fit(header, width));
   lines.push(...body);
   lines.push(...histLines);
+  const findBarLines = findLines.map((l) => fit((l ? ' '.repeat(marginL) + l : ''), width));
+  lines.push(...findBarLines);
   lines.push(...compLines);
   lines.push(fit(footer, width));
   // Guarantee exact height.
   while (lines.length < height) lines.push(' '.repeat(width));
   const finalLines = lines.slice(0, height);
+  // Transcript find highlights (absolute frame rows; selection wins overlaps).
+  if (state.transcriptSearch?.query && findMatches.length && !state.overlay) {
+    const current = Math.max(0, Math.min(findMatches.length - 1, state.transcriptSearch.index || 0));
+    const softSeq = P.bg(theme.accentSoft, '');
+    const hotSeq = P.bg(theme.accent, '');
+    const paint = (match, seq) => {
+      const y = 1 + (match.row - viewStart);
+      if (y < 1 || y >= 1 + bodyH || y >= finalLines.length) return;
+      finalLines[y] = applyAnsiBg(finalLines[y], marginL + match.col, marginL + match.col + match.len, seq);
+    };
+    if (softSeq) findMatches.forEach((match, i) => { if (i !== current) paint(match, softSeq); });
+    if (hotSeq) paint(findMatches[current], hotSeq);
+  }
   // Mouse text selection highlight (rows are absolute frame rows).
   if (state.selection) {
     const sel = normalizedSelection(state.selection.anchor, state.selection.head);
