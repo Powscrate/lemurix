@@ -12,7 +12,7 @@ $ lemurix                         # interactive TUI in the current folder
 $ lemurix "add tests for the auth middleware and run them"
 ```
 
-![Lemurix home screen](docs/screenshot-home.png)
+![Lemurix home screen](docs/screenshot-home.svg)
 
 ## Why Lemurix
 
@@ -31,9 +31,9 @@ $ lemurix "add tests for the auth middleware and run them"
 
 | Chat, tools & Markdown | Permission previews |
 | --- | --- |
-| ![Chat screenshot](docs/screenshot-chat.png) | ![Approval screenshot](docs/screenshot-approval.png) |
+| ![Chat screenshot](docs/screenshot-chat.svg) | ![Approval screenshot](docs/screenshot-approval.svg) |
 
-![Model picker](docs/screenshot-models.png)
+![Model picker](docs/screenshot-models.svg)
 
 ## Install
 
