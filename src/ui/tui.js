@@ -821,13 +821,25 @@ export class TuiApp {
         return this.openQueueOverlay();
       }
       if (key.name === 'mouse-click') {
-        // Toggle reasoning expansion only when the click lands on a
-        // reasoning header row ('Thought process' / 'Reasoning'); clicks
-        // elsewhere belong to text selection, not to this toggle.
-        if (this._clickHitsReasoning(key)) {
-          this.state.showReasoning = !this.state.showReasoning;
-          this.toast(this.state.showReasoning ? 'Reasoning: expanded' : 'Reasoning: collapsed', 'info', 1400);
-          this.requestRender();
+        // Toggle ONLY the block under the cursor: a thought block toggles
+        // that thought, a tool header/output toggles that tool's details.
+        // Clicks anywhere else (or without coordinates, e.g. legacy X10
+        // reports) must not change anything here.
+        const target = this._toggleTargetAt(key);
+        if (target) {
+          const item = (this.state.items || [])[target.index];
+          if (item) {
+            const current = target.kind === 'reasoning'
+              ? (item.expanded ?? this.state.showReasoning)
+              : (item.expanded ?? this.state.verboseTools);
+            item.expanded = !current;
+            this.toast(
+              target.kind === 'reasoning'
+                ? (item.expanded ? 'Reasoning expanded' : 'Reasoning collapsed')
+                : (item.expanded ? 'Details expanded' : 'Details collapsed'),
+              'info', 1200);
+            this.requestRender();
+          }
         }
         return;
       }
@@ -838,6 +850,7 @@ export class TuiApp {
       if (ov.type === 'login') return this.handleLoginKey(key);
       if (ov.type === 'help') return this.handleHelpKey(key);
       if (ov.type === 'health') return this.handleHealthKey(key);
+      if (ov.type === 'keys') return this.handleKeysKey(key);
       if (ov.type === 'diff') return this.handleDiffKey(key);
       if (ov.type === 'context') return this.handleContextKey(key);
       if (ov.type === 'tasks') return this.handleTasksKey(key);
@@ -1008,13 +1021,11 @@ export class TuiApp {
       return;
     }
     if (k === 'ctrl-o') {
-      st.verboseTools = !st.verboseTools;
-      this.toast(st.verboseTools ? 'Tool output: expanded' : 'Tool output: collapsed', 'info', 1400);
+      this.toggleVerboseAll();
       return;
     }
     if (k === 'ctrl-t') {
-      st.showReasoning = !st.showReasoning;
-      this.toast(st.showReasoning ? 'Reasoning: expanded' : 'Reasoning: collapsed', 'info', 1400);
+      this.toggleReasoningAll();
       return;
     }
     if (k === 'pageup' || k === 'wheel-up') return this.scrollBy(k === 'pageup' ? 10 : 3);
@@ -1782,12 +1793,10 @@ export class TuiApp {
         this.handleStatusInfo();
         break;
       case 'verbose':
-        this.state.verboseTools = !this.state.verboseTools;
-        this.toast(this.state.verboseTools ? 'Tool output: expanded' : 'Tool output: collapsed', 'info', 1400);
+        this.toggleVerboseAll();
         break;
       case 'think':
-        this.state.showReasoning = !this.state.showReasoning;
-        this.toast(this.state.showReasoning ? 'Reasoning: expanded' : 'Reasoning: collapsed', 'info', 1400);
+        this.toggleReasoningAll();
         break;
       case 'copy':
         this.copyLastAnswer();
@@ -1873,7 +1882,7 @@ export class TuiApp {
       // (auth-required proxies, paid tiers) reject keyless calls. Offer the
       // optional-key stage; an empty entry falls back to plain verification.
       const prev = st.overlay;
-      if (prev && prev.type === 'model') this._loginReturn = { overlay: prev };
+      if (prev && (prev.type === 'model' || prev.type === 'keys')) this._loginReturn = { overlay: prev };
       st.overlay = {
         type: 'login',
         stage: 'optkey',
@@ -1887,7 +1896,7 @@ export class TuiApp {
       return;
     }
     const prev = st.overlay;
-    if (prev && prev.type === 'model') this._loginReturn = { overlay: prev };
+    if (prev && (prev.type === 'model' || prev.type === 'keys')) this._loginReturn = { overlay: prev };
     st.overlay = {
       type: 'login',
       stage: 'key',
@@ -2276,17 +2285,166 @@ export class TuiApp {
     }
   }
 
+  openKeysOverlay(preferProviderId = null) {
+    this.state.overlay = { type: 'keys', index: 0, scroll: 0, rows: [] };
+    this._rebuildKeysOverlay(preferProviderId);
+    this.requestRender();
+  }
+
+  _keysRowsData() {
+    const providers = getProviders(this.config).filter((p) => !p.invalid);
+    const withCreds = [];
+    let storedCount = 0;
+    let envCount = 0;
+    for (const provider of providers) {
+      const stored = listStoredCredentials(provider);
+      const env = getCredentials(provider).filter((c) => c.source.startsWith('env:'));
+      if (stored.length || env.length) withCreds.push({ provider, stored, env });
+    }
+    withCreds.sort((a, b) => a.provider.name.localeCompare(b.provider.name));
+    const rows = [];
+    for (const { provider, stored, env } of withCreds) {
+      storedCount += stored.length;
+      envCount += env.length;
+      const active = getCredential(provider);
+      const total = stored.length + env.length;
+      const metaParts = [`${total} key${total === 1 ? '' : 's'}`];
+      if (active.source === 'stored') metaParts.push(`active: ${active.label}`);
+      else if (active.source.startsWith('env:')) metaParts.push(active.envVar);
+      else if (provider.requiresKey) metaParts.push('no active key');
+      rows.push({ kind: 'provider', providerId: provider.id, name: provider.name, meta: metaParts.join(' · ') });
+      for (const e of stored) {
+        rows.push({
+          kind: 'cred', providerId: provider.id, source: 'stored', id: e.id,
+          label: e.label, maskedKey: e.maskedKey, accountId: e.accountId || '',
+          active: Boolean(e.active), envVar: '', coolingUntil: e.cooldownUntil || 0,
+        });
+      }
+      for (const e of env) {
+        rows.push({
+          kind: 'cred', providerId: provider.id, source: 'env', id: e.credentialId,
+          label: e.label, maskedKey: maskKey(e.key), accountId: e.accountId || '',
+          active: false, envVar: e.envVar || '', coolingUntil: 0,
+        });
+      }
+    }
+    const pCount = withCreds.length;
+    rows.unshift({
+      kind: 'summary',
+      text: pCount
+        ? `${pCount} provider${pCount === 1 ? '' : 's'} with credentials · ${storedCount} stored · ${envCount} from env · raw keys never shown`
+        : 'No credentials configured yet',
+    });
+    return rows;
+  }
+
+  _rebuildKeysOverlay(preferProviderId = null) {
+    const ov = this.state.overlay;
+    if (!ov || ov.type !== 'keys') return;
+    ov.rows = this._keysRowsData();
+    const credRows = ov.rows.map((r, i) => (r.kind === 'cred' ? i : -1)).filter((i) => i >= 0);
+    if (preferProviderId) {
+      const at = ov.rows.findIndex((r) => r.kind === 'cred' && r.providerId === preferProviderId);
+      if (at >= 0) {
+        ov.index = credRows.indexOf(at);
+        ov.scroll = 0;
+      }
+    }
+    ov.index = Math.max(0, Math.min(Math.max(0, credRows.length - 1), ov.index || 0));
+  }
+
+  _selectedKeyRow() {
+    const ov = this.state.overlay;
+    if (!ov || ov.type !== 'keys') return null;
+    const creds = (ov.rows || []).filter((r) => r.kind === 'cred');
+    if (!creds.length) return null;
+    return creds[Math.max(0, Math.min(creds.length - 1, ov.index || 0))] || null;
+  }
+
+  handleKeysKey(key) {
+    const ov = this.state.overlay;
+    if (!ov || ov.type !== 'keys') return;
+    const k = key.name;
+    const count = (ov.rows || []).filter((r) => r.kind === 'cred').length;
+    const move = (d) => { ov.index = Math.max(0, Math.min(Math.max(0, count - 1), (ov.index || 0) + d)); };
+    if (k === 'escape' || k === 'ctrl-c' || (k === 'text' && key.text.trim().toLowerCase() === 'q')) {
+      this.state.overlay = null;
+      this.requestRender();
+      return;
+    }
+    if (k === 'up' || k === 'wheel-up' || k === 'history-prev') move(-1);
+    else if (k === 'down' || k === 'wheel-down' || k === 'history-next') move(1);
+    else if (k === 'pageup') move(-10);
+    else if (k === 'pagedown') move(10);
+    else if (k === 'home') move(-9999);
+    else if (k === 'end') move(9999);
+    else if (k === 'text' && key.text === 'r') {
+      this._rebuildKeysOverlay();
+      this.toast('Credentials refreshed', 'info', 1200);
+    } else if (k === 'text' && key.text === 'a') {
+      const row = this._selectedKeyRow();
+      if (row) {
+        const provider = getProviders(this.config).find((p) => p.id === row.providerId);
+        if (provider) {
+          this._openLoginForProvider(provider, null);
+          return;
+        }
+      } else {
+        this._loginReturn = { overlay: ov };
+        this.state.overlay = { type: 'login', stage: 'pick', providers: this.buildLoginProviders(), index: 0, afterLogin: null };
+        this.requestRender();
+      }
+      return;
+    } else if (k === 'text' && key.text === 'u') {
+      const row = this._selectedKeyRow();
+      if (!row) return;
+      if (row.source === 'env') {
+        this.toast(`That key comes from ${row.envVar || 'the environment'} — manage it in your shell, not here.`, 'warn', 3200);
+        return;
+      }
+      if (row.active) {
+        this.toast('That key is already active.', 'info', 1800);
+        return;
+      }
+      try {
+        const entry = setActiveCredential(row.providerId, row.id);
+        const provider = getProviders(this.config).find((p) => p.id === row.providerId);
+        if (provider) this._runAsync(this.refreshProviderModels(provider, { refresh: false }));
+        this._rebuildKeysOverlay();
+        this.toast(`Active key: ${entry.label}`, 'success', 2200);
+      } catch (err) {
+        this.toast(err.message || String(err), 'warn', 3200);
+      }
+      this.requestRender();
+      return;
+    } else if (k === 'text' && key.text === 'x') {
+      const row = this._selectedKeyRow();
+      if (!row) return;
+      if (row.source === 'env') {
+        this.toast(`Environment keys (${row.envVar || 'env'}) cannot be removed here — unset the variable instead.`, 'warn', 3200);
+        return;
+      }
+      const provider = getProviders(this.config).find((p) => p.id === row.providerId);
+      const removed = removeStoredCredential(row.providerId, row.id);
+      if (provider) this._runAsync(this.refreshProviderModels(provider, { refresh: false }));
+      this._rebuildKeysOverlay();
+      const left = provider ? listStoredCredentials(provider).length : 0;
+      this.toast(
+        removed
+          ? `Removed ${row.label || 'key'}${provider ? ` from ${provider.name}` : ''}${left === 0 ? ' — no stored keys left for it' : ''}`
+          : 'No stored key matched that entry',
+        removed ? 'success' : 'info', 2800);
+      this.requestRender();
+      return;
+    } else return;
+    this.requestRender();
+  }
+
   async handleKeysCommand(args) {
     const parts = args.trim().split(/\s+/).filter(Boolean);
     const providers = getProviders(this.config).filter((p) => !p.invalid);
     if (!parts.length) {
-      const lines = providers.filter((p) => listStoredCredentials(p).length || getCredentials(p).some((c) => c.source.startsWith('env:'))).map((p) => {
-        const stored = listStoredCredentials(p);
-        const active = getCredential(p);
-        return `${p.id}: ${stored.length} stored key${stored.length === 1 ? '' : 's'}${active.source === 'stored' ? ` · active ${active.label}` : active.source.startsWith('env:') ? ` · ${active.envVar}` : ''}`;
-      });
-      this.state.items.push({ type: 'notice', level: 'info', text: lines.length ? ['Credentials (masked):', ...lines, '', 'Use /keys <provider> to list; /keys <provider> use <id> to activate.'].join('\n') : 'No stored or environment credentials.' });
-      this.requestRender();
+      this.openKeysOverlay();
       return;
     }
     const provider = findProvider(providers, parts[0]);
@@ -2303,15 +2461,10 @@ export class TuiApp {
       return;
     }
     if (action === 'list') {
-      const stored = listStoredCredentials(provider);
-      const env = getCredentials(provider).filter((c) => c.source.startsWith('env:'));
-      const lines = [
-        `${provider.name} credentials (never show raw keys):`,
-        ...stored.map((entry) => `${entry.active ? '*' : '-'} ${entry.label} [${entry.id}] ${entry.maskedKey}${entry.accountId ? ` · account ${entry.accountId}` : ''}`),
-        ...env.map((entry) => `- ${entry.label} [${entry.credentialId}] ${maskKey(entry.key)} · environment`),
-      ];
-      this.state.items.push({ type: 'notice', level: 'info', text: lines.join('\n') });
-      this.requestRender();
+      this.openKeysOverlay(provider.id);
+      const has = listStoredCredentials(provider).length
+        || getCredentials(provider).some((c) => c.source.startsWith('env:'));
+      if (!has) this.toast(`No keys stored for ${provider.name} yet — press a in the list to add one.`, 'info', 3400);
       return;
     }
     if (action === 'use' && selector) {
@@ -2330,7 +2483,7 @@ export class TuiApp {
       this.toast(removed ? `Removed stored key from ${provider.name}` : `No stored key matching that selector for ${provider.name}`, removed ? 'success' : 'info', 2600);
       return;
     }
-    this.toast('Usage: /keys <provider> [list|use <id-or-label>|rm <id-or-label>]; /login <provider> adds a key.', 'warn', 4200);
+    this.toast('Usage: /keys [provider] · /keys <provider> add|use <id>|rm <id>', 'warn', 4200);
   }
 
   newSessionAction() {
@@ -2616,27 +2769,44 @@ export class TuiApp {
    * the first 1-2 rows of an assistant item counts. Falls back to true for
    * coordinate-less clicks (legacy X10) so old terminals keep working.
    */
-  _clickHitsReasoning(key) {
-    if (key.x == null || key.y == null) return true;
+  /**
+   * The clickable toggle block under a click, or null. render.js records
+   * absolute transcript-row spans (state._toggleSpans) for every thought
+   * block and tool output; frame row 0 is the header, so the clicked
+   * transcript row is viewStart + (y - 1). Coordinate-less clicks return
+   * null — they cannot be localized to one block, so they toggle nothing.
+   */
+  _toggleTargetAt(key) {
+    if (key.x == null || key.y == null) return null;
     const st = this.state;
-    const frame = this._lastFrame || '';
-    if (!frame) return true;
-    const lines = frame.split('\r\n');
-    const rowText = (lines[key.y] || '').replace(/\x1b\[[0-9;]*m/g, '');
-    if (/Thought process|Reasoning/.test(rowText)) return true;
-    // The header scrolled out of view or the frame is stale: fall back to
-    // item-row math. render.js records each item's first transcript row in
-    // state._itemRows and reasoning sits at the START of an assistant item,
-    // with state._viewStart = max(0, total - bodyH - scroll).
-    const itemRows = st._itemRows;
+    if (st.overlay) return null;
+    const spans = st._toggleSpans;
     const find = st._find;
-    if (!itemRows || !find || !find.total) return false;
-    if (key.y < 1 || key.y > find.bodyH) return false;
+    if (!spans || !spans.length || !find) return null;
+    if (!Array.isArray(this._lastLines) || !this._lastLines.length) return null;
+    if (key.y < 1 || key.y > find.bodyH) return null;
     const absRow = find.viewStart + (key.y - 1);
-    const idx = itemRows.indexOf(absRow);
-    if (idx === -1) return false;
-    const item = (st.items || [])[idx];
-    return Boolean(item && item.type === 'assistant' && item.reasoning);
+    return spans.find((sp) => absRow >= sp.start && absRow < sp.end) || null;
+  }
+
+  /** Ctrl+T / /think: flip the default AND every existing thought block. */
+  toggleReasoningAll() {
+    const st = this.state;
+    st.showReasoning = !st.showReasoning;
+    for (const item of st.items || []) {
+      if (item.type === 'assistant' && item.reasoning) item.expanded = st.showReasoning;
+    }
+    this.toast(st.showReasoning ? 'Reasoning: expanded' : 'Reasoning: collapsed', 'info', 1400);
+  }
+
+  /** Ctrl+O / /verbose: flip the default AND every existing tool output. */
+  toggleVerboseAll() {
+    const st = this.state;
+    st.verboseTools = !st.verboseTools;
+    for (const item of st.items || []) {
+      if (item.type === 'tool') item.expanded = st.verboseTools;
+    }
+    this.toast(st.verboseTools ? 'Tool output: expanded' : 'Tool output: collapsed', 'info', 1400);
   }
 
   handleMouseSelection(key) {
