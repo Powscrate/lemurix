@@ -1,9 +1,13 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { MODE_INFO } from '../permissions.js';
 import { displayPath, shortPath } from '../paths.js';
-import { padAnsi, sanitizeTerminal, stringWidth, truncateAnsi, wrapAnsi } from '../util/ansi.js';
+import { redactSecrets } from '../util/redact.js';
+import { applyAnsiBg, padAnsi, sanitizeTerminal, stringWidth, stripAnsi, truncateAnsi, wrapAnsi } from '../util/ansi.js';
 import { formatDuration, formatTokens, parseModelSpec, relativeTime, truncate } from '../util/misc.js';
 import { THEME, MODE_COLORS, providerColor, modelBadge, getGlyphs } from './theme.js';
-import { copyVisibleLines, copySelectionText } from './copy.js';
+import { copyVisibleLines, copySelectionText, normalizedSelection } from './copy.js';
 import { renderMarkdown } from './markdown.js';
 import { gradientText, gradientColorAt, renderLogo } from './logo.js';
 import { renderBox } from './log.js';
@@ -150,7 +154,10 @@ export function renderFooter(state, width, P, theme, glyphs, now = Date.now()) {
     else if (ov.type === 'copy') left = '  ' + key('↑↓') + txt(' move') + dot + key('Shift+↑↓') + txt(' select') + dot + key('Ctrl+A') + txt(' all') + dot + key('Enter') + txt(' copy') + dot + key('type') + txt(' filter') + dot + key('Esc') + txt(' close');
     else if (ov.type === 'login') left = ov.stage === 'pick' ? '  ' + key('↑↓') + txt(' move') + dot + key('Enter') + txt(' connect') + dot + key('Esc') + txt(' close') : '  ' + key('Enter') + txt(' verify & save') + dot + key('Esc') + txt(' back');
     else if (ov.type === 'help') left = '  ' + key('↑↓ / PgUp / PgDn') + txt(' scroll') + dot + key('Esc') + txt(' close');
-    else if (ov.type === 'sessions') left = '  ' + key('↑↓') + txt(' move') + dot + key('type') + txt(' search') + dot + key('Enter') + txt(' resume') + dot + key('Esc') + txt(' close');
+    else if (ov.type === 'health') left = '  ' + key('↑↓') + txt(' move') + dot + key('r') + txt(' refresh') + dot + key('x') + txt(' clear cooldowns') + dot + key('Esc') + txt(' close');
+    else if (ov.type === 'sessions') left = '  ' + key('↑↓') + txt(' move') + dot + key('type') + txt(' search') + dot + key('F2') + txt(' rename') + dot + key('Enter') + txt(' resume') + dot + key('Del') + txt(' delete') + dot + key('Esc') + txt(' close');
+    else if (ov.type === 'tasks') left = '  ' + key('↑↓') + txt(' move') + dot + key('x') + txt(' kill') + dot + key('o') + txt(' output') + dot + key('r') + txt(' refresh') + dot + key('c') + txt(' clear') + dot + key('Esc') + txt(' close');
+    else if (ov.type === 'context') left = '  ' + key('↑↓ / PgUp / PgDn') + txt(' scroll') + dot + key('Esc') + txt(' close');
     else if (ov.type === 'queue') left = '  ' + key('↑↓') + txt(' select') + dot + key('Shift+↑↓') + txt(' reorder') + dot + key('Enter') + txt(' edit') + dot + key('⌫') + txt(' remove') + dot + key('Esc') + txt(' close · run continues');
     else left = '  ' + key('Esc') + txt(' close');
     return fit(left, width);
@@ -222,7 +229,7 @@ export function renderFooter(state, width, P, theme, glyphs, now = Date.now()) {
   } else {
     const lockLabel = state.config?.fallback === false ? ' unlock' : ' lock';
     const canRetry = lastTurnFailed(state) && !state.input?.value;
-    left = joinHints([
+    const idleHints = [
       key('Enter') + txt(canRetry ? ' retry' : ' send'),
       key('/') + txt(' commands'),
       key('Ctrl+G') + txt(' models'),
@@ -232,7 +239,9 @@ export function renderFooter(state, width, P, theme, glyphs, now = Date.now()) {
       key('Alt+L') + txt(lockLabel),
       key('Ctrl+R') + txt(' history'),
       key('Ctrl+C') + txt(' quit'),
-    ], budget);
+    ];
+    if (state.mode === 'plan') idleHints.unshift(P.fg(theme.yellow, 'PLAN · read-only — /plan or Shift+Tab exits'));
+    left = joinHints(idleHints, budget);
   }
   const gap = Math.max(1, width - stringWidth(left) - stringWidth(right));
   return fit(left + ' '.repeat(gap) + right, width);
@@ -242,14 +251,19 @@ export function renderFooter(state, width, P, theme, glyphs, now = Date.now()) {
 // Transcript items
 // ===========================================================================
 
-function renderUserItem(item, W, P, theme, glyphs) {
+function renderUserItem(item, W, P, theme, glyphs, state, sink) {
   const out = [];
   let text = sanitizeTerminal(item.text);
+  if (state.config?.ui?.redactOutput) text = redactSecrets(text);
   if (typeof text === 'string' && text.startsWith('/')) {
     // Hidden prompts (e.g. /init) look like user turns; keep them as typed.
   }
   const bar = P.fg(theme.user, glyphs.bar);
-  out.push(`  ${bar} ${P.fg(theme.user, 'You', { bold: true })}`);
+  // Clicking the header loads this prompt back into the composer for
+  // edit-and-resend (branching history at this message on send).
+  const editable = Boolean(state && !state.running && !state.compacting);
+  out.push(`  ${bar} ${P.fg(theme.user, 'You', { bold: true })}${editable ? P.fg(theme.textFaint, ' · click to edit') : ''}`);
+  if (sink && editable) sink.user = { from: 0, to: 1 };
   for (const line of wrapAnsi(P.fg(theme.text, text), Math.max(10, W - 4))) {
     out.push(line ? `  ${bar} ${line}` : `  ${bar}`);
   }
@@ -257,7 +271,7 @@ function renderUserItem(item, W, P, theme, glyphs) {
   return out;
 }
 
-function renderAssistantItem(item, W, P, theme, glyphs, state, now) {
+function renderAssistantItem(item, W, P, theme, glyphs, state, now, sink) {
   const out = [];
   const streaming = Boolean(item.streaming);
   const spin = streaming ? P.fg(pulseFg(theme, now, theme.accent, theme.accentHi, motionOn(state)), spinnerGlyph(glyphs, now)) : P.fg(theme.accent, glyphs.brand);
@@ -268,6 +282,7 @@ function renderAssistantItem(item, W, P, theme, glyphs, state, now) {
   const routed = item.routedModel && item.routedModel !== item.model && item.routedModel !== baseModelId ? sanitizeTerminal(item.routedModel) : '';
   let meta = baseModel + (routed ? ` → ${routed}` : '');
   if (item.keyLabel) meta += ` · ${sanitizeTerminal(item.keyLabel)}`;
+  if (item.side) meta += `${meta ? ' · ' : ''}side question`;
   if (!streaming && item.durationMs) meta += `${meta ? ' · ' : ''}${formatDuration(item.durationMs)}`;
   if (!streaming && item.usage) {
     const toks = item.usage.completionTokens || item.usage.totalTokens || 0;
@@ -275,27 +290,40 @@ function renderAssistantItem(item, W, P, theme, glyphs, state, now) {
   }
   const metaMax = Math.max(8, W - 12);
   const metaText = meta ? truncate(meta, metaMax) : '';
-  out.push(`  ${spin} ${P.fg(theme.text, 'Lemurix', { bold: true })}${metaText ? '  ' + P.fg(theme.textFaint, metaText) : ''}`);
+  const copyable = !streaming && Boolean(item.text && String(item.text).trim());
+  out.push(`  ${spin} ${P.fg(theme.text, 'Lemurix', { bold: true })}${metaText ? '  ' + P.fg(theme.textFaint, metaText) : ''}${copyable ? P.fg(theme.textFaint, ' · click to copy') : ''}`);
+  if (sink && copyable) sink.copy = { from: 0, to: 1 };
 
   const reasoning = sanitizeTerminal(item.reasoning || '');
+  const shownReasoning = state.config?.ui?.redactOutput ? redactSecrets(reasoning) : reasoning;
   if (reasoning) {
-    if (state.showReasoning) {
-      out.push(`  ${P.fg(theme.purple, glyphs.think)} ${P.fg(theme.purple, 'Reasoning', { bold: true })}`);
-      let lines = wrapAnsi(P.fg(theme.textDim, reasoning.trim()), Math.max(10, W - 6));
+    // Per-item expansion: item.expanded (set by clicking THIS block) wins
+    // over the global default, which Ctrl+T / /think flips for all blocks.
+    const expanded = item.expanded ?? state.showReasoning;
+    if (expanded) {
+      const from = out.length;
+      out.push(`  ${P.fg(theme.purple, glyphs.think)} ${P.fg(theme.purple, 'Reasoning', { bold: true })}${streaming ? '' : P.fg(theme.textFaint, ' · click to collapse')}`);
+      let lines = wrapAnsi(P.fg(theme.textDim, shownReasoning.trim()), Math.max(10, W - 6));
       const cap = streaming ? 10 : 28;
       if (lines.length > cap) lines = lines.slice(-cap);
       for (const l of lines) out.push(`  ${P.fg(theme.border, glyphs.v)} ${l}`);
+      if (sink && !streaming) sink.reasoning = { from, to: out.length };
     } else if (streaming && !item.text) {
-      const tail = reasoning.trim().split('\n').slice(-2);
+      const tail = shownReasoning.trim().split('\n').slice(-2);
       for (const l of tail) out.push(`  ${P.fg(theme.textFaint, truncate(l.trim(), Math.max(10, W - 4)))}`);
     } else if (!streaming) {
-      // Show thinking indicator with click-to-expand support
-      out.push(`  ${P.fg(theme.purple, glyphs.think)} ${P.fg(theme.textFaint, 'Thought process')}`);
+      // Collapsed thinking indicator — clicking these two rows expands
+      // only this block (see the span recorded for the TUI click routing).
+      const from = out.length;
+      const lineCount = shownReasoning.trim().split('\n').length;
+      out.push(`  ${P.fg(theme.purple, glyphs.think)} ${P.fg(theme.textFaint, 'Thought process')} ${P.fg(theme.textFaint, `· ${lineCount} line${lineCount === 1 ? '' : 's'}`)}`);
       out.push(`  ${P.fg(theme.textFaint, '· Click to expand ·')}`);
+      if (sink) sink.reasoning = { from, to: out.length };
     }
   }
 
   let bodyText = sanitizeTerminal(item.text || '');
+  if (state.config?.ui?.redactOutput) bodyText = redactSecrets(bodyText);
   const showBody = bodyText.length > 0 || (streaming && !item.hasToolCalls) || (!streaming && !item.hasToolCalls && !item.error);
   if (showBody) {
     if (streaming) {
@@ -319,7 +347,54 @@ function renderAssistantItem(item, W, P, theme, glyphs, state, now) {
   return out;
 }
 
-function renderToolItem(item, W, P, theme, glyphs, state, now) {
+// OSC 8 hyperlinks: file paths in tool output become clickable in terminals
+// that support them (iTerm2, VS Code, WezTerm…). The escape sequences are
+// zero-width for stringWidth/wrapAnsi/slicing and stripped on copy, so they
+// are safe to embed inside painted lines. A candidate path is linked only
+// when it is the tool's own target (meta) or exists under the cwd, which
+// keeps URLs, versions, and prose mentions from turning into bogus links.
+const _pathLinkCache = new Map();
+const PATH_TOKEN_RE = /(?<![\w./-])(\/?(?:[\w.@+-]+\/)*[\w.@+-]+\.[A-Za-z][A-Za-z0-9]{0,9})(:\d+(?::\d+)?)?/g;
+
+function osc8Href(absPath) {
+  try { return pathToFileURL(absPath).href; } catch { return null; }
+}
+
+const OSC8_CLOSE = '\x1b]8;;\x1b\\';
+
+// `paint` maps a plain segment to its styled form. The OSC 8 sequences go
+// OUTSIDE the painted segment because the painter strips inner ANSI codes.
+function linkifyPaths(text, { cwd, known } = {}, paint = (seg) => seg) {
+  if (!text) return text;
+  if (!text.includes('.')) return paint(text);
+  let out = '';
+  let last = 0;
+  for (const m of text.matchAll(PATH_TOKEN_RE)) {
+    const p = m[1];
+    if (p.includes('://') || p.startsWith('//')) continue;
+    const norm = p.replace(/^\.\//, '');
+    let link = Boolean(known && (known.has(p) || known.has(norm)));
+    if (!link && cwd) {
+      const key = cwd + '\0' + norm;
+      link = _pathLinkCache.get(key);
+      if (link === undefined) {
+        try { link = fs.statSync(path.resolve(cwd, norm)).isFile(); } catch { link = false; }
+        if (_pathLinkCache.size > 1000) _pathLinkCache.clear();
+        _pathLinkCache.set(key, link);
+      }
+    }
+    if (!link) continue;
+    const href = osc8Href(path.isAbsolute(p) ? p : path.resolve(cwd || '.', norm));
+    if (!href) continue;
+    if (m.index > last) out += paint(text.slice(last, m.index));
+    out += `\x1b]8;;${href}\x1b\\` + paint(m[0]) + OSC8_CLOSE;
+    last = m.index + m[0].length;
+  }
+  out += paint(text.slice(last));
+  return out;
+}
+
+function renderToolItem(item, W, P, theme, glyphs, state, now, sink) {
   const out = [];
   const running = item.status === 'running';
   const denied = item.status === 'denied';
@@ -344,6 +419,10 @@ function renderToolItem(item, W, P, theme, glyphs, state, now) {
   const name = sanitizeTerminal(item.name || 'tool');
   let summary = sanitizeTerminal(item.summary || '');
   const meta0 = item.meta || {};
+  const knownPaths = new Set();
+  if (meta0.rel) knownPaths.add(meta0.rel);
+  if (meta0.path) knownPaths.add(meta0.path);
+  const linkOpts = { cwd: state.cwd, known: knownPaths };
   if (!running) {
     if (!error && !denied) {
       if ((meta0.kind === 'write' || meta0.kind === 'edit') && meta0.additions !== undefined) {
@@ -359,10 +438,20 @@ function renderToolItem(item, W, P, theme, glyphs, state, now) {
   }
   const prefix = `  ${icon} ${P.fg(error ? theme.red : denied ? theme.yellow : theme.tool, name, { bold: true })}`;
   const prefixW = 4 + name.length;
-  const room = Math.max(8, W - prefixW - statusW - 3);
+  // Per-item expansion: item.expanded (clicking THIS tool) wins over the
+  // global Ctrl+O default. Error/denied tools always show their output.
+  const toggleable = !running && !error && !denied;
+  const verbose = item.expanded ?? state.verboseTools;
+  const toolContent = running
+    ? ''
+    : (meta0.kind === 'command' && item.liveOutput && !error && !denied ? item.liveOutput : sanitizeTerminal(item.content || ''));
+  const shownContent = state.config?.ui?.redactOutput ? redactSecrets(toolContent) : toolContent;
+  const hasMore = toggleable && shownContent.trim().split('\n').length > 1;
+  const hint = hasMore && !verbose ? P.fg(theme.textFaint, ' · click to expand') : '';
+  const room = Math.max(8, W - prefixW - statusW - 3 - stringWidth(hint));
   const sumText = summary ? truncate(summary, room) : '';
-  const left = prefix + (sumText ? `  ${P.fg(running || error || denied ? theme.text : theme.textDim, sumText)}` : '');
-  const leftW = prefixW + (sumText ? 2 + stringWidth(sumText) : 0);
+  const left = prefix + (sumText ? `  ${linkifyPaths(sumText, linkOpts, (seg) => P.fg(running || error || denied ? theme.text : theme.textDim, seg))}` : '') + hint;
+  const leftW = prefixW + (sumText ? 2 + stringWidth(sumText) : 0) + stringWidth(hint);
   const gap = Math.max(1, W - leftW - statusW - 1);
   out.push(left + ' '.repeat(gap) + statusText);
 
@@ -373,16 +462,14 @@ function renderToolItem(item, W, P, theme, glyphs, state, now) {
     if (last) out.push('      ' + P.fg(theme.textFaint, truncate(last, Math.max(10, W - 8))));
   }
 
-  const expand = !running && (state.verboseTools || error || denied);
+  const expand = !running && (verbose || error || denied);
   if (expand) {
-    let content = '';
-    if (meta.kind === 'command' && item.liveOutput && !error && !denied) content = item.liveOutput;
-    else content = sanitizeTerminal(item.content || '');
+    const content = shownContent;
     let lines = content.split('\n').map((l) => l.replace(/\s+$/, ''));
     while (lines.length && lines[0] === '') lines.shift();
     while (lines.length && lines[lines.length - 1] === '') lines.pop();
     if (!lines.length) lines = [running ? '' : meta.kind === 'command' ? '(no output)' : '(no details)'];
-    const cap = state.verboseTools ? 26 : 10;
+    const cap = verbose ? 26 : 10;
     let omitted = 0;
     if (lines.length > cap) {
       omitted = lines.length - cap;
@@ -394,10 +481,27 @@ function renderToolItem(item, W, P, theme, glyphs, state, now) {
         out.push('');
         continue;
       }
-      const wrapped = wrapAnsi(P.fg(color, line), Math.max(10, W - 8));
+      const wrapped = wrapAnsi(linkifyPaths(line, linkOpts, (seg) => P.fg(color, seg)), Math.max(10, W - 8));
       for (const row of wrapped) out.push('      ' + row);
     }
-    if (omitted) out.push('      ' + P.fg(theme.textFaint, `… ${omitted} more line${omitted === 1 ? '' : 's'} (Ctrl+O toggles full output)`));
+    if (omitted) out.push('      ' + P.fg(theme.textFaint, `… ${omitted} more line${omitted === 1 ? '' : 's'} ${toggleable ? '(click to collapse · Ctrl+O toggles all)' : '(Ctrl+O toggles full output)'}`));
+  }
+  if (sink && toggleable) sink.tool = { from: 0, to: out.length };
+  out.push('');
+  return out;
+}
+
+function renderTodosItem(item, W, P, theme, glyphs) {
+  const out = [];
+  const todos = item.todos || [];
+  const done = todos.filter((t) => t.status === 'completed').length;
+  out.push(`  ${P.fg(theme.accent, glyphs.brand)} ${P.fg(theme.text, 'Tasks', { bold: true })}${P.fg(theme.textFaint, ` · ${done}/${todos.length} done`)}`);
+  for (const t of todos) {
+    const mark = t.status === 'completed'
+      ? P.fg(theme.green, glyphs.check)
+      : t.status === 'in_progress' ? P.fg(theme.accent, '❯') : P.fg(theme.textFaint, '○');
+    const text = truncate(sanitizeTerminal(t.text), Math.max(10, W - 10));
+    out.push(`    ${mark} ${P.fg(t.status === 'completed' ? theme.textFaint : theme.text, text)}`);
   }
   out.push('');
   return out;
@@ -419,6 +523,8 @@ function renderNoticeItem(item, W, P, theme, glyphs) {
   } else if (item.level === 'warn') {
     for (const row of wrapAnsi(text, Math.max(10, W - 5))) out.push(`  ${P.fg(theme.yellow, '!')} ${P.fg(theme.yellow, row)}`);
     out.push('');
+  } else if (item.summary) {
+    for (const row of wrapAnsi(text, Math.max(10, W - 5))) out.push(`  ${P.fg(theme.green, glyphs.check)} ${P.fg(theme.text, row)}`);
   } else {
     for (const row of wrapAnsi(text, Math.max(10, W - 5))) out.push(`  ${P.fg(theme.textFaint, glyphs.dot)} ${P.fg(theme.textDim, row)}`);
   }
@@ -427,11 +533,28 @@ function renderNoticeItem(item, W, P, theme, glyphs) {
 
 export function renderTranscript(state, W, { P, theme, glyphs, now = Date.now() }) {
   const out = [];
-  for (const item of state.items || []) {
-    if (item.type === 'user') out.push(...renderUserItem(item, W, P, theme, glyphs));
-    else if (item.type === 'assistant') out.push(...renderAssistantItem(item, W, P, theme, glyphs, state, now));
-    else if (item.type === 'tool') out.push(...renderToolItem(item, W, P, theme, glyphs, state, now));
+  // Absolute transcript-row spans of every clickable toggle block
+  // (reasoning blocks and tool outputs), so a mouse click can be routed
+  // to exactly the block under the cursor (see tui routing).
+  const itemRows = [];
+  const toggleSpans = [];
+  state._itemRows = itemRows;
+  state._toggleSpans = toggleSpans;
+  const items = state.items || [];
+  for (let idx = 0; idx < items.length; idx++) {
+    const item = items[idx];
+    const base = out.length;
+    itemRows.push(base);
+    const sink = {};
+    if (item.type === 'user') out.push(...renderUserItem(item, W, P, theme, glyphs, state, sink));
+    else if (item.type === 'assistant') out.push(...renderAssistantItem(item, W, P, theme, glyphs, state, now, sink));
+    else if (item.type === 'tool') out.push(...renderToolItem(item, W, P, theme, glyphs, state, now, sink));
+    else if (item.type === 'todos') out.push(...renderTodosItem(item, W, P, theme, glyphs));
     else if (item.type === 'notice') out.push(...renderNoticeItem(item, W, P, theme, glyphs));
+    if (sink.reasoning) toggleSpans.push({ index: idx, kind: 'reasoning', start: base + sink.reasoning.from, end: base + sink.reasoning.to });
+    if (sink.tool) toggleSpans.push({ index: idx, kind: 'tool', start: base + sink.tool.from, end: base + sink.tool.to });
+    if (sink.user) toggleSpans.push({ index: idx, kind: 'user', start: base + sink.user.from, end: base + sink.user.to });
+    if (sink.copy) toggleSpans.push({ index: idx, kind: 'copy', start: base + sink.copy.from, end: base + sink.copy.to });
   }
   if (state.compacting) {
     const elapsed = formatDuration(Math.max(0, now - (state.compacting.startedAt || now)));
@@ -750,7 +873,7 @@ function renderMentionMenu(state, menu, W, P, theme, glyphs) {
  */
 export function computeComposer(state, contentW, P, theme, glyphs, now = Date.now()) {
   const disabled = Boolean(state.overlay) || Boolean(state.compacting);
-  const matches = !disabled && !state.running ? slashMenuMatches(state.input.value) : null;
+  const matches = !disabled && !state.running ? slashMenuMatches(state.input.value, state.customCommands) : null;
   const menuLines = matches ? renderSlashMenu(state, matches, contentW, P, theme, glyphs) : [];
   const mentionMenu = computeMentionMenu(state);
   const mentionLines = mentionMenu ? renderMentionMenu(state, mentionMenu, contentW, P, theme, glyphs) : [];
@@ -764,11 +887,17 @@ export function computeComposer(state, contentW, P, theme, glyphs, now = Date.no
   const label = contentW >= 84 ? `${info.label} · TOOLS ONLY` : info.label;
   const queued = state.queued || [];
   const queueRight = queued.length ? P.fg(theme.accentHi, `${queued.length} queued: "${truncate(sanitizeTerminal(queued[0]), 30)}"`) : '';
-  const top = topBorder(contentW, label, queueRight, P, theme, glyphs, { borderColor, titleColor: borderColor, now: (state.running || state.compacting) && motionOn(state) ? now : null });
+  const pendingImgs = state.pendingImages?.length || 0;
+  const imgRight = pendingImgs ? P.fg(theme.green, `${pendingImgs} pasted image${pendingImgs === 1 ? '' : 's'}`) : '';
+  const topRight = [queueRight, imgRight].filter(Boolean).join('  ');
+  const top = topBorder(contentW, label, topRight, P, theme, glyphs, { borderColor, titleColor: borderColor, now: (state.running || state.compacting) && motionOn(state) ? now : null });
   const textW = Math.max(6, contentW - 6);
   const innerW = Math.max(8, contentW - 4);
   const rows = [];
-  let placeholder = 'Ask Lemurix to build, fix, or explain…   / commands · Alt+L lock · Shift+Tab mode';
+  // Rotate prompt suggestions every few seconds while the composer is empty.
+  const promptIdeas = ['Ask Lemurix to build, fix, or explain…', ...EXAMPLE_PROMPTS];
+  const idea = promptIdeas[Math.abs(Math.floor((now || Date.now()) / 7000)) % promptIdeas.length];
+  let placeholder = `${idea}   / commands · Alt+L lock · Shift+Tab mode`;
   if (state.overlay?.type === 'approval') placeholder = 'Waiting for your approval above…';
   else if (state.overlay) placeholder = '';
   else if (state.historySearch) placeholder = 'Search prompt history… Esc cancels';
@@ -810,6 +939,40 @@ export function computeComposer(state, contentW, P, theme, glyphs, now = Date.no
  * Reverse prompt history search (Ctrl+R in the composer). Rendered directly
  * above the composer so the user keeps visual context of the conversation.
  */
+/** Visible-cell matches of a transcript find query over rendered lines. */
+function computeFindMatches(lines, query) {
+  const q = String(query || '').toLowerCase();
+  if (!q) return [];
+  const out = [];
+  for (let row = 0; row < lines.length && out.length < 500; row++) {
+    const plain = stripAnsi(lines[row] || '');
+    const lower = plain.toLowerCase();
+    let from = 0;
+    while (out.length < 500) {
+      const idx = lower.indexOf(q, from);
+      if (idx < 0) break;
+      out.push({ row, col: stringWidth(plain.slice(0, idx)), len: stringWidth(plain.slice(idx, idx + q.length)) });
+      from = idx + Math.max(1, q.length);
+    }
+  }
+  return out;
+}
+
+export function renderFindBar(state, width, P, theme, glyphs) {
+  const ts = state.transcriptSearch;
+  if (!ts) return [];
+  const total = state._find?.matches?.length || 0;
+  const idx = Math.max(0, Math.min(Math.max(0, total - 1), ts.index || 0));
+  const q = sanitizeTerminal(ts.query || '');
+  const left = P.fg(theme.accent, 'Find:', { bold: true }) + ' ' + P.fg(theme.text, q) + (P.level > 0 ? P.style(' ', { inverse: true }) : P.fg(theme.accent, '▏'));
+  const count = q ? (total ? `${idx + 1}/${total}` : 'no matches') : '';
+  const right = count ? P.fg(theme.textDim, count) : '';
+  const gap = Math.max(1, width - stringWidth(left) - stringWidth(right));
+  const line1 = '  ' + left + ' '.repeat(gap) + right;
+  const line2 = '  ' + P.fg(theme.textFaint, 'Enter / Ctrl+N next · Ctrl+P prev · ↑↓ scroll · Esc close');
+  return [line1, line2];
+}
+
 export function renderHistorySearch(state, width, P, theme, glyphs, maxHeight = 12) {
   const hs = state.historySearch;
   if (!hs) return [];
@@ -1177,7 +1340,8 @@ function renderLoginOverlay(state, overlay, { width, height, P, theme, glyphs, n
   const masked = overlay.stage === 'account' ? value : '•'.repeat(value.length);
   const shownVal = masked.length > maxInputW ? masked.slice(-maxInputW) : masked;
   const label = overlay.stage === 'account' ? 'Account ID' : 'API key';
-  lines.push(P.fg(theme.textFaint, label + (overlay.stage === 'key' ? ' (hidden)' : '')));
+  const optionalTag = overlay.stage === 'optkey' ? ' (optional)' : '';
+  lines.push(P.fg(theme.textFaint, label + (overlay.stage === 'key' || overlay.stage === 'optkey' ? ' (hidden)' : '') + optionalTag));
   const cur = P.level > 0 ? P.style(' ', { inverse: true }) : P.fg(theme.accent, '▏');
   lines.push(P.fg(theme.accent, g.pointer) + ' ' + P.fg(theme.text, shownVal) + (overlay.busy ? '' : cur));
   if (overlay.busy) {
@@ -1189,6 +1353,7 @@ function renderLoginOverlay(state, overlay, { width, height, P, theme, glyphs, n
     lines.push('');
   }
   let keyHint = 'Input hidden · Enter verify & save · Esc back';
+  if (overlay.stage === 'optkey') keyHint = 'Input hidden · Enter verify & save · Enter on empty skips the key · Esc back';
   if (overlay.stage === 'account') keyHint = 'Enter verify & save · Esc back';
   else if (provider?.id === 'openrouter') keyHint = overlay.busy ? 'Esc cancel browser sign-in' : 'Ctrl+O browser sign-in · Enter verify & save · Esc back';
   lines.push(P.fg(theme.textFaint, keyHint));
@@ -1334,6 +1499,362 @@ function renderCopyOverlay(state, overlay, { width, height, P, theme, glyphs }) 
   return boxModal({ width: modalW, title: 'Copy text', rightText: right, lines, P, theme, glyphs, borderColor: theme.accent });
 }
 
+// ===========================================================================
+// Provider health dashboard
+// ===========================================================================
+
+function _releaseIn(ms) {
+  if (!Number.isFinite(ms) || ms < 0) return '';
+  const sec = Math.round(ms / 1000);
+  if (sec < 60) return `${sec}s`;
+  const min = Math.floor(sec / 60);
+  if (min < 60) return `${min}m`;
+  const hr = Math.floor(min / 60);
+  if (hr < 48) return `${hr}h ${min % 60}m`;
+  return `${Math.floor(hr / 24)}d ${hr % 24}h`;
+}
+
+function _healthAggregate(health, now) {
+  const perProvider = new Map();
+  const agg = (pid) => {
+    if (!perProvider.has(pid)) {
+      perProvider.set(pid, {
+        cooldowns: new Map(), // spec -> soonest release timestamp
+        degraded: [],
+        okSpecs: 0,
+        lastOkAt: 0,
+        lastFailAt: 0,
+        lastErrorCode: null,
+        lastError: null,
+      });
+    }
+    return perProvider.get(pid);
+  };
+  for (const [spec, entry] of Object.entries(health?.models || {})) {
+    const a = agg(String(spec).split('/')[0]);
+    const st = health.statuses?.[spec];
+    if (st?.status === 'ok') a.okSpecs++;
+    else if (st?.status === 'degraded') a.degraded.push({ spec, code: entry.lastErrorCode || 'error', at: entry.lastFailAt || 0 });
+    if (entry.lastOkAt) a.lastOkAt = Math.max(a.lastOkAt, entry.lastOkAt);
+    if (entry.lastFailAt && entry.lastFailAt >= a.lastFailAt) {
+      a.lastFailAt = entry.lastFailAt;
+      a.lastErrorCode = entry.lastErrorCode;
+      a.lastError = entry.lastError;
+    }
+  }
+  // Cooldowns may live on the model or on a single credential (spec::credId).
+  for (const [key, until] of Object.entries(health?.cooldowns || {})) {
+    if (typeof until !== 'number' || until <= now) continue;
+    const spec = String(key).split('::')[0];
+    const a = agg(String(spec).split('/')[0]);
+    const prev = a.cooldowns.get(spec);
+    if (!prev || until < prev) a.cooldowns.set(spec, until);
+  }
+  return perProvider;
+}
+
+/**
+ * Structured rows for the provider health dashboard. Pure function of the
+ * TUI state plus a healthSnapshot() — the renderer styles them and the key
+ * handler uses the provider rows for selection/actions.
+ */
+export function buildHealthRows(state, health, { now = Date.now() } = {}) {
+  const rows = [];
+  const catalog = state.catalog || null;
+  const providerById = new Map((catalog?.providers || []).map((p) => [p.id, p]));
+  const chips = state.chips?.length ? state.chips
+    : (catalog?.providers || []).map((p) => ({ id: p.id, name: p.shortName || p.name, state: 'unconfigured' }));
+  const aggMap = _healthAggregate(health, now);
+  const emptyAgg = { cooldowns: new Map(), degraded: [], okSpecs: 0, lastOkAt: 0, lastFailAt: 0, lastErrorCode: null, lastError: null };
+
+  const entries = chips.map((chip) => {
+    const p = providerById.get(chip.id) || {};
+    const res = catalog?.byProvider?.[chip.id];
+    const a = aggMap.get(chip.id) || emptyAgg;
+    const models = res?.models?.length || 0;
+    const free = (res?.models || []).filter((m) => m.free).length;
+    let bucket;
+    if (a.cooldowns.size) bucket = 'cooling';
+    else if (chip.state === 'connected' && a.degraded.length) bucket = 'degraded';
+    else if (chip.state === 'connected') bucket = 'ready';
+    else if (chip.state === 'offline') bucket = 'offline';
+    else bucket = 'unconfigured';
+    return { chip, p, a, models, free, bucket };
+  });
+
+  const counts = {};
+  for (const e of entries) counts[e.bucket] = (counts[e.bucket] || 0) + 1;
+  rows.push({ kind: 'summary', counts, total: entries.length });
+
+  const sections = [
+    ['cooling', 'Cooling down'],
+    ['degraded', 'Degraded'],
+    ['ready', 'Ready'],
+    ['offline', 'Offline'],
+    ['unconfigured', 'Not configured'],
+  ];
+  for (const [bucket, title] of sections) {
+    const inBucket = entries.filter((e) => e.bucket === bucket);
+    if (!inBucket.length) continue;
+    rows.push({ kind: 'section', title, bucket });
+    for (const e of inBucket) {
+      const { chip, p, a } = e;
+      let meta = '';
+      if (bucket === 'cooling') {
+        const soonest = Math.min(...a.cooldowns.values());
+        meta = `${a.cooldowns.size} cooling · next releases in ${_releaseIn(soonest - now)}`;
+      } else if (bucket === 'degraded') {
+        meta = `${a.degraded.length} degraded · last ${a.lastErrorCode || 'error'}${a.lastFailAt ? ' ' + relativeTime(a.lastFailAt, now) : ''}`;
+      } else if (bucket === 'ready') {
+        meta = `${e.models} models${e.free ? ` · ${e.free} free` : ''}${a.lastOkAt ? ` · ok ${relativeTime(a.lastOkAt, now)}` : ''}${a.okSpecs ? ` · ${a.okSpecs} healthy` : ''}`;
+      } else if (bucket === 'offline') {
+        meta = p.local ? truncate(p.startHint || 'start the local server', 52) : 'unreachable';
+      } else {
+        meta = p.tierLabel || '';
+      }
+      rows.push({ kind: 'provider', providerId: chip.id, bucket, name: chip.name || p.shortName || p.name || chip.id, meta });
+      if (bucket === 'cooling') {
+        const list = [...a.cooldowns.entries()].sort((x, y) => x[1] - y[1]);
+        for (const [spec, until] of list.slice(0, 4)) {
+          const code = health?.models?.[spec]?.lastErrorCode || 'rate_limited';
+          rows.push({ kind: 'detail', providerId: chip.id, text: `${spec} · ${code} · releases in ${_releaseIn(until - now)}` });
+        }
+        if (list.length > 4) rows.push({ kind: 'detail', providerId: chip.id, text: `+${list.length - 4} more cooling` });
+      } else if (bucket === 'degraded' && a.lastError) {
+        rows.push({ kind: 'detail', providerId: chip.id, text: `last error: ${truncate(a.lastError, 72)}` });
+      }
+    }
+  }
+  return rows;
+}
+
+function renderThemeOverlay(state, overlay, { width, height, P, theme, glyphs }) {
+  const modalW = Math.max(48, Math.min(width - 4, 92));
+  const rows = overlay.rows || [];
+  const sel = Math.max(0, Math.min(Math.max(0, rows.length - 1), overlay.index || 0));
+  const lines = rows.map((r, i) => {
+    const selected = i === sel;
+    const marker = selected ? P.fg(theme.accent, '▸ ') : '  ';
+    const dot = P.fg(r.accent, '●');
+    const name = P.style(String(r.label).padEnd(18), selected ? { fg: theme.text, bold: true } : { fg: theme.textDim });
+    const cur = r.id === overlay.current ? P.fg(theme.green, 'current') : '';
+    return marker + dot + ' ' + name + ' ' + P.fg(theme.textFaint, r.desc) + (cur ? '  ' + cur : '');
+  });
+  const hint = P.fg(theme.textFaint, '↑↓ move · Enter apply · Esc close');
+  return boxModal({ width: modalW, title: 'Theme', rightText: P.fg(theme.textFaint, rows.length ? `${sel + 1}/${rows.length}` : ''), lines: [...lines, '', hint], P, theme, glyphs, borderColor: theme.accent });
+}
+
+function renderUsageOverlay(state, overlay, { width, height, P, theme, glyphs }) {
+  const modalW = Math.max(48, Math.min(width - 4, 92));
+  const r = overlay.report || {};
+  const lines = [];
+  if (!r.requests && !(r.byModel || []).length) {
+    lines.push('  ' + P.fg(theme.text, 'No usage recorded yet.', { bold: true }));
+    lines.push('  ' + P.fg(theme.textDim, 'Run a prompt first — totals appear here as providers report them.'));
+  } else {
+    const row = (k, v) => '  ' + P.fg(theme.textDim, k.padEnd(16)) + P.fg(theme.text, v);
+    lines.push(row('Requests', String(r.requests || 0)));
+    lines.push(row('Tokens in', formatTokens(r.promptTokens || 0)));
+    lines.push(row('Tokens out', formatTokens(r.completionTokens || 0)));
+    lines.push(row('Total tokens', formatTokens(r.totalTokens || 0)));
+    lines.push(row('User turns', String(r.userTurns || 0)));
+    lines.push(row('Tool calls', String(r.toolCalls || 0)));
+    if (r.durationMs) lines.push(row('Assistant time', formatDuration(r.durationMs)));
+    if ((r.byModel || []).length > 1) {
+      lines.push('');
+      lines.push(P.fg(theme.accent, 'BY MODEL', { bold: true }));
+      for (const m of r.byModel) {
+        lines.push('  ' + P.fg(theme.text, truncate(m.model, 34).padEnd(36)) + P.fg(theme.textFaint, `${m.requests} req · ${formatTokens(m.totalTokens)} tok`));
+      }
+    }
+  }
+  const right = P.fg(theme.textFaint, r.totalTokens ? `${formatTokens(r.totalTokens)} tok` : '');
+  const hint = P.fg(theme.textFaint, 'r refresh · Esc close');
+  return boxModal({ width: modalW, title: 'Session usage', rightText: right, lines: [...lines, '', hint], P, theme, glyphs, borderColor: theme.accent });
+}
+
+function renderAuditOverlay(state, overlay, { width, height, P, theme, glyphs }) {
+  const modalW = Math.max(48, Math.min(width - 4, 92));
+  const rows = overlay.rows || [];
+  const lines = [];
+  if (!rows.length) {
+    lines.push('  ' + P.fg(theme.text, 'No tool activity yet.', { bold: true }));
+    lines.push('  ' + P.fg(theme.textDim, 'Approvals, denied tools, blocked commands and outside-workspace writes appear here.'));
+  } else {
+    const visible = Math.max(3, height - 6);
+    const maxScroll = Math.max(0, rows.length - visible);
+    const scroll = Math.max(0, Math.min(overlay.scroll || 0, maxScroll));
+    const glyph = { denied: glyphs.cross, blocked: glyphs.cross, error: '!', outside: glyphs.brand, ran: glyphs.check };
+    const color = { denied: theme.red, blocked: theme.red, error: theme.yellow, outside: theme.yellow, ran: theme.textDim };
+    for (const r of rows.slice(scroll, scroll + visible)) {
+      const raw = state.config?.ui?.redactOutput ? redactSecrets(r.text) : r.text;
+      lines.push(`  ${P.fg(color[r.kind] || theme.textDim, glyph[r.kind] || glyphs.dot)} ${P.fg(theme.text, truncate(sanitizeTerminal(raw), modalW - 10))}`);
+    }
+    if (scroll + visible < rows.length) {
+      lines.push('  ' + P.fg(theme.textFaint, `… ${rows.length - scroll - visible} more below · PgDn`));
+    }
+  }
+  const counts = rows.reduce((m, r) => { m[r.kind] = (m[r.kind] || 0) + 1; return m; }, {});
+  const bits = [];
+  if (counts.denied) bits.push(`${counts.denied} denied`);
+  if (counts.blocked) bits.push(`${counts.blocked} blocked`);
+  if (counts.outside) bits.push(`${counts.outside} outside`);
+  if (counts.error) bits.push(`${counts.error} failed`);
+  const right = P.fg(theme.textFaint, bits.length ? bits.join(' · ') : `${rows.length} events`);
+  const hint = P.fg(theme.textFaint, 'PgUp/PgDn scroll · r refresh · Esc close');
+  return boxModal({ width: modalW, title: 'Session audit trail', rightText: right, lines: [...lines, '', hint], P, theme, glyphs, borderColor: theme.red });
+}
+
+function renderRewindOverlay(state, overlay, { width, height, P, theme, glyphs }) {
+  const modalW = Math.max(48, Math.min(width - 4, 92));
+  const innerW = modalW - 4;
+  const rows = overlay.rows || [];
+  const visible = Math.max(3, height - 4);
+  const sel = Math.max(0, Math.min(Math.max(0, rows.length - 1), overlay.index || 0));
+  let scroll = overlay.scroll || 0;
+  if (rows.length) {
+    if (sel < scroll) scroll = sel;
+    else if (sel >= scroll + visible) scroll = sel - visible + 1;
+  }
+  scroll = Math.max(0, Math.min(Math.max(0, rows.length - visible), scroll));
+  overlay.scroll = scroll;
+  const lines = rows.length
+    ? rows.slice(scroll, scroll + visible).map((r, k) => {
+        const selected = scroll + k === sel;
+        const marker = selected ? P.fg(theme.accent, '▸ ') : '  ';
+        const when = P.fg(theme.textFaint, String(relativeTime(r.at)).padStart(9));
+        const hash = P.fg(theme.textDim, String(r.hash || '').slice(0, 8));
+        const prompt = P.style(truncate(sanitizeTerminal(r.prompt || '(no prompt)'), 44), selected ? { fg: theme.text, bold: true } : { fg: theme.textDim });
+        const armed = selected && overlay.armed === r.hash;
+        return truncateAnsi(marker + when + '  ' + hash + '  ' + prompt + (armed ? P.fg(theme.red, '  · Enter again to restore') : ''), innerW);
+      })
+    : [
+        '  ' + P.fg(theme.text, 'No checkpoints yet.', { bold: true }),
+        '  ' + P.fg(theme.textDim, 'In a git workspace, Lemurix snapshots tracked files before each turn.'),
+        '  ' + P.fg(theme.textFaint, 'Untracked files are never touched by a restore.'),
+      ];
+  const right = P.fg(theme.textFaint, rows.length ? `${sel + 1}/${rows.length} checkpoints` : '0 checkpoints');
+  const hint = wrapAnsi(P.fg(theme.textFaint, '↑↓ move · Enter restore (press twice) · Esc close'), innerW);
+  return boxModal({ width: modalW, title: 'Rewind checkpoints', rightText: right, lines: [...lines, ...hint], P, theme, glyphs, borderColor: theme.accent });
+}
+
+const KEY_ERROR_REASONS = {
+  auth_error: 'rejected',
+  forbidden: 'forbidden',
+  payment_required: 'needs credits',
+  rate_limited: 'rate limited',
+  tier_not_allowed: 'tier not allowed',
+  server_error: 'server error',
+  http_error: 'http error',
+  network_error: 'unreachable',
+  timeout: 'timed out',
+  config_error: 'misconfigured',
+  context_length: 'context limit',
+};
+
+function renderKeysOverlay(state, overlay, { width, height, P, theme, glyphs, now = Date.now() }) {
+  const modalW = Math.max(48, Math.min(width - 4, 92));
+  const innerW = modalW - 4;
+  const rows = overlay.rows || [];
+  const visible = Math.max(3, height - 4);
+  const credIdx = [];
+  rows.forEach((r, i) => { if (r.kind === 'cred') credIdx.push(i); });
+  const selPos = Math.max(0, Math.min(Math.max(0, credIdx.length - 1), overlay.index || 0));
+  const selRow = credIdx[selPos] ?? -1;
+  let scroll = overlay.scroll || 0;
+  if (selRow >= 0) {
+    if (selRow < scroll) scroll = selRow;
+    else if (selRow >= scroll + visible) scroll = selRow - visible + 1;
+  }
+  const maxScroll = Math.max(0, rows.length - visible);
+  scroll = Math.max(0, Math.min(maxScroll, scroll));
+  overlay.scroll = scroll;
+
+  const fmt = (r, selected) => {
+    if (r.kind === 'summary') return '  ' + P.fg(theme.textDim, r.text);
+    if (r.kind === 'provider') {
+      return P.fg(theme.accent, r.name, { bold: true }) + (r.meta ? P.fg(theme.textFaint, ` · ${r.meta}`) : '');
+    }
+    if (r.kind === 'cred') {
+      const marker = selected ? P.fg(theme.accent, '▸ ') : '  ';
+      const dot = P.fg(r.active ? theme.green : theme.textDim, r.active ? '●' : '○');
+      const badge = r.active
+        ? P.fg(theme.green, 'active')
+        : r.source === 'env'
+          ? P.fg(theme.textFaint, `env ${r.envVar || ''}`.trim())
+          : P.fg(theme.textFaint, 'stored');
+      const reason = r.lastErrorCode ? (KEY_ERROR_REASONS[r.lastErrorCode] || r.lastErrorCode) : '';
+      const cool = r.coolingUntil > Date.now()
+        ? P.fg(theme.yellow, ` · cooling${reason ? ` (${reason})` : ''} until ${new Date(r.coolingUntil).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`)
+        : reason ? P.fg(theme.textFaint, ` · last error: ${reason}`) : '';
+      const checking = overlay.validating === `${r.source}:${r.id}`
+        ? ' ' + P.fg(theme.accent, spinnerGlyph(glyphs, now)) + P.fg(theme.textFaint, ' checking…')
+        : '';
+      const acct = r.accountId ? P.fg(theme.textFaint, ` · acct ${truncate(r.accountId, 18)}`) : '';
+      const label = P.style(truncate(r.label || r.id || 'key', 26), selected ? { fg: theme.text, bold: true } : { fg: theme.textDim });
+      return marker + dot + ' ' + label + '  ' + P.fg(theme.textFaint, r.maskedKey || '') + acct + '  ' + badge + cool + checking;
+    }
+    return '';
+  };
+  const lines = credIdx.length
+    ? rows.slice(scroll, scroll + visible).map((r, k) => truncateAnsi(fmt(r, scroll + k === selRow), innerW))
+    : [
+        '  ' + P.fg(theme.text, 'No keys stored yet.', { bold: true }),
+        '  ' + P.fg(theme.textDim, 'Press ' + P.fg(theme.accent, 'a') + P.fg(theme.textDim, ' to add your first API key, or run /login <provider>.')),
+        '  ' + P.fg(theme.textFaint, 'Environment-variable keys are picked up automatically.'),
+      ];
+  const right = P.fg(theme.textFaint, credIdx.length ? `${selPos + 1}/${credIdx.length} keys` : '0 keys');
+  const hint = wrapAnsi(P.fg(theme.textFaint, '↑↓ move · Enter validate · u make active · x remove key · a add key · r refresh · Esc close'), innerW);
+  return boxModal({ width: modalW, title: 'Credentials & keys', rightText: right, lines: [...lines, ...hint], P, theme, glyphs, borderColor: theme.accent });
+}
+
+function renderHealthOverlay(state, overlay, { width, height, P, theme, glyphs }) {
+  const modalW = Math.max(48, Math.min(width - 4, 92));
+  const rows = overlay.rows || [];
+  const visible = Math.max(3, height - 3);
+  const providerRowIdx = [];
+  rows.forEach((r, i) => { if (r.kind === 'provider') providerRowIdx.push(i); });
+  const selPos = Math.max(0, Math.min(providerRowIdx.length - 1, overlay.index || 0));
+  const selRow = providerRowIdx[selPos] ?? -1;
+  let scroll = overlay.scroll || 0;
+  if (selRow >= 0) {
+    if (selRow < scroll) scroll = selRow;
+    else if (selRow >= scroll + visible) scroll = selRow - visible + 1;
+  }
+  const maxScroll = Math.max(0, rows.length - visible);
+  scroll = Math.max(0, Math.min(maxScroll, scroll));
+  overlay.scroll = scroll;
+
+  const dotColor = { ready: theme.green, cooling: theme.yellow, degraded: theme.red, offline: theme.textFaint, unconfigured: theme.textFaint };
+  const fmt = (r, selected) => {
+    if (r.kind === 'summary') {
+      const c = r.counts;
+      const seg = (n, label, color) => P.fg(color, `${n} ${label}`);
+      const parts = [seg(c.ready || 0, 'ready', theme.green)];
+      if (c.cooling) parts.push(seg(c.cooling, 'cooling down', theme.yellow));
+      if (c.degraded) parts.push(seg(c.degraded, 'degraded', theme.red));
+      if (c.offline) parts.push(seg(c.offline, 'offline', theme.textFaint));
+      if (c.unconfigured) parts.push(seg(c.unconfigured, 'not configured', theme.textFaint));
+      return '  ' + parts.join(P.fg(theme.textFaint, ' · '));
+    }
+    if (r.kind === 'section') return P.fg(theme.accent, r.title.toUpperCase(), { bold: true });
+    if (r.kind === 'provider') {
+      const marker = selected ? P.fg(theme.accent, '▸ ') : '  ';
+      const dot = P.fg(dotColor[r.bucket] || theme.textFaint, r.bucket === 'unconfigured' ? '○' : '●');
+      const name = P.fg(theme.text, r.name.padEnd(22), selected ? { bold: true } : undefined);
+      return marker + dot + ' ' + name + (r.meta ? P.fg(theme.textDim, ' ' + r.meta) : '');
+    }
+    if (r.kind === 'detail') return '    ' + P.fg(theme.textDim, r.text);
+    return '';
+  };
+  const lines = rows.length
+    ? rows.slice(scroll, scroll + visible).map((r, k) => fmt(r, scroll + k === selRow))
+    : ['  No provider data yet — catalog still loading.'];
+  const right = P.fg(theme.textFaint, providerRowIdx.length ? `${selPos + 1}/${providerRowIdx.length} providers` : '');
+  const hint = P.fg(theme.textFaint, '↑↓ move · r refresh · x clear cooldowns · Esc close');
+  return boxModal({ width: modalW, title: 'Provider health', rightText: right, lines: [...lines, hint], P, theme, glyphs, borderColor: theme.accent });
+}
+
 function renderHelpOverlay(state, overlay, { width, height, P, theme, glyphs }) {
   const modalW = Math.max(48, Math.min(width - 4, 88));
   const innerW = modalW - 4;
@@ -1354,12 +1875,16 @@ function renderHelpOverlay(state, overlay, { width, height, P, theme, glyphs }) 
   row('Alt+L', 'Lock/unlock model (no automatic fallback)');
   row('Alt+S', 'Browse and search saved sessions');
   row('Alt+C', 'Open copy viewer (select/copy any transcript text)');
+  row('Alt+H', 'Provider health dashboard — cooldowns, degraded models, offline locals');
   row('Alt+Y', 'Copy the last assistant answer');
   row('Alt+1…3', 'Insert an example prompt from the home screen into the composer');
   row('Alt+Q', 'Manage queued messages while the agent runs (↑↓ select, Shift+↑↓ reorder, Enter edit, ⌫ remove)');
-  row('@path', 'Attach a workspace file to your prompt — Tab completes it, contents are attached on send');
+  row('Mouse drag', 'Select transcript text with the mouse — release copies it (Shift+drag bypasses to your terminal’s own selection)');
+  row('@path', 'Attach workspace files with @path (Tab completes) — text inlines on send; png/jpg/gif/webp attach as vision images');
   row('F1', 'Open this help screen');
   row('Ctrl+R', 'Search prompt history (reverse-i-search)');
+  row('Ctrl+F', 'Find text in the transcript — Enter next, Ctrl+P prev, Esc close');
+  row('Ctrl+X', 'Edit the current prompt in your $EDITOR (or type /edit)');
   row('Esc', 'Cancel a run · close overlay · clear input · jump to latest');
   row('Ctrl+C', 'Cancel a run, or press twice to quit');
   row('↑ / ↓ · wheel', 'Scroll the transcript (↑/↓ when the prompt is empty; wheel anywhere)');
@@ -1406,6 +1931,131 @@ export function filteredSessions(overlay) {
   return list.filter((s) => `${s.title || ''} ${s.model || ''} ${s.id || ''} ${s.messageCount || 0}`.toLowerCase().includes(q));
 }
 
+function renderDiffOverlay(state, overlay, { width, height, P, theme, glyphs }) {
+  const modalW = Math.max(48, Math.min(width - 4, 100));
+  const innerW = modalW - 4;
+  const rows = [];
+  const diffLines = Array.isArray(overlay.lines) ? overlay.lines : [];
+  const untracked = Array.isArray(overlay.untracked) ? overlay.untracked : [];
+  if (overlay.freshRepo && (diffLines.length || overlay.summary)) {
+    rows.push(P.fg(theme.yellow, 'Fresh repository (no commits yet) — showing staged changes.'));
+    rows.push('');
+  }
+  if (overlay.summary) rows.push(P.fg(theme.textDim, overlay.summary));
+  const colorDiff = (line) => {
+    const clean = sanitizeTerminal(line);
+    if (clean.startsWith('diff --git')) return P.fg(theme.accent, clean, { bold: true });
+    if (clean.startsWith('@@')) return P.fg(theme.accent, clean);
+    if (clean.startsWith('+++') || clean.startsWith('---')) return P.fg(theme.text, clean, { bold: true });
+    if (clean.startsWith('+')) return P.fg(theme.green, clean);
+    if (clean.startsWith('-')) return P.fg(theme.red, clean);
+    if (clean.startsWith('\\ No newline')) return P.fg(theme.textFaint, clean);
+    return P.fg(theme.textDim, clean);
+  };
+  for (const line of diffLines) rows.push(truncate(colorDiff(line), innerW));
+  if (overlay.truncated) rows.push(P.fg(theme.yellow, '… diff truncated at 6000 lines — narrow it down with git directly for the rest.'));
+  if (untracked.length) {
+    if (rows.length) rows.push('');
+    rows.push(P.fg(theme.accent, `Untracked files (${untracked.length}) — not in the diff:`));
+    for (const name of untracked) rows.push(P.fg(theme.textDim, '? ' + truncate(sanitizeTerminal(name), innerW - 2)));
+  }
+  if (!rows.length) {
+    rows.push(P.fg(theme.green, 'Working tree is clean — no uncommitted changes.'));
+    rows.push(P.fg(theme.textFaint, 'Staged and unstaged tracked changes would appear here, plus untracked file names.'));
+  }
+  const visible = Math.max(3, height - 3);
+  const maxScroll = Math.max(0, rows.length - visible);
+  const scroll = Math.max(0, Math.min(maxScroll, overlay.scroll || 0));
+  const shown = rows.slice(scroll, scroll + visible);
+  const right = P.fg(theme.textFaint, rows.length > 1 ? `${scroll + 1}-${scroll + shown.length} of ${rows.length}` : '');
+  const hint = P.fg(theme.textFaint, '↑↓ / PgUp / PgDn scroll · Home/End jump · Esc / q close');
+  return boxModal({ width: modalW, title: overlay.title || 'Working-tree changes', rightText: right, lines: [...shown, hint], P, theme, glyphs, borderColor: theme.accent });
+}
+
+function renderContextOverlay(state, overlay, { width, height, P, theme, glyphs }) {
+  const modalW = Math.max(48, Math.min(width - 4, 92));
+  const innerW = modalW - 4;
+  const r = overlay.report || {};
+  const limit = Math.max(1, Number(r.limit) || 1);
+  const used = Math.max(0, Number(r.used) || 0);
+  const pct = Math.min(100, Math.round((used / limit) * 100));
+  const barColor = pct >= 85 ? theme.red : pct >= 65 ? theme.yellow : theme.accent;
+  const barW = Math.min(44, Math.max(12, innerW - 18));
+  const filled = Math.max(0, Math.min(barW, Math.round((pct / 100) * barW)));
+  const rows = [];
+  rows.push(P.style('▰'.repeat(filled), { fg: barColor }) + P.fg(theme.textFaint, '▱'.repeat(barW - filled)) + '  ' + P.fg(theme.text, `${pct}% · ${formatTokens(used)} / ${formatTokens(limit)}`));
+  rows.push('');
+  const segRows = Array.isArray(r.segments) ? r.segments : [];
+  const labelW = Math.min(30, Math.max(...segRows.map((x) => String(x.label).length), 12));
+  const tokW = 10;
+  const miniW = Math.max(6, innerW - labelW - tokW - 4);
+  for (const seg of segRows) {
+    const tokens = Math.max(0, Number(seg.tokens) || 0);
+    const f = Math.max(0, Math.min(miniW, Math.round((tokens / limit) * miniW)));
+    const bar = P.style('▰'.repeat(f), { fg: seg.color || theme.accent }) + P.fg(theme.textFaint, '▱'.repeat(miniW - f));
+    rows.push(`  ${P.fg(theme.text, String(seg.label).padEnd(labelW))} ${bar} ${P.fg(theme.textDim, formatTokens(tokens).padStart(tokW))}`);
+  }
+  const m = r.messages || {};
+  rows.push('');
+  rows.push(P.fg(theme.accent, 'CONVERSATION', { bold: true }));
+  const imgNote = m.images ? ` · ${m.images} image${m.images === 1 ? '' : 's'}` : '';
+  rows.push(P.fg(theme.textDim, `  ${m.count || 0} messages · ${m.user || 0} user · ${m.assistant || 0} assistant · ${m.tool || 0} tool results${imgNote}`));
+  if (r.summaryTokens) rows.push(P.fg(theme.textDim, `  Compacted summary: ~${formatTokens(r.summaryTokens)} tokens (${r.summaryTokens >= 4000 ? 'consider /compact again soon' : 'older turns summarized'})`));
+  rows.push('');
+  rows.push(P.fg(theme.accent, 'PROJECT MEMORY', { bold: true }));
+  const mem = Array.isArray(r.memory) ? r.memory : [];
+  if (!mem.length) rows.push(P.fg(theme.textFaint, '  No instruction files found.'));
+  for (const f of mem) {
+    const mark = f.exists ? (f.active ? P.fg(theme.green, '●') : P.fg(theme.textDim, '○')) : P.fg(theme.textFaint, '○');
+    const suffix = f.exists ? ` (${formatTokens(Math.ceil(f.bytes / 4))} tok loaded${f.active ? ' · active' : ''})` : ' (not found)';
+    rows.push(`  ${mark} ${P.fg(f.exists ? theme.text : theme.textFaint, f.rel)}${P.fg(theme.textFaint, suffix)}`);
+  }
+  rows.push('');
+  rows.push(P.fg(theme.textFaint, 'Estimate only — providers count tokens exactly. /compact reclaims space; /remember <note> adds to memory.'));
+  const visible = Math.max(3, height - 3);
+  const maxScroll = Math.max(0, rows.length - visible);
+  const scroll = Math.max(0, Math.min(maxScroll, overlay.scroll || 0));
+  const shown = rows.slice(scroll, scroll + visible);
+  const right = P.fg(theme.textFaint, rows.length > visible ? `${scroll + 1}-${scroll + shown.length} of ${rows.length}` : '');
+  const hint = P.fg(theme.textFaint, '↑↓ / PgUp / PgDn scroll · Esc / q close');
+  return boxModal({ width: modalW, title: 'Context window', rightText: right, lines: [...shown, hint], P, theme, glyphs, borderColor: theme.accent });
+}
+
+function renderTasksOverlay(state, overlay, { width, height, P, theme, glyphs }) {
+  const modalW = Math.max(48, Math.min(width - 4, 96));
+  const innerW = modalW - 4;
+  const tasks = Array.isArray(overlay.tasks) ? overlay.tasks : [];
+  const running = tasks.filter((t) => t.status === 'running').length;
+  const lines = [];
+  if (!tasks.length) {
+    lines.push(P.fg(theme.textFaint, 'No background tasks yet.'));
+    lines.push(P.fg(theme.textFaint, 'The agent starts them with run_background — dev servers, watchers, long test suites.'));
+  } else {
+    const sel = Math.max(0, Math.min(tasks.length - 1, overlay.index || 0));
+    const cmdW = Math.max(10, innerW - 26);
+    tasks.forEach((t, i) => {
+      const selected = i === sel;
+      const ptr = P.fg(theme.accent, glyphs.pointer) + ' ';
+      const statusColor = t.status === 'running' ? theme.accent : t.status === 'done' ? theme.green : t.status === 'killed' ? theme.textFaint : theme.red;
+      const glyph = t.status === 'running' ? '●' : t.status === 'done' ? '✓' : t.status === 'killed' ? '■' : '✗';
+      const head = `#${t.id} ${t.status}${t.exitCode !== null && t.exitCode !== undefined ? ` (${t.exitCode})` : ''}`;
+      const elapsed = formatDuration(Math.max(0, (t.endedAt || Date.now()) - t.startedAt));
+      const cmd = truncate(String(t.command || '').replace(/\s+/g, ' '), cmdW);
+      const rowText = `${head.padEnd(20)} ${elapsed.padStart(7)}  ${cmd}`;
+      lines.push(selected
+        ? ptr + P.style(`${glyph} ${rowText}`.padEnd(innerW - 2), { fg: theme.accentHi, bg: theme.panelHi, bold: true })
+        : `  ${P.fg(statusColor, glyph)} ${P.fg(theme.text, rowText)}`);
+      if (selected) {
+        lines.push('    ' + P.fg(theme.textFaint, `cwd ${t.cwd || ''} · started ${relativeTime(t.startedAt)} · o = output, x = kill`));
+      }
+    });
+  }
+  lines.push('');
+  const right = P.fg(theme.textFaint, tasks.length ? `${running} running · ${tasks.length} total` : '');
+  const hint = P.fg(theme.textFaint, '↑↓ move · x kill · o output · r refresh · c clear finished · Esc close');
+  return boxModal({ width: modalW, title: 'Background tasks', rightText: right, lines: [...lines, hint], P, theme, glyphs, borderColor: theme.accent });
+}
+
 function renderSessionsOverlay(state, overlay, { width, height, P, theme, glyphs }) {
   const modalW = Math.max(46, Math.min(width - 4, 86));
   const innerW = modalW - 4;
@@ -1429,7 +2079,25 @@ function renderSessionsOverlay(state, overlay, { width, height, P, theme, glyphs
       const selected = idx === sel;
       const ptr = selected ? P.fg(theme.accent, g.pointer) + ' ' : '  ';
       const rowBg = selected ? { bg: theme.panelHi } : {};
-      const title = P.style(truncate(sanitizeTerminal(s.title || 'Untitled'), titleW).padEnd(titleW), { fg: selected ? theme.accentHi : theme.text, ...rowBg, bold: selected });
+      let title;
+      if (overlay.rename && overlay.rename.id === s.id) {
+        const rn = overlay.rename;
+        const v = String(rn.value || '');
+        const cur = Math.max(0, Math.min(v.length, rn.cursor || 0));
+        const winW = Math.max(4, titleW - 1);
+        const from = v.length > winW ? Math.max(0, Math.min(cur, v.length - winW)) : 0;
+        const view = v.slice(from, from + winW);
+        const at = Math.max(0, Math.min(view.length, cur - from));
+        const block = P.level > 0 ? P.style(' ', { inverse: true }) : P.fg(theme.accent, '▏');
+        const cell = P.style(view.slice(0, at), { fg: theme.accentHi, ...rowBg, bold: true }) + block + P.style(view.slice(at + 1), { fg: theme.accentHi, ...rowBg, bold: true });
+        title = cell + ' '.repeat(Math.max(0, titleW - stripAnsi(cell).length));
+      } else if (overlay.confirmDelete === s.id) {
+        const armedText = ' · Del again to delete';
+        title = P.style(truncate(sanitizeTerminal(s.title || 'Untitled'), Math.max(6, titleW - armedText.length)).padEnd(Math.max(6, titleW - armedText.length)), { fg: theme.red, ...rowBg, bold: true })
+          + P.style(armedText, { fg: theme.red, ...rowBg });
+      } else {
+        title = P.style(truncate(sanitizeTerminal(s.title || 'Untitled'), titleW).padEnd(titleW), { fg: selected ? theme.accentHi : theme.text, ...rowBg, bold: selected });
+      }
       const metaFg = selected ? theme.textDim : theme.textFaint;
       const when = P.style(relativeTime(s.updatedAt).padStart(whenW), { fg: metaFg, ...rowBg });
       const msgs = P.style(`${s.messageCount} msg`.padEnd(msgW), { fg: metaFg, ...rowBg });
@@ -1438,8 +2106,14 @@ function renderSessionsOverlay(state, overlay, { width, height, P, theme, glyphs
     });
   }
   lines.push('');
-  lines.push(P.fg(theme.textFaint, '↑↓ move · type to search · Enter resume · Esc close'));
-  const searchRight = overlay.query
+  if (overlay.rename) {
+    lines.push(P.fg(theme.accent, 'Renaming — Enter save · Esc cancel · ←/→ move · Ctrl+U clear'));
+  } else {
+    lines.push(P.fg(theme.textFaint, '↑↓ move · type to search · F2 rename · Enter resume · Del delete · Esc close'));
+  }
+  const searchRight = overlay.rename
+    ? P.fg(theme.accent, 'editing title…')
+    : overlay.query
     ? P.fg(theme.accent, `search: ${sanitizeTerminal(overlay.query)}`) + (P.level > 0 ? P.style(' ', { inverse: true }) : P.fg(theme.accent, '▏'))
     : P.fg(theme.textFaint, 'type to search') + (P.level > 0 ? P.style(' ', { inverse: true }) : '');
   const right = list.length ? `${Math.min(list.length, (overlay.index || 0) + 1)}/${list.length}  ` + searchRight : searchRight;
@@ -1483,8 +2157,26 @@ export function renderOverlay(state, overlay, opts) {
       return renderApprovalOverlay(state, overlay, opts);
     case 'help':
       return renderHelpOverlay(state, overlay, opts);
+    case 'health':
+      return renderHealthOverlay(state, overlay, opts);
+    case 'keys':
+      return renderKeysOverlay(state, overlay, opts);
+    case 'rewind':
+      return renderRewindOverlay(state, overlay, opts);
+    case 'theme':
+      return renderThemeOverlay(state, overlay, opts);
+    case 'usage':
+      return renderUsageOverlay(state, overlay, opts);
+    case 'audit':
+      return renderAuditOverlay(state, overlay, opts);
     case 'sessions':
       return renderSessionsOverlay(state, overlay, opts);
+    case 'diff':
+      return renderDiffOverlay(state, overlay, opts);
+    case 'context':
+      return renderContextOverlay(state, overlay, opts);
+    case 'tasks':
+      return renderTasksOverlay(state, overlay, opts);
     case 'copy':
       return renderCopyOverlay(state, overlay, opts);
     case 'queue':
@@ -1511,10 +2203,13 @@ export function renderFrame(state, { width, height, P, theme = THEME, glyphs = g
   const marginL = Math.max(2, Math.floor((width - contentW) / 2));
   const composer = computeComposer(state, contentW, P, theme, glyphs, now);
   const historyLines = state.historySearch ? renderHistorySearch(state, contentW, P, theme, glyphs, height - composer.height - 3) : [];
-  const bodyH = Math.max(1, height - 1 - 1 - composer.height - historyLines.length);
+  const findLines = state.transcriptSearch ? renderFindBar(state, contentW, P, theme, glyphs) : [];
+  const bodyH = Math.max(1, height - 1 - 1 - composer.height - historyLines.length - findLines.length);
 
   // Base body.
   let base = [];
+  let viewStart = 0;
+  let findMatches = [];
   state.maxScroll = 0;
   const hasItems = (state.items && state.items.length > 0) || state.compacting;
   if (hasItems) state._homeSince = null;
@@ -1525,12 +2220,18 @@ export function renderFrame(state, { width, height, P, theme = THEME, glyphs = g
     }
   } else {
     const all = renderTranscript(state, contentW, { P, theme, glyphs, now });
+    viewStart = 0;
     let start;
     const maxScroll = Math.max(0, all.length - bodyH);
     state.maxScroll = maxScroll;
     state.scroll = Math.max(0, Math.min(maxScroll, state.scroll || 0));
     if (all.length <= bodyH) start = 0;
     else start = Math.max(0, all.length - bodyH - state.scroll);
+    viewStart = start;
+    // Layout metrics are stashed unconditionally (not just during find):
+    // the mouse-click reasoning hit-test needs viewStart/bodyH/total.
+    findMatches = state.transcriptSearch?.query ? computeFindMatches(all, state.transcriptSearch.query) : [];
+    state._find = { matches: findMatches, bodyH, viewStart: start, total: all.length, maxScroll };
     const visible = all.slice(start, start + bodyH);
     base = visible.map((l) => (l ? ' '.repeat(marginL) + l : ''));
   }
@@ -1571,11 +2272,53 @@ export function renderFrame(state, { width, height, P, theme = THEME, glyphs = g
   lines.push(fit(header, width));
   lines.push(...body);
   lines.push(...histLines);
+  const findBarLines = findLines.map((l) => fit((l ? ' '.repeat(marginL) + l : ''), width));
+  lines.push(...findBarLines);
   lines.push(...compLines);
   lines.push(fit(footer, width));
   // Guarantee exact height.
   while (lines.length < height) lines.push(' '.repeat(width));
-  return lines.slice(0, height).join('\r\n');
+  const finalLines = lines.slice(0, height);
+  // Older toasts (the newest owns the footer) float at the top-right so a
+  // burst of feedback stays readable without shifting the layout.
+  const olderToasts = (state.toasts || []).filter((t) => t.until > now).slice(-3, -1);
+  olderToasts.forEach((t, i) => {
+    const tone = t.tone || 'info';
+    const color = tone === 'success' ? theme.green : tone === 'warn' ? theme.yellow : tone === 'error' ? theme.red : theme.accent;
+    const icon = tone === 'warn' ? '!' : tone === 'error' ? glyphs.cross : tone === 'success' ? glyphs.check : glyphs.brand;
+    const painted = ' ' + P.fg(color, `${icon} ${truncate(sanitizeTerminal(t.text || ''), 34)}`) + ' ';
+    const w = stringWidth(painted);
+    const row = 1 + i;
+    if (row < finalLines.length && width > w + 6) {
+      finalLines[row] = fit(truncateAnsi(finalLines[row], width - w - 1) + painted, width);
+    }
+  });
+  // Transcript find highlights (absolute frame rows; selection wins overlaps).
+  if (state.transcriptSearch?.query && findMatches.length && !state.overlay) {
+    const current = Math.max(0, Math.min(findMatches.length - 1, state.transcriptSearch.index || 0));
+    const softSeq = P.bg(theme.accentSoft, '');
+    const hotSeq = P.bg(theme.accent, '');
+    const paint = (match, seq) => {
+      const y = 1 + (match.row - viewStart);
+      if (y < 1 || y >= 1 + bodyH || y >= finalLines.length) return;
+      finalLines[y] = applyAnsiBg(finalLines[y], marginL + match.col, marginL + match.col + match.len, seq);
+    };
+    if (softSeq) findMatches.forEach((match, i) => { if (i !== current) paint(match, softSeq); });
+    if (hotSeq) paint(findMatches[current], hotSeq);
+  }
+  // Mouse text selection highlight (rows are absolute frame rows).
+  if (state.selection) {
+    const sel = normalizedSelection(state.selection.anchor, state.selection.head);
+    const bgSeq = P.bg(theme.accentSoft, '');
+    if (bgSeq) {
+      for (let y = sel.y0; y <= sel.y1 && y < finalLines.length; y++) {
+        const from = y === sel.y0 ? sel.x0 : 0;
+        const to = y === sel.y1 ? sel.x1 + 1 : width;
+        finalLines[y] = applyAnsiBg(finalLines[y], from, to, bgSeq);
+      }
+    }
+  }
+  return finalLines.join('\r\n');
 }
 
 export { fit, wrapStyled, shortPath, getGlyphs };

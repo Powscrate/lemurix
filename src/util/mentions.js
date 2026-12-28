@@ -13,6 +13,31 @@ export const MAX_ATTACHMENT_CHARS = 16_000;
 export const MAX_TOTAL_ATTACHMENT_CHARS = 48_000;
 const MAX_FILE_BYTES = 256_000;
 
+// Image attachments ride along as multimodal content parts instead of text.
+// Caps keep a stray screenshot from blowing up the request (or the session
+// file): 10 MB per image, 6 images per prompt.
+export const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
+export const MAX_IMAGES_PER_PROMPT = 6;
+export const IMAGE_MEDIA_TYPES = {
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.gif': 'image/gif',
+  '.webp': 'image/webp',
+};
+
+/** Sniff-check image bytes so a renamed binary cannot slip through as vision input. */
+export function imageMediaTypeFromBytes(buf, ext) {
+  if (!buf || buf.length < 12) return null;
+  const kind = IMAGE_MEDIA_TYPES[String(ext || '').toLowerCase()];
+  if (!kind) return null;
+  if (kind === 'image/png') return buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47 ? kind : null;
+  if (kind === 'image/jpeg') return buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff ? kind : null;
+  if (kind === 'image/gif') return buf.toString('ascii', 0, 4) === 'GIF8' ? kind : null;
+  if (kind === 'image/webp') return buf.toString('ascii', 0, 4) === 'RIFF' && buf.toString('ascii', 8, 12) === 'WEBP' ? kind : null;
+  return null;
+}
+
 const SKIP_DIRS = new Set([
   '.git', 'node_modules', 'dist', 'build', 'out', 'target', '.next', '.nuxt',
   '.venv', 'venv', '__pycache__', '.cache', 'coverage', '.turbo', '.parcel-cache',
@@ -108,18 +133,21 @@ function isSubsequence(hay, needle) {
 }
 
 /**
- * Expand @mentions in a prompt. Returns { text, attached, skipped } where
- * attached is [{path, chars}] (workspace-relative) and skipped is
- * [{path, reason}] for existing files that were refused. Missing paths and
- * directories are left as-is and not reported.
+ * Expand @mentions in a prompt. Returns { text, attached, skipped, images }
+ * where attached is [{path, chars}] (workspace-relative), skipped is
+ * [{path, reason}] for existing files that were refused, and images is
+ * [{path, mediaType, data, bytes}] with base64 data for multimodal sends
+ * (image mentions become "[image: path]" placeholders in the text). Missing
+ * paths and directories are left as-is and not reported.
  */
 export function expandFileMentions(text, { cwd, roots = [cwd] } = {}) {
   const src = String(text ?? '');
   const mentions = findMentions(src);
-  if (!mentions.length || !cwd) return { text: src, attached: [], skipped: [] };
+  if (!mentions.length || !cwd) return { text: src, attached: [], skipped: [], images: [] };
 
   const attached = [];
   const skipped = [];
+  const images = [];
   const byReal = new Map(); // realpath -> attachment entry (dedupe repeats)
   let totalChars = 0;
   let out = '';
@@ -156,6 +184,33 @@ export function expandFileMentions(text, { cwd, roots = [cwd] } = {}) {
     }
     if (byReal.has(resolved.real)) {
       out += mention.token; // already attached above
+      continue;
+    }
+    const mediaType = IMAGE_MEDIA_TYPES[path.extname(resolved.real).toLowerCase()];
+    if (mediaType) {
+      if (stat.size > MAX_IMAGE_BYTES) {
+        refuse(`image too large (max ${Math.round(MAX_IMAGE_BYTES / 1024 / 1024)} MB)`);
+        continue;
+      }
+      if (images.length >= MAX_IMAGES_PER_PROMPT) {
+        refuse(`at most ${MAX_IMAGES_PER_PROMPT} images per prompt`);
+        continue;
+      }
+      let buf;
+      try {
+        buf = fs.readFileSync(resolved.real);
+      } catch {
+        refuse('could not be read');
+        continue;
+      }
+      if (!imageMediaTypeFromBytes(buf, path.extname(resolved.real))) {
+        refuse('not a recognizable image');
+        continue;
+      }
+      byReal.set(resolved.real, { image: true });
+      const entry = { path: rel, mediaType, data: buf.toString('base64'), bytes: buf.length };
+      images.push(entry);
+      out += `[image: ${rel}]`;
       continue;
     }
     if (stat.size > MAX_FILE_BYTES) {
@@ -198,5 +253,6 @@ export function expandFileMentions(text, { cwd, roots = [cwd] } = {}) {
     text: out,
     attached: attached.map(({ path: p, chars }) => ({ path: p, chars })),
     skipped,
+    images,
   };
 }

@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
+import http from 'node:http';
 import { fileURLToPath } from 'node:url';
 
 import { startMock, sendJson, sendSSE, textAnswer } from './helpers/mock-server.js';
@@ -15,6 +16,15 @@ import { formatOpenRouterLimits, openRouterLimitsWarning } from '../src/commands
 import { fetchOpenRouterKeyInfo, streamChat } from '../src/providers/client.js';
 import { runChecks } from '../src/commands/doctor.js';
 import { migrateLegacyDirs, configDir, dataDir, cacheDir, configFile } from '../src/paths.js';
+import { applyTodoAction, formatTodos, todoTool } from '../src/tools/todo.js';
+import { htmlToText, parseDuckDuckGoLite, webFetch, webSearch } from '../src/tools/web.js';
+import { runHooks } from '../src/agent/hooks.js';
+import { McpManager, mcpToolName, formatMcpResult } from '../src/mcp/client.js';
+import { PermissionManager } from '../src/permissions.js';
+import { readProjectInstructions, collectInstructionLayers, instructionFingerprint } from '../src/agent/prompt.js';
+import { loadCustomCommands, expandCustomCommand, customCommandList } from '../src/ui/custom-commands.js';
+import { slashMenuMatches } from '../src/ui/commands.js';
+import { buildUsageReport, estimateModelCost } from '../src/ui/tui.js';
 
 function useTempEnv() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lemurix-feat-'));
@@ -510,6 +520,386 @@ test('paths: one-time migration copies legacy FuseCode config, sessions and cach
     }
   }
 });
+
+// ---------------------------------------------------------------------------
+// Audit wave: todo tool, web tools, hooks, MCP, nested rules, custom
+// commands, usage costs.
+// ---------------------------------------------------------------------------
+
+test('todo: applyTodoAction set/update/clear with validation', async () => {
+  const set = applyTodoAction([], {
+    action: 'set',
+    items: [
+      { text: 'first', status: 'completed' },
+      { text: 'second' },
+      { text: '   ' },
+      { text: 'third', status: 'bogus' },
+    ],
+  });
+  assert.equal(set.length, 3);
+  assert.equal(set[0].status, 'completed');
+  assert.equal(set[1].status, 'pending');
+  assert.equal(set[2].status, 'pending', 'invalid status falls back to pending');
+
+  const updated = applyTodoAction(set, { action: 'update', index: 1, status: 'in_progress', text: 'second (done)' });
+  assert.equal(updated[1].status, 'in_progress');
+  assert.equal(updated[1].text, 'second (done)');
+  assert.equal(set[1].text, 'second', 'update does not mutate the input list');
+
+  assert.throws(() => applyTodoAction(set, { action: 'update', index: 9, status: 'pending' }), /out of range/);
+  assert.throws(() => applyTodoAction(set, { action: 'update', index: 0, status: 'nope' }), /Invalid todo status/);
+  assert.throws(() => applyTodoAction(set, { action: 'explode' }), /must be "set", "update", or "clear"/);
+  assert.throws(() => applyTodoAction([], { action: 'set' }), /requires "items"/);
+  assert.deepEqual(applyTodoAction(set, { action: 'clear' }), []);
+
+  assert.match(formatTodos(updated), /0\. \[x\] first/);
+  assert.match(formatTodos(updated), /1\. \[~\] second \(done\)/);
+  assert.match(formatTodos(updated), /2\. \[ \] third/);
+  assert.equal(formatTodos([]), 'Task list is empty.');
+
+  await assert.rejects(() => todoTool({ action: 'clear' }, {}), /requires an active session/);
+  const session = {};
+  const res = await todoTool({ action: 'set', items: [{ text: 'a' }] }, { session });
+  assert.equal(session.todos.length, 1);
+  assert.equal(session.todos[0].text, 'a');
+  assert.equal(res.meta.kind, 'todo');
+  assert.equal(res.meta.todos.length, 1);
+});
+
+test('web: htmlToText strips markup and decodes entities', () => {
+  const html = '<html><head><title>T</title><style>.x{}</style></head><body><script>bad()</script><p>Hello &amp; welcome</p><p>Second&nbsp;line &#65;</p><br>Tail &lt;tag&gt;</body></html>';
+  const text = htmlToText(html);
+  assert.ok(!text.includes('bad()'), 'script content removed');
+  assert.ok(!text.includes('.x{}'), 'style content removed');
+  assert.match(text, /Hello & welcome/);
+  assert.match(text, /Second line A/);
+  assert.match(text, /Tail <tag>/);
+});
+
+test('web: parseDuckDuckGoLite extracts title, url and snippet', () => {
+  const html = [
+    '<table>',
+    '<tr><td><a class="result-link" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.com%2Fpage&amp;rut=x">Example <b>Page</b></a></td></tr>',
+    '<tr><td class="result-snippet">A handy snippet.</td></tr>',
+    '<tr><td><a href="https://ignored.example/">Not a result</a></td></tr>',
+    '</table>',
+  ].join('\n');
+  const out = parseDuckDuckGoLite(html);
+  assert.equal(out.length, 1);
+  assert.equal(out[0].title, 'Example Page');
+  assert.equal(out[0].url, 'https://example.com/page');
+  assert.equal(out[0].snippet, 'A handy snippet.');
+});
+
+test('web_fetch: refuses metadata hosts and non-http URLs before fetching', async () => {
+  await assert.rejects(() => webFetch({ url: 'http://169.254.169.254/latest/meta-data/' }), /metadata/);
+  await assert.rejects(() => webFetch({ url: 'http://metadata.google.internal/computeMetadata/v1/' }), /metadata|Metadata/);
+  await assert.rejects(() => webFetch({ url: 'ftp://example.com/file' }), /http\(s\)/);
+  await assert.rejects(() => webFetch({ url: '' }), /requires a non-empty/);
+  await assert.rejects(() => webFetch({ url: '::not a url::' }), /Invalid URL/);
+});
+
+test('hooks: runHooks passes payload on stdin/env and stops at first failure', async () => {
+  const ok = await runHooks(['printf hook-ok'], { event: 'postTool', tool: 'read_file' });
+  assert.equal(ok.code, 0);
+  assert.equal(ok.blocked, false);
+  assert.match(ok.output, /hook-ok/);
+
+  const envRes = await runHooks(['printf %s "$LEMURIX_TOOL"'], { event: 'preTool', tool: 'write_file' });
+  assert.equal(envRes.output, 'write_file');
+
+  const stdinEcho = await runHooks(
+    [`${JSON.stringify(process.execPath)} -e "let d='';process.stdin.on('data',c=>d+=c).on('end',()=>console.log(JSON.parse(d).event))"`],
+    { event: 'onSend', prompt: 'hi' },
+  );
+  assert.equal(stdinEcho.code, 0);
+  assert.equal(stdinEcho.output, 'onSend');
+
+  const failing = await runHooks(['printf first; exit 3', 'printf never'], { event: 'preTool', tool: 'run_command' });
+  assert.equal(failing.code, 3);
+  assert.equal(failing.blocked, true, 'preTool failure blocks');
+  assert.match(failing.output, /first/);
+  assert.ok(!failing.output.includes('never'), 'stops at first failure');
+
+  const postFail = await runHooks(['exit 2'], { event: 'postTool', tool: 'read_file' });
+  assert.equal(postFail.code, 2);
+  assert.equal(postFail.blocked, false, 'postTool failure does not block');
+
+  assert.deepEqual(await runHooks([], { event: 'preTool' }), { blocked: false, code: 0, output: '', reason: '' });
+});
+
+test('hooks: credential-shaped env vars are scrubbed from hook commands', async () => {
+  const key = 'LEMURIX_AUDIT_API_KEY';
+  const prev = process.env[key];
+  process.env[key] = 'sk-super-secret-value';
+  try {
+    const res = await runHooks([`printf %s "\${${key}:-absent}"`], { event: 'onSend' });
+    assert.equal(res.code, 0);
+    assert.equal(res.output, 'absent');
+  } finally {
+    if (prev === undefined) delete process.env[key];
+    else process.env[key] = prev;
+  }
+});
+
+test('mcp: namespacing, empty config, failure isolation and result formatting', async () => {
+  assert.equal(mcpToolName('my server', 'do/thing'), 'mcp__my-server__do-thing');
+  assert.equal(mcpToolName('srv', 'tool'), 'mcp__srv__tool');
+
+  const empty = McpManager.fromConfig(null);
+  assert.equal(empty.configuredCount, 0);
+  assert.deepEqual(empty.schemas(), []);
+  assert.deepEqual(empty.status(), []);
+  assert.equal(empty.hasTool('mcp__a__b'), false);
+  const unknown = await empty.call('mcp__a__b', {});
+  assert.equal(unknown.ok, false);
+  assert.match(unknown.content, /not available/);
+
+  const broken = McpManager.fromConfig({ mcpServers: { bad: { command: '/nonexistent/lemurix-mcp-nope-xyz' } } });
+  assert.equal(broken.configuredCount, 1);
+  const results = await broken.connectAll({ timeoutMs: 3000 });
+  assert.equal(results.length, 1);
+  assert.equal(results[0].ok, false);
+  const st = broken.status();
+  assert.equal(st[0].connected, false);
+  assert.ok(st[0].error && st[0].error.length > 0);
+
+  // schemas() namespaces manually registered tools.
+  const mgr = new McpManager({ srv: { command: 'x' } });
+  mgr.tools.set('mcp__srv__echo', { server: 'srv', tool: { name: 'echo', description: 'Echo it', inputSchema: { type: 'object', properties: { text: { type: 'string' } } } } });
+  const schema = mgr.schemas()[0];
+  assert.equal(schema.function.name, 'mcp__srv__echo');
+  assert.match(schema.function.description, /\[MCP:srv\] Echo it/);
+  assert.ok(mgr.hasTool('mcp__srv__echo'));
+
+  assert.equal(formatMcpResult({ content: [{ type: 'text', text: 'a' }, { type: 'text', text: 'b' }] }), 'a\nb');
+  assert.match(formatMcpResult({ content: [{ type: 'image', mimeType: 'image/png' }] }), /image content/);
+  assert.equal(formatMcpResult({ content: [], structuredContent: { x: 1 } }), '{"x":1}');
+  assert.equal(formatMcpResult(null), '');
+});
+
+test('mcp: stdio round-trip against a fake server', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lemurix-mcp-'));
+  const serverFile = path.join(dir, 'fake-server.mjs');
+  fs.writeFileSync(serverFile, `
+import readline from 'node:readline';
+const rl = readline.createInterface({ input: process.stdin });
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + '\\n');
+for await (const line of rl) {
+  if (!line.trim()) continue;
+  let msg; try { msg = JSON.parse(line); } catch { continue; }
+  if (msg.method === 'initialize') {
+    send({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: '2024-11-05', capabilities: { tools: {} }, serverInfo: { name: 'fake', version: '1' } } });
+  } else if (msg.method === 'tools/list') {
+    send({ jsonrpc: '2.0', id: msg.id, result: { tools: [{ name: 'echo', description: 'Echo text back', inputSchema: { type: 'object', properties: { text: { type: 'string' } }, required: ['text'] } }] } });
+  } else if (msg.method === 'tools/call') {
+    const text = msg.params?.arguments?.text || '';
+    send({ jsonrpc: '2.0', id: msg.id, result: { content: [{ type: 'text', text: 'echo:' + text }] } });
+  }
+}
+`);
+  const mgr = new McpManager({ fake: { command: process.execPath, args: [serverFile] } });
+  try {
+    const results = await mgr.connectAll({ timeoutMs: 8000 });
+    assert.equal(results[0].ok, true, JSON.stringify(results));
+    assert.equal(results[0].tools, 1);
+    assert.equal(mgr.hasTool('mcp__fake__echo'), true);
+    assert.equal(mgr.schemas()[0].function.name, 'mcp__fake__echo');
+    const call = await mgr.call('mcp__fake__echo', { text: 'hello' });
+    assert.equal(call.ok, true);
+    assert.equal(call.content, 'echo:hello');
+    assert.equal(mgr.status()[0].connected, true);
+  } finally {
+    await mgr.dispose().catch(() => {});
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('permissions: web/todo always allowed; MCP asks and is plan-blocked', async () => {
+  const ws = fs.mkdtempSync(path.join(os.tmpdir(), 'lemurix-perm-'));
+  try {
+    for (const mode of ['plan', 'ask', 'auto']) {
+      const pm = new PermissionManager({ cwd: ws, mode, extraRoots: [] });
+      assert.equal(pm.check('web_search', { query: 'x' }).decision, 'allow', `${mode} web_search`);
+      assert.equal(pm.check('web_fetch', { url: 'https://example.com' }).decision, 'allow', `${mode} web_fetch`);
+      assert.equal(pm.check('todo', { action: 'clear' }).decision, 'allow', `${mode} todo`);
+    }
+
+    const plan = new PermissionManager({ cwd: ws, mode: 'plan', extraRoots: [] });
+    assert.equal(plan.check('mcp__srv__tool', {}).decision, 'deny');
+    let approverCalls = 0;
+    const planGuarded = new PermissionManager({
+      cwd: ws, mode: 'plan', extraRoots: [],
+      approve: async () => { approverCalls++; return 'once'; },
+    });
+    assert.equal((await planGuarded.authorize('mcp__srv__tool', {})).decision, 'deny');
+    assert.equal(approverCalls, 0, 'plan mode never asks about MCP tools');
+
+    const requests = [];
+    const ask = new PermissionManager({
+      cwd: ws, mode: 'ask', extraRoots: [],
+      approve: async (req) => { requests.push(req); return 'session'; },
+    });
+    assert.equal(ask.check('mcp__srv__tool', {}).decision, 'ask');
+    assert.equal((await ask.authorize('mcp__srv__tool', { x: 1 })).decision, 'allow');
+    assert.equal((await ask.authorize('mcp__srv__tool', { x: 1 })).decision, 'allow');
+    assert.equal(requests.length, 1, 'session approval covers later calls');
+    assert.equal(requests[0].tool, 'mcp__srv__tool');
+
+    const auto = new PermissionManager({ cwd: ws, mode: 'auto', extraRoots: [] });
+    assert.equal(auto.check('mcp__srv__tool', {}).decision, 'ask', 'auto mode still asks for MCP tools');
+  } finally {
+    fs.rmSync(ws, { recursive: true, force: true });
+  }
+});
+
+test('instructions: layers merge repo-root-down and stop at the git boundary', () => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'lemurix-rules-'));
+  try {
+    const root = path.join(base, 'repo');
+    const sub = path.join(root, 'src', 'deep');
+    fs.mkdirSync(path.join(root, '.git'), { recursive: true });
+    fs.mkdirSync(sub, { recursive: true });
+    fs.writeFileSync(path.join(base, 'AGENTS.md'), 'OUTSIDE RULES\n');
+    fs.writeFileSync(path.join(root, 'AGENTS.md'), 'ROOT RULES\n');
+    fs.writeFileSync(path.join(root, 'src', 'AGENTS.md'), 'SRC RULES\n');
+
+    const layers = collectInstructionLayers(sub);
+    assert.equal(layers.length, 2, 'stops at .git boundary');
+    assert.equal(layers[0].text, 'ROOT RULES');
+    assert.equal(layers[1].text, 'SRC RULES');
+
+    const merged = readProjectInstructions(sub);
+    assert.ok(merged.text.indexOf('ROOT RULES') < merged.text.indexOf('SRC RULES'), 'farthest first');
+    assert.ok(!merged.text.includes('OUTSIDE RULES'));
+    assert.equal(merged.file, '../AGENTS.md');
+
+    const fp1 = instructionFingerprint(sub).fingerprint;
+    assert.ok(fp1);
+    assert.equal(instructionFingerprint(sub).fingerprint, fp1, 'stable when unchanged');
+    fs.writeFileSync(path.join(root, 'AGENTS.md'), 'ROOT RULES CHANGED\n');
+    assert.notEqual(instructionFingerprint(sub).fingerprint, fp1, 'parent edit changes fingerprint');
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test('custom commands: discovery, precedence, expansion and menu extras', () => {
+  const dir = useTempEnv();
+  const keys = ['LEMURIX_CONFIG_DIR', 'LEMURIX_DATA_DIR', 'LEMURIX_CACHE_DIR'];
+  const saved = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
+  const work = path.join(dir, 'work');
+  try {
+    const userCmds = path.join(configDir(), 'commands');
+    fs.mkdirSync(userCmds, { recursive: true });
+    fs.writeFileSync(path.join(userCmds, 'deploy.md'), '---\ndescription: Deploy the app\n---\nDeploy $1 to $2. All args: $ARGUMENTS (again $@)');
+    const projCmds = path.join(work, '.lemurix', 'commands');
+    fs.mkdirSync(projCmds, { recursive: true });
+    fs.writeFileSync(path.join(projCmds, 'deploy.md'), 'Project deploy — should lose');
+    fs.writeFileSync(path.join(projCmds, 'review.md'), '# Review the code\n\nLook at $1.');
+
+    const map = loadCustomCommands(work);
+    assert.equal(map.get('deploy').source, 'user', 'user commands win name ties');
+    assert.equal(map.get('deploy').desc, 'Deploy the app');
+    assert.equal(map.get('review').desc, 'Review the code');
+    assert.equal(map.get('review').source, 'project');
+
+    assert.equal(expandCustomCommand(map.get('deploy').prompt, 'api prod'), 'Deploy api to prod. All args: api prod (again api prod)');
+    assert.equal(expandCustomCommand('x $3 y', 'a b'), 'x  y');
+    assert.equal(expandCustomCommand('plain', ''), 'plain');
+
+    const list = customCommandList(map);
+    assert.ok(list.some((c) => c.name === 'deploy' && c.custom === true));
+
+    const menu = slashMenuMatches('/dep', list);
+    assert.ok(menu && menu.some((c) => c.name === 'deploy'));
+    const helpLookup = slashMenuMatches('/help', [{ name: 'help', desc: 'shadow' }]);
+    assert.ok(!helpLookup.some((c) => c.desc === 'shadow'), 'built-ins beat custom shadows');
+  } finally {
+    for (const k of keys) {
+      if (saved[k] === undefined) delete process.env[k];
+      else process.env[k] = saved[k];
+    }
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('usage: cost estimates come from catalog pricing only when known', () => {
+  const catalog = { models: new Map([['x-model', { pricing: { prompt: 2, completion: 6 } }], ['free-model', { pricing: { prompt: 0, completion: 0 } }]]) };
+  const est = estimateModelCost(catalog, 'x-model', 1_000_000, 500_000);
+  assert.ok(Math.abs(est.cost - 5) < 1e-9);
+  assert.equal(estimateModelCost(catalog, 'free-model', 1e6, 1e6), null);
+  assert.equal(estimateModelCost(catalog, 'unknown-model', 1e6, 1e6), null);
+  assert.equal(estimateModelCost(null, 'x-model', 1e6, 1e6), null);
+
+  const session = {
+    usage: { requests: 1, promptTokens: 1_000_000, completionTokens: 500_000, totalTokens: 1_500_000 },
+    messages: [{ role: 'assistant', model: 'x-model', usage: { promptTokens: 1_000_000, completionTokens: 500_000, totalTokens: 1_500_000 } }],
+  };
+  const withCat = buildUsageReport({ session, catalog });
+  assert.equal(withCat.hasKnownCost, true);
+  assert.ok(Math.abs(withCat.estimatedCost - 5) < 1e-9);
+  assert.equal(withCat.byModel[0].hasKnownCost, true);
+
+  const without = buildUsageReport({ session });
+  assert.equal(without.hasKnownCost, false);
+  assert.equal(without.estimatedCost, 0);
+});
+
+
+test('web_fetch: live local server — HTML stripped, redirects followed, binary refused', async () => {
+  const server = http.createServer((req, res) => {
+    if (req.url === '/page') { res.writeHead(200, { 'Content-Type': 'text/html' }).end('<html><body><script>evil()</script><p>Local body text.</p></body></html>'); }
+    else if (req.url === '/bin') { res.writeHead(200, { 'Content-Type': 'application/octet-stream' }).end(Buffer.from([0, 1, 2])); }
+    else if (req.url === '/redir') { res.writeHead(302, { Location: '/page' }).end(); }
+    else res.writeHead(404).end('nope');
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  try {
+    const page = await webFetch({ url: `${base}/page` });
+    assert.match(page.output, /Local body text\./);
+    assert.ok(!page.output.includes('evil()'));
+    assert.equal(page.meta.status, 200);
+    const redir = await webFetch({ url: `${base}/redir` });
+    assert.match(redir.output, /Local body text\./);
+    assert.ok(redir.meta.url.endsWith('/page'), 'final URL after redirect');
+    await assert.rejects(() => webFetch({ url: `${base}/bin` }), /non-text/);
+  } finally {
+    server.closeAllConnections?.();
+    await new Promise((r) => server.close(r));
+  }
+});
+
+test('web_search: DuckDuckGo and Brave backends against a stubbed fetch', async () => {
+  const realFetch = globalThis.fetch;
+  let seen = null;
+  globalThis.fetch = async (url, opts = {}) => {
+    seen = { url: String(url), headers: opts.headers || {} };
+    if (seen.url.includes('brave')) {
+      return new Response(JSON.stringify({ web: { results: [{ title: 'Brave Hit', url: 'https://example.com/a', description: 'A brave snippet' }] } }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }
+    return new Response('<td><a class="result-link" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.org%2Fx">DDG Hit</a></td><td class="result-snippet">DDG snippet</td>', { status: 200, headers: { 'Content-Type': 'text/html' } });
+  };
+  try {
+    const ddg = await webSearch({ query: 'lemurix' });
+    assert.match(ddg.output, /DDG Hit/);
+    assert.match(ddg.output, /https:\/\/example\.org\/x/);
+    assert.match(ddg.output, /DDG snippet/);
+    assert.ok(!seen.headers['X-Subscription-Token'], 'no Brave key configured');
+
+    const brave = await webSearch({ query: 'lemurix' }, { config: { web: { braveApiKey: 'test-key-123' } } });
+    assert.match(brave.output, /Brave Hit/);
+    assert.match(brave.output, /A brave snippet/);
+    assert.equal(seen.headers['X-Subscription-Token'], 'test-key-123');
+    assert.match(seen.url, /api\.search\.brave\.com/);
+
+    await assert.rejects(() => webSearch({ query: '   ' }), /query/);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
+
 
 // Keep streamChat import referenced for future deep-probe tests.
 void streamChat;

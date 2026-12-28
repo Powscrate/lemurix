@@ -1,9 +1,9 @@
 // Small ANSI toolkit: truecolor / 256-color / 16-color painters, visible-width
 // measurement that understands wide characters, and an ANSI-aware word wrapper.
 
-const ESC_RE = /\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\)|[@-Z\\-_])/g;
+const ESC_RE = /\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])/g;
 // eslint-disable-next-line no-control-regex
-const ESC_SPLIT_RE = /(\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\)|[@-Z\\-_]))/g;
+const ESC_SPLIT_RE = /(\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_]))/g;
 
 export function stripAnsi(s) {
   return String(s).replace(ESC_RE, '');
@@ -13,7 +13,7 @@ export function stripAnsi(s) {
 export function sanitizeTerminal(s) {
   return String(s ?? '')
     .replace(/\r\n?/g, '\n')
-    .replace(/\x1b\][^\x07]*(?:\x07|\x1b\\)/g, '')
+    .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, '')
     .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '')
     .replace(/\x1b[@-Z\\-_]/g, '')
     .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, '');
@@ -103,6 +103,72 @@ export function truncateAnsi(s, maxWidth, ellipsis = '…') {
   }
   if (hadStyle) out += '\x1b[0m';
   return out + ellipsis;
+}
+
+/**
+ * Plain-text slice of an ANSI-styled line by visible columns [start, end).
+ * Used to extract mouse-selected text from rendered frames.
+ */
+export function sliceAnsiText(s, start, end) {
+  const from = Math.max(0, Math.floor(start) || 0);
+  const to = end === Infinity ? Infinity : Math.max(from, Math.floor(end) || 0);
+  let out = '';
+  let col = 0;
+  for (const part of String(s).split(ESC_SPLIT_RE)) {
+    if (!part || part.startsWith('\x1b')) continue;
+    for (const ch of part) {
+      const cw = charWidth(ch.codePointAt(0));
+      const cellStart = col;
+      col += cw;
+      if (cw === 0) continue;
+      if (cellStart + cw > from && cellStart < to) out += ch;
+    }
+  }
+  return out;
+}
+
+/**
+ * Apply a background escape to visible columns [start, end) of an
+ * ANSI-styled line, restoring the previously active background afterwards.
+ * Used for mouse-selection highlighting in rendered frames.
+ */
+export function applyAnsiBg(s, start, end, bgSeq) {
+  if (!bgSeq || !(end > start)) return s;
+  const from = Math.max(0, Math.floor(start) || 0);
+  const to = Math.floor(end) || 0;
+  let out = '';
+  let col = 0;
+  let inRange = false;
+  let activeBg = '';
+  const track = (seq) => {
+    if (/^\x1b\[0?m$/.test(seq) || /(^|;)0m$/.test(seq) && seq.startsWith('\x1b[0')) activeBg = '';
+    if (/\x1b\[49m$/.test(seq)) activeBg = '';
+    if (/\x1b\[48;/.test(seq)) activeBg = seq;
+    if (seq === '\x1b[0m') activeBg = '';
+  };
+  for (const part of String(s).split(ESC_SPLIT_RE)) {
+    if (!part) continue;
+    if (part.startsWith('\x1b')) {
+      out += part;
+      track(part);
+      continue;
+    }
+    for (const ch of part) {
+      const cw = charWidth(ch.codePointAt(0));
+      const cellIn = cw > 0 && col + cw > from && col < to;
+      if (cellIn && !inRange) {
+        out += bgSeq;
+        inRange = true;
+      } else if (!cellIn && inRange) {
+        out += '\x1b[49m' + activeBg;
+        inRange = false;
+      }
+      out += ch;
+      col += cw;
+    }
+  }
+  if (inRange) out += '\x1b[49m' + activeBg;
+  return out;
 }
 
 export function padAnsi(s, width, align = 'left', fill = ' ') {

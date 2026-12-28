@@ -9,7 +9,7 @@ import { runAgent } from '../src/agent/loop.js';
 import { PermissionManager } from '../src/permissions.js';
 import { SessionStore, newSession, sessionToMarkdown } from '../src/session.js';
 import { toApiMessages, trimMessages } from '../src/agent/context.js';
-import { buildSystemPrompt } from '../src/agent/prompt.js';
+import { buildSystemPrompt, rememberNote, listInstructionFiles, readProjectInstructions } from '../src/agent/prompt.js';
 
 function setup() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lemurix-agent-'));
@@ -78,7 +78,8 @@ test('agent: simple streaming turn persists session and emits events', async () 
     assert.equal(chat.body.messages[0].role, 'system');
     assert.match(chat.body.messages[0].content, /You are Lemurix, an AI coding agent/);
     assert.equal(chat.body.messages[1].content, 'Say hi');
-    assert.ok(Array.isArray(chat.body.tools) && chat.body.tools.length === 7);
+    assert.ok(Array.isArray(chat.body.tools) && chat.body.tools.length === 14)
+    assert.deepEqual(chat.body.tools.map((t) => t.function.name), ['read_file', 'write_file', 'edit_file', 'list_dir', 'glob', 'grep', 'run_command', 'run_background', 'background_status', 'background_kill', 'task', 'web_search', 'web_fetch', 'todo']);
     const done = events.find((e) => e.type === 'done');
     assert.equal(done.reason, 'complete');
     assert.equal(done.spec, 'mock/mock-model');
@@ -603,3 +604,181 @@ test('sessions: store saves, lists, loads by prefix, deletes and exports markdow
 
 // Keep unused helper import checked.
 void baseHandler;
+
+test('agent: image prompts fail fast with a clear error when no vision model is connected', async () => {
+  const { ws, store } = setup();
+  let chatCalled = false;
+  const mock = await startMock(async (req, res) => {
+    if (req.url === '/v1/models') return sendJson(res, 200, { data: [{ id: 'mock-model', context_length: 32000 }] });
+    if (req.url === '/v1/chat/completions') {
+      chatCalled = true;
+      return sendSSE(res, textAnswer(['should not happen']));
+    }
+    sendJson(res, 404, {});
+  });
+  try {
+    const config = makeConfig({ mock: mockDef(mock.url) }, ['mock']);
+    const session = newSession({ cwd: ws });
+    const permissions = new PermissionManager({ cwd: ws, mode: 'auto', extraRoots: [] });
+    const events = [];
+    const res = await runAgent({
+      prompt: '[image: shot.png] what is this?',
+      images: [{ path: 'shot.png', mediaType: 'image/png', data: 'QUJD' }],
+      session, store, config, permissions, workspace: ws, emit: (e) => events.push(e),
+    });
+    assert.equal(res.finishReason, 'error');
+    assert.equal(chatCalled, false, 'no request is sent to a text-only model');
+    const err = events.find((e) => e.type === 'error');
+    assert.equal(err.code, 'vision_unsupported');
+    assert.match(err.message, /none of your connected models can see images/);
+    assert.equal(session.messages[0].images.length, 1, 'the prompt (and its image) is still recorded');
+  } finally {
+    await mock.close();
+  }
+});
+
+test('agent: image prompts reach a vision-capable model as multimodal parts', async () => {
+  const { ws, store } = setup();
+  let seenBody = null;
+  const mock = await startMock(async (req, res, body) => {
+    if (req.url === '/v1/models') return sendJson(res, 200, { data: [{ id: 'gpt-4o-mini', context_length: 128000 }] });
+    if (req.url === '/v1/chat/completions') {
+      seenBody = body;
+      return sendSSE(res, textAnswer(['a red square']));
+    }
+    sendJson(res, 404, {});
+  });
+  try {
+    const config = makeConfig({ mock: mockDef(mock.url, { id: 'gpt-4o-mini' }) }, ['mock']);
+    const session = newSession({ cwd: ws });
+    const permissions = new PermissionManager({ cwd: ws, mode: 'auto', extraRoots: [] });
+    const res = await runAgent({
+      prompt: '[image: shot.png] what color?',
+      images: [{ path: 'shot.png', mediaType: 'image/png', data: 'QUJD' }],
+      session, store, config, permissions, workspace: ws, emit: () => {},
+    });
+    assert.equal(res.finishReason, 'complete');
+    const user = seenBody.messages.find((m) => m.role === 'user');
+    assert.ok(Array.isArray(user.content), 'user content is multimodal parts');
+    assert.equal(user.content[0].type, 'text');
+    assert.equal(user.content[1].type, 'image_url');
+    assert.equal(user.content[1].image_url.url, 'data:image/png;base64,QUJD');
+  } finally {
+    await mock.close();
+  }
+});
+
+test('sessions: store.rename updates titles by id/prefix and validates input', async () => {
+  const { ws, store } = setup();
+  const s1 = newSession({ cwd: ws });
+  s1.title = 'Generated from prompt';
+  s1.messages.push({ role: 'user', content: 'hello' });
+  store.save(s1);
+  const renamed = store.rename(s1.id.slice(0, 14), '  My   project  ');
+  assert.equal(renamed.title, 'My project');
+  assert.equal(store.load(s1.id).title, 'My project');
+  assert.equal(store.list({ cwd: ws })[0].title, 'My project');
+  assert.throws(() => store.rename(s1.id, '   '), /cannot be empty/);
+  assert.throws(() => store.rename('ses_missing000', 'Nope'), /Session not found/);
+});
+
+test('agent: task tool delegates read-only exploration to a restricted subagent', async () => {
+  const { ws, store } = setup();
+  fs.writeFileSync(path.join(ws, 'a.txt'), 'auth-token-rotation\n');
+  let childTools = null;
+  let childCalls = 0;
+  const mock = await startMock(async (req, res, body) => {
+    if (req.url === '/v1/models') return sendJson(res, 200, { data: [{ id: 'mock-model', context_length: 32000 }] });
+    if (req.url === '/v1/chat/completions') {
+      const system = String(body.messages?.[0]?.content || '');
+      if (system.includes('PLAN mode')) {
+        // Subagent child turn (plan-mode system prompt, filtered tools).
+        childTools = (body.tools || []).map((t) => t.function.name);
+        childCalls += 1;
+        if (childCalls === 1) return sendSSE(res, toolCallAnswer([{ id: 'c1', name: 'read_file', args: { path: 'a.txt' } }]));
+        return sendSSE(res, textAnswer(['a.txt contains the auth-token-rotation note.']));
+      }
+      const toolMsg = (body.messages || []).find((m) => m.role === 'tool');
+      if (toolMsg && /Subagent summary/.test(String(toolMsg.content))) {
+        return sendSSE(res, textAnswer(['Delegated and done: auth rotation noted.']));
+      }
+      return sendSSE(res, toolCallAnswer([{ id: 't1', name: 'task', args: { prompt: 'where is the rotation note?' } }]));
+    }
+    sendJson(res, 404, {});
+  });
+  try {
+    const config = makeConfig({ mock: mockDef(mock.url) }, ['mock']);
+    const session = newSession({ cwd: ws });
+    const permissions = new PermissionManager({ cwd: ws, mode: 'auto', extraRoots: [] });
+    const res = await runAgent({ prompt: 'find the rotation note', session, store, config, permissions, workspace: ws, emit: () => {} });
+    assert.equal(res.finishReason, 'complete');
+    assert.deepEqual(childTools, ['read_file', 'list_dir', 'glob', 'grep'], 'subagent schemas are read-only only');
+    const taskResult = session.messages.find((m) => m.role === 'tool' && m.name === 'task');
+    assert.match(taskResult.content, /Subagent summary/);
+    assert.match(taskResult.content, /auth-token-rotation/, 'child findings reach the parent as the tool result');
+    assert.equal(store.list({ cwd: ws }).length, 1, 'child session is never persisted');
+  } finally {
+    await mock.close();
+  }
+});
+
+test('agent: background task completion is announced to the conversation', async () => {
+  const { ws, store } = setup();
+  const bg = await import('../src/tools/background.js');
+  bg.resetBackgroundTasksForTests();
+  let chatCalls = 0;
+  const mock = await startMock(async (req, res) => {
+    if (req.url === '/v1/models') return sendJson(res, 200, { data: [{ id: 'mock-model', context_length: 32000 }] });
+    if (req.url === '/v1/chat/completions') {
+      chatCalls += 1;
+      if (chatCalls === 1) return sendSSE(res, toolCallAnswer([{ id: 'b1', name: 'run_background', args: { command: 'printf bg-done' } }]));
+      await new Promise((r) => setTimeout(r, 350)); // let the printf task finish mid-turn
+      return sendSSE(res, textAnswer(['background work kicked off']));
+    }
+    sendJson(res, 404, {});
+  });
+  try {
+    const config = makeConfig({ mock: mockDef(mock.url) }, ['mock']);
+    const session = newSession({ cwd: ws });
+    const permissions = new PermissionManager({ cwd: ws, mode: 'auto', extraRoots: [] });
+    const events = [];
+    const res = await runAgent({ prompt: 'start it in the background', session, store, config, permissions, workspace: ws, emit: (e) => events.push(e) });
+    assert.equal(res.finishReason, 'complete');
+    const startResult = session.messages.find((m) => m.role === 'tool' && m.name === 'run_background');
+    assert.match(startResult.content, /Started background task #1/);
+    assert.ok(events.some((e) => e.type === 'notice' && /Background task #1 done/.test(e.message)), 'completion notice emitted');
+  } finally {
+    bg.resetBackgroundTasksForTests();
+    await mock.close();
+  }
+});
+
+test('memory: rememberNote creates/appends LEMURIX.md and respects existing instruction files', async () => {
+  const { ws } = setup();
+  const first = rememberNote(ws, 'Tests run with npm test');
+  assert.deepEqual(first, { file: 'LEMURIX.md', created: true });
+  let instructions = readProjectInstructions(ws);
+  assert.equal(instructions.file, 'LEMURIX.md');
+  assert.match(instructions.text, /## Remembered/);
+  assert.match(instructions.text, /- Tests run with npm test/);
+
+  const second = rememberNote(ws, 'Tabs, not spaces');
+  assert.equal(second.created, false);
+  instructions = readProjectInstructions(ws);
+  assert.match(instructions.text, /- Tests run with npm test\n- Tabs, not spaces/);
+
+  // Existing AGENTS.md wins over creating a shadowing LEMURIX.md.
+  const dir2 = fs.mkdtempSync(path.join(os.tmpdir(), 'lemurix-mem-'));
+  try {
+    fs.writeFileSync(path.join(dir2, 'AGENTS.md'), '# Conventions\n\nUse bun.\n');
+    const res = rememberNote(dir2, 'Prefer bun test');
+    assert.equal(res.file, 'AGENTS.md');
+    assert.ok(!fs.existsSync(path.join(dir2, 'LEMURIX.md')));
+    const files = listInstructionFiles(dir2);
+    assert.deepEqual(files.map((f) => [f.rel, f.exists]), [['LEMURIX.md', false], ['AGENTS.md', true], ['.lemurix/instructions.md', false], ['FUSE.md', false]]);
+    assert.match(readProjectInstructions(dir2).text, /- Prefer bun test/);
+    assert.throws(() => rememberNote(dir2, '  '), /non-empty/);
+  } finally {
+    fs.rmSync(dir2, { recursive: true, force: true });
+  }
+});

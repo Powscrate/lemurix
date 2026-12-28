@@ -132,7 +132,7 @@ function helpText(ui) {
   row(`${BIN_NAME} logout <provider> [key]`, 'Remove one stored key, or all keys for the provider');
   row(`${BIN_NAME} config [list|get|set|path]`, 'View or change settings (e.g. mode, model, autoOrder)');
   row(`${BIN_NAME} sessions [list|show|rm]`, 'List, inspect or delete saved sessions');
-  row(`${BIN_NAME} doctor [--deep]`, 'Diagnose setup and keys; --deep sends a tiny live chat probe per provider');
+  row(`${BIN_NAME} doctor [--deep|--security]`, 'Diagnose setup and keys; --deep sends a tiny live chat probe per provider; --security audits env scrubbing, permissions and instruction trust; also hints when a newer Lemurix is on npm');
   row(`${BIN_NAME} limits`, 'Show live OpenRouter usage and free daily request quota');
   row(`${BIN_NAME} resume [id]`, 'Open the TUI with a saved session (latest if no id)');
   row(`${BIN_NAME} help`, 'Show this help');
@@ -164,7 +164,7 @@ function helpText(ui) {
   }
 
   sec('Free-first providers');
-  for (const l of wraps('OpenRouter (free :free models) · Google Gemini (free tier) · Groq (free tier) · Cerebras (free trial) · SambaNova (free tier) · Cohere (trial keys) · Cloudflare Workers AI (free daily allocation) · NVIDIA NIM (free credits) · Ollama & LM Studio (local, unlimited). Mistral is fully supported; its API may require paid credits. Verify current limits with each provider — Lemurix refreshes live model lists and fails over automatically.', Math.min(96, ui.width() - 4))) {
+  for (const l of wraps('47 built-in providers: free-model gateways (OpenRouter, Kilo, Vaaya, Requesty, OpenCode Zen), free tiers (Gemini, Groq, Cerebras, SambaNova, OVH, Novita, ModelScope, ChatAnywhere), keyless Pollinations, credit-based hosts (SiliconFlow, DeepInfra, Fireworks, Scaleway, Vercel, Hugging Face, Qwen, MiMo, StepFun…), cheap PAYG (DeepSeek, Kimi, MiniMax), Cohere trial keys, Cloudflare Workers AI, Mistral (fully supported; may need credits), and 14 local servers (Ollama native transport, LM Studio, llama.cpp, vLLM, LocalAI, SGLang, Jan…). Run `lemurix providers` for the full list. Free tiers change often — verify limits with each provider; Lemurix refreshes live model lists and fails over automatically.', Math.min(96, ui.width() - 4))) {
     lines.push('    ' + P.fg(THEME.textDim, l));
   }
   lines.push('');

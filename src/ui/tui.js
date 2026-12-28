@@ -1,23 +1,35 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import os from 'node:os';
+import { spawnSync, execFile } from 'node:child_process';
 import { saveConfig, effectiveMode } from '../config.js';
 import { getProviders, getProvider, resolveBaseUrl } from '../providers/registry.js';
 import { getCatalog, modelsForProvider } from '../providers/catalog.js';
 import { modelSupportsTools } from '../providers/registry.js';
-import { addStoredCredential, getCredential, getCredentials, listStoredCredentials, providerConfigured, removeStoredCredential, setActiveCredential } from '../auth.js';
+import { addStoredCredential, getCredential, getCredentials, listStoredCredentials, providerConfigured, recordCredentialFailure, recordCredentialSuccess, removeStoredCredential, setActiveCredential } from '../auth.js';
 import { validateCredential, streamChat, fetchOpenRouterKeyInfo } from '../providers/client.js';
 import { openRouterOAuth } from '../providers/oauth.js';
 import { formatOpenRouterLimits, openRouterLimitsWarning } from '../commands/limits.js';
 import { resolveCandidates } from '../providers/router.js';
 import { runAgent } from '../agent/loop.js';
+import { buildSystemPrompt, listInstructionFiles, readProjectInstructions, rememberNote, instructionFingerprint } from '../agent/prompt.js';
+
+export { instructionFingerprint };
+import { messagesTokens } from '../agent/context.js';
+import { getToolSchemas, executeTool } from '../tools/index.js';
+import { classifyCommand, runCommand } from '../tools/shell.js';
+import {
+  listBackgroundTasks, getBackgroundTask, killBackgroundTask,
+  clearFinishedBackgroundTasks, drainCompletedNotifications, formatBackgroundTask,
+} from '../tools/background.js';
 import { PermissionManager, MODE_INFO, MODES, nextMode, normalizeMode } from '../permissions.js';
 import { SessionStore, newSession, sessionToMarkdown } from '../session.js';
-import { healthSnapshot } from '../health.js';
-import { createPainter, detectColorLevel, sanitizeTerminal } from '../util/ansi.js';
+import { clearProviderCooldowns, healthSnapshot } from '../health.js';
+import { createPainter, detectColorLevel, sanitizeTerminal, stripAnsi } from '../util/ansi.js';
 import { formatTokens, truncate, estimateTokens, parseModelSpec, maskKey } from '../util/misc.js';
-import { displayPath, expandHome } from '../paths.js';
-import { THEME, getGlyphs } from './theme.js';
-import { renderFrame, pickerFilteredEntries, filteredSessions, lastTurnFailed, EXAMPLE_PROMPTS, computeMentionMenu } from './render.js';
+import { dataDir, displayPath, expandHome } from '../paths.js';
+import { THEME, THEME_CHOICES, getTheme, getGlyphs } from './theme.js';
+import { buildHealthRows, renderFrame, pickerFilteredEntries, filteredSessions, lastTurnFailed, EXAMPLE_PROMPTS, computeMentionMenu } from './render.js';
 import { activeMention, expandFileMentions, listWorkspaceFiles } from '../util/mentions.js';
 import { KeyStream } from './keyboard.js';
 import * as Ed from './editor.js';
@@ -25,8 +37,10 @@ import { findCommand, parseSlash, slashMenuMatches } from './commands.js';
 import { findProvider, CliError } from '../commands/util.js';
 import { providerState } from '../commands/providers.js';
 import { summarizeToolCall } from '../tools/index.js';
-import { writeClipboard } from './clipboard.js';
-import { copyLines, copySelectionText, copyVisibleLines, lastAssistantText, transcriptPlainText } from './copy.js';
+import { readClipboardImage, writeClipboard } from './clipboard.js';
+import { loadCustomCommands, expandCustomCommand, customCommandList } from './custom-commands.js';
+import { McpManager } from '../mcp/client.js';
+import { copyLines, copySelectionText, copyVisibleLines, lastAssistantText, normalizedSelection, selectionTextFromLines, transcriptPlainText } from './copy.js';
 
 const INIT_PROMPT =
   'Analyze this repository and create a concise LEMURIX.md file at the workspace root with project conventions for future AI coding sessions. Include: project overview and purpose, tech stack and key dependencies, directory structure highlights, build/test/lint commands, code style and conventions, architecture notes, and any gotchas. Inspect the relevant files first (README, manifests, configs, entry points). Keep it practical and under about 80 lines. If LEMURIX.md already exists, improve it rather than discarding useful content.';
@@ -98,6 +112,7 @@ function hydrateItems(session) {
         durationMs: m.durationMs,
         usage: m.usage,
         hasToolCalls: tcs.length > 0,
+        expanded: m.reasoningExpanded,
         at: m.at || Date.now(),
       });
     } else if (m.role === 'tool') {
@@ -127,14 +142,294 @@ function hydrateItems(session) {
         durationMs: m.meta?.durationMs || 0,
         content,
         meta: m.meta || {},
+        expanded: m.detailsExpanded,
         liveOutput: '',
       });
     }
+  }
+  if (Array.isArray(session.todos) && session.todos.length) {
+    items.push({ type: 'todos', todos: session.todos });
   }
   return items;
 }
 
 /** Cheap git branch detection without spawning a subprocess. */
+/**
+ * Structured context-window report for /context: estimated segment sizes
+ * (system prompt, project instructions, tool schemas, conversation) plus
+ * role tallies and instruction-file status. `reportedTokens` (the last
+ * provider-reported prompt size) wins for the headline usage when present.
+ */
+/** Per-session usage totals with a per-model breakdown, for /usage. */
+export function summarizeToolChanges(items = []) {
+  let additions = 0;
+  let deletions = 0;
+  const files = new Map();
+  for (const it of items) {
+    const m = it?.meta;
+    if (!m || (m.kind !== 'write' && m.kind !== 'edit') || m.unchanged) continue;
+    const a = m.additions || 0;
+    const d = m.deletions || 0;
+    if (!a && !d) continue;
+    additions += a;
+    deletions += d;
+    const key = m.rel || m.path || 'unknown file';
+    const prev = files.get(key) || { additions: 0, deletions: 0 };
+    prev.additions += a;
+    prev.deletions += d;
+    files.set(key, prev);
+  }
+  if (!files.size) return null;
+  return { additions, deletions, files };
+}
+
+export function formatChangeSummary(stats) {
+  const names = [...stats.files.keys()];
+  const n = names.length;
+  const shown = names.slice(0, 3).join(', ') + (n > 3 ? ` +${n - 3} more` : '');
+  return `+${stats.additions} −${stats.deletions} across ${n} file${n === 1 ? '' : 's'} (${shown}) · /diff to review`;
+}
+
+const PRIME_SKIP_DIRS = new Set(['.git', 'node_modules', 'dist', 'build', 'target', '.next', '.venv', 'venv', '__pycache__', '.cache', 'coverage', '.turbo', '.lemurix', '.nyc_output']);
+
+/** Repo snapshot for /prime: depth-limited tree + instruction file contents (budget-capped). */
+export function buildPrimeContext(cwd = '.') {
+  const root = path.resolve(cwd);
+  const tree = [];
+  const walk = (dir, depth, prefix) => {
+    if (tree.length > 180 || depth > 3) return;
+    let entries = [];
+    try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    entries.sort((a, b) => (a.isDirectory() === b.isDirectory() ? a.name.localeCompare(b.name) : a.isDirectory() ? -1 : 1));
+    for (const e of entries) {
+      if (tree.length > 180) return;
+      if (PRIME_SKIP_DIRS.has(e.name)) continue;
+      if (e.name.startsWith('.') && e.name !== '.github') continue;
+      const rel = prefix ? `${prefix}/${e.name}` : e.name;
+      tree.push(e.isDirectory() ? `${rel}/` : rel);
+      if (e.isDirectory()) walk(path.join(dir, e.name), depth + 1, rel);
+    }
+  };
+  walk(root, 0, '');
+  const parts = [
+    `Here is the current repository context for ${displayPath(root)}. Treat it as background for my upcoming requests — confirm briefly what stands out, then wait for my next message.`,
+  ];
+  const branch = detectGitBranch(root);
+  if (branch) parts.push(`Git branch: ${branch}`);
+  parts.push('## Tree\n```\n' + (tree.join('\n') || '(empty directory)') + (tree.length > 180 ? '\n… (truncated)' : '') + '\n```');
+  const instructions = listInstructionFiles(root).filter((f) => f.exists);
+  if (!instructions.length) {
+    parts.push('## Instruction files\n\n(none found — /init can create LEMURIX.md)');
+  } else {
+    const sections = [];
+    let budget = 12000;
+    for (const f of instructions) {
+      if (budget <= 0) { sections.push('(further instruction files omitted — context budget reached)'); break; }
+      let content = '';
+      try { content = fs.readFileSync(path.join(root, f.rel), 'utf8'); } catch { continue; }
+      if (content.length > budget) content = content.slice(0, budget) + '\n… (truncated)';
+      budget -= content.length;
+      sections.push(`### ${f.rel}\n\n${content}`);
+    }
+    parts.push('## Instruction files\n\n' + sections.join('\n\n'));
+  }
+  return parts.join('\n\n');
+}
+
+/** Derive the audit trail (denied / blocked / outside / ran) from transcript tool items. */
+export function buildAuditReport({ items = [], cwd = '' } = {}) {
+  const rows = [];
+  const root = cwd ? path.resolve(cwd) : '';
+  const insideWorkspace = (p) => {
+    if (!p || !root) return true;
+    const abs = path.resolve(root, String(p));
+    return abs === root || abs.startsWith(root + path.sep);
+  };
+  for (const it of items) {
+    if (!it || it.type !== 'tool') continue;
+    const meta = it.meta || {};
+    const text = `${it.name || 'tool'}${it.summary ? ` — ${it.summary}` : ''}`;
+    const at = it.startedAt || it.at || 0;
+    const blob = `${it.summary || ''} ${it.content || ''}`;
+    if (it.status === 'denied') rows.push({ kind: 'denied', text, at });
+    else if (it.status === 'error' && /blocked|refused/i.test(blob)) rows.push({ kind: 'blocked', text, at });
+    else if (it.status === 'error') rows.push({ kind: 'error', text, at });
+    else if ((meta.kind === 'write' || meta.kind === 'edit') && meta.path && !insideWorkspace(meta.path)) {
+      rows.push({ kind: 'outside', text: `${text} (outside workspace)`, at });
+    } else rows.push({ kind: 'ran', text, at });
+  }
+  return rows;
+}
+
+/** Estimate USD cost for a model id from cached catalog pricing, or null when unknown/free. */
+export function estimateModelCost(catalog, model, promptTokens = 0, completionTokens = 0) {
+  const pricing = catalog?.models?.get?.(String(model || '').toLowerCase())?.pricing;
+  const pin = Number(pricing?.prompt) || 0;
+  const pout = Number(pricing?.completion) || 0;
+  if (!pin && !pout) return null;
+  return { prompt: pin, completion: pout, cost: ((Number(promptTokens) || 0) / 1e6) * pin + ((Number(completionTokens) || 0) / 1e6) * pout };
+}
+
+export function buildUsageReport({ session = null, items = [], catalog = null } = {}) {
+  const messages = Array.isArray(session?.messages) ? session.messages : [];
+  const usage = session?.usage || {};
+  const byModel = new Map();
+  let userTurns = 0;
+  let assistantMsgs = 0;
+  let toolCalls = 0;
+  for (const m of messages) {
+    if (!m || typeof m !== 'object') continue;
+    if (m.role === 'user') {
+      userTurns++;
+    } else if (m.role === 'assistant') {
+      assistantMsgs++;
+      toolCalls += Array.isArray(m.tool_calls) ? m.tool_calls.length : 0;
+      const u = m.usage || {};
+      const key = m.model || 'unknown';
+      const cur = byModel.get(key) || { model: key, requests: 0, promptTokens: 0, completionTokens: 0, totalTokens: 0, knownCost: 0, hasKnownCost: false };
+      cur.requests++;
+      cur.promptTokens += u.promptTokens || 0;
+      cur.completionTokens += u.completionTokens || 0;
+      cur.totalTokens += u.totalTokens || (u.promptTokens || 0) + (u.completionTokens || 0);
+      byModel.set(key, cur);
+    }
+  }
+  let durationMs = 0;
+  for (const it of items || []) {
+    if (it?.type === 'assistant' && it.durationMs) durationMs += it.durationMs;
+  }
+  const promptTokens = usage.promptTokens || 0;
+  const completionTokens = usage.completionTokens || 0;
+  const byModelList = [...byModel.values()].sort((a, b) => b.totalTokens - a.totalTokens);
+  let estimatedCost = 0;
+  let hasKnownCost = false;
+  for (const m of byModelList) {
+    const est = estimateModelCost(catalog, m.model, m.promptTokens, m.completionTokens);
+    m.knownCost = est ? est.cost : 0;
+    m.hasKnownCost = Boolean(est);
+    if (est) { estimatedCost += est.cost; hasKnownCost = true; }
+  }
+  return {
+    estimatedCost,
+    hasKnownCost,
+    requests: usage.requests || assistantMsgs,
+    promptTokens,
+    completionTokens,
+    totalTokens: usage.totalTokens || promptTokens + completionTokens,
+    userTurns,
+    assistantMsgs,
+    toolCalls,
+    durationMs,
+    byModel: byModelList,
+  };
+}
+
+export function buildContextReport({ cwd, mode = 'ask', modelSpec = 'auto', session = null, limit = 0, reportedTokens = 0, theme = THEME } = {}) {
+  const system = buildSystemPrompt({ cwd, mode, modelSpec });
+  const instructions = readProjectInstructions(cwd);
+  const instructionsTokens = instructions ? estimateTokens(instructions.text) : 0;
+  const systemTokens = Math.max(0, estimateTokens(system) - instructionsTokens);
+  const toolTokens = estimateTokens(getToolSchemas());
+  const messages = Array.isArray(session?.messages) ? session.messages : [];
+  const convTokens = messagesTokens(messages);
+  const byRole = { user: 0, assistant: 0, tool: 0 };
+  let images = 0;
+  for (const m of messages) {
+    if (m?.role === 'user') byRole.user += 1;
+    else if (m?.role === 'assistant') byRole.assistant += 1;
+    else if (m?.role === 'tool') byRole.tool += 1;
+    if (Array.isArray(m?.images)) images += m.images.length;
+  }
+  const computed = systemTokens + instructionsTokens + toolTokens + convTokens;
+  const used = Number(reportedTokens) > 0 ? Number(reportedTokens) : computed;
+  const segments = [
+    { label: 'System prompt', tokens: systemTokens, color: theme.accent },
+    ...(instructionsTokens ? [{ label: `Instructions (${instructions.file})`, tokens: instructionsTokens, color: theme.green }] : []),
+    { label: `Tool schemas (${getToolSchemas().length} tools)`, tokens: toolTokens, color: theme.yellow },
+    { label: 'Conversation', tokens: convTokens, color: theme.blue },
+  ];
+  return {
+    limit: Math.max(1, Number(limit) || 0),
+    used,
+    computed,
+    pct: Math.min(100, Math.round((used / Math.max(1, Number(limit) || 1)) * 100)),
+    segments,
+    messages: { count: messages.length, ...byRole, images },
+    summaryTokens: session?.summary ? estimateTokens(session.summary) : 0,
+    memory: listInstructionFiles(cwd).map((f) => ({ ...f, active: instructions?.file === f.rel })),
+  };
+}
+
+function taskBufferTruncated(task) {
+  return Boolean(task?.droppedChars > 0);
+}
+
+/** Resolve the external editor command from $VISUAL/$EDITOR (may carry args). */
+export function resolveEditorCommand(env = process.env, platform = process.platform) {
+  const raw = String(env.VISUAL || env.EDITOR || '').trim();
+  if (raw) return /\s/.test(raw) ? { shell: raw } : { command: raw, args: [] };
+  return platform === 'win32' ? { command: 'notepad', args: [] } : { command: 'vi', args: [] };
+}
+
+function shellQuote(value) {
+  return "'" + String(value).replace(/'/g, "'\\''") + "'";
+}
+
+/** Run the editor on a file with inherited stdio. Returns the spawn result. */
+export function runEditorOnFile(file, env = process.env, platform = process.platform) {
+  const spec = resolveEditorCommand(env, platform);
+  if (spec.shell) return spawnSync(`${spec.shell} ${shellQuote(file)}`, { shell: true, stdio: 'inherit' });
+  return spawnSync(spec.command, [...spec.args, file], { stdio: 'inherit' });
+}
+
+/** Read back an edited prompt: normalize CRLF and drop one trailing newline. */
+export function readEditedPrompt(file) {
+  try {
+    return fs.readFileSync(file, 'utf8').replace(/\r\n/g, '\n').replace(/\n$/, '');
+  } catch {
+    return null;
+  }
+}
+
+function gitRun(cwd, args) {
+  try {
+    return spawnSync('git', args, { cwd, encoding: 'utf8', maxBuffer: 8 * 1024 * 1024, timeout: 15_000 });
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Working-tree change summary for /diff: tracked diff vs HEAD (or the index
+ * on a fresh repo with no commits), plus untracked file names. Returns
+ * { lines, summary, untracked, truncated, freshRepo } or { error } when cwd
+ * is not inside a git work tree.
+ */
+export function getWorkingTreeDiff(cwd) {
+  const probe = gitRun(cwd, ['rev-parse', '--is-inside-work-tree']);
+  if (!probe || probe.status !== 0 || String(probe.stdout).trim() !== 'true') {
+    return { error: 'not-a-repo' };
+  }
+  const hasHead = gitRun(cwd, ['rev-parse', '--verify', '--quiet', 'HEAD'])?.status === 0;
+  const diff = gitRun(cwd, hasHead ? ['diff', 'HEAD', '--'] : ['diff', '--cached', '--']);
+  const stat = gitRun(cwd, hasHead ? ['diff', '--shortstat', 'HEAD', '--'] : ['diff', '--shortstat', '--cached', '--']);
+  const status = gitRun(cwd, ['status', '--porcelain']);
+  const untracked = String(status?.stdout || '')
+    .split('\n')
+    .filter((l) => l.startsWith('?? '))
+    .map((l) => l.slice(3).trim())
+    .filter(Boolean);
+  let lines = String(diff?.stdout || '').replace(/\r\n/g, '\n').split('\n');
+  while (lines.length && lines[lines.length - 1] === '') lines.pop();
+  let truncated = false;
+  const MAX_LINES = 6000;
+  if (lines.length > MAX_LINES) {
+    lines = lines.slice(0, MAX_LINES);
+    truncated = true;
+  }
+  return { lines, summary: String(stat?.stdout || '').trim(), untracked, truncated, freshRepo: !hasHead };
+}
+
 export function detectGitBranch(cwd) {
   try {
     let dir = path.resolve(cwd || '.');
@@ -221,12 +516,14 @@ export class TuiApp {
     this.cwd = cwd;
     this.ui = ui;
     this.P = createPainter(detectColorLevel(process.stdout));
-    this.theme = THEME;
+    this.theme = getTheme(this.config?.ui?.theme) || THEME;
     const useAscii = Boolean(this.flags.ascii || config.ui?.ascii);
     this.ascii = useAscii;
     this.glyphs = getGlyphs({ ui: { ascii: useAscii } });
     this.mouseEnabled = config.ui?.mouse !== false;
     this.store = new SessionStore();
+    this.mcp = McpManager.fromConfig(config);
+    this._mcpReady = null;
     this.disposed = false;
     this._cleaned = false;
     this._renderTimer = null;
@@ -273,7 +570,35 @@ export class TuiApp {
     this.permissions.approve = (req) => this.requestApproval(req);
     this.session = session;
 
+    this._customCommands = loadCustomCommands(cwd);
     const items = hydrateItems(session);
+    // Workspace trust (hard gate): instruction files shape the prompt like
+    // user text does, so an unseen/changed fingerprint is HELD BACK from
+    // the system prompt until the user approves it (/trust approve).
+    // Approving/rejecting records the fingerprint in config.ui, so later
+    // visits stay quiet; repos approved by an older soft-warn build have
+    // their fingerprint recorded already and are unaffected.
+    this._instructionsGated = false;
+    this._trustFingerprint = null;
+    try {
+      const trust = instructionFingerprint(cwd);
+      if (trust.fingerprint) {
+        this._trustFingerprint = trust.fingerprint;
+        const seen = this.config.ui?.instructionTrust || {};
+        const recorded = seen[cwd];
+        if (recorded !== trust.fingerprint) {
+          this._instructionsGated = true;
+          const blocked = recorded === `blocked:${trust.fingerprint}`;
+          items.unshift({
+            type: 'notice',
+            level: blocked ? 'info' : 'warn',
+            text: blocked
+              ? `Project instructions from ${trust.files.join(', ')} were rejected earlier and are held back from the agent's guidance. Run /trust approve to load them.`
+              : `Project instructions from ${trust.files.join(', ')} are being held back until you approve them — they shape the agent's behavior like a prompt. /trust approve to load them, /trust reject to keep them off.`,
+          });
+        }
+      }
+    } catch { /* the trust gate is best-effort; never block startup on it */ }
     const lastAssistant = [...session.messages].reverse().find((m) => m.role === 'assistant' && m.usage);
     const tokens = session.messages.length ? Math.max(lastAssistant?.usage?.totalTokens || 0, estimateTokens(session.messages)) : 0;
     const chips = buildChips(null, config);
@@ -296,12 +621,17 @@ export class TuiApp {
       input: { value: '', cursor: 0, history: historyFromSession(session), historyIndex: -1, draft: '' },
       overlay: null,
       historySearch: null,
+      transcriptSearch: null,
       slashIndex: 0,
       pickerMemory: null,
       fileIndex: null,
       mentionIndex: 0,
+      selection: null,
       scroll: 0,
       toast: null,
+      toasts: [],
+      pendingImages: [],
+      customCommands: customCommandList(this._customCommands),
       running: false,
       runStartedAt: null,
       queued: [],
@@ -325,6 +655,14 @@ export class TuiApp {
 
   async run() {
     this.setupTerminal();
+    this._mcpReady = this.mcp.connectAll().then((results) => {
+      if (this.disposed) return;
+      const failed = results.filter((r) => !r.ok);
+      const tools = results.reduce((n, r) => n + (r.tools || 0), 0);
+      if (failed.length) this.toast(`MCP: ${failed.map((f) => f.name).join(', ')} failed to start — /mcp for details`, 'warn', 4200);
+      else if (tools) this.toast(`MCP connected — ${tools} tool${tools === 1 ? '' : 's'} available`, 'success', 2600);
+      if (!this.disposed) this.requestRender();
+    }).catch(() => {});
     await new Promise((resolve) => {
       this._resolveDone = resolve;
       this.startBackground();
@@ -338,7 +676,7 @@ export class TuiApp {
     const out = process.stdout;
     // Enable SGR mouse reporting so the mouse wheel scrolls the transcript
     // instead of being translated to Up/Down arrow keys by the terminal.
-    out.write('\x1b[?1049h\x1b[?25l\x1b[?2004h' + (this.mouseEnabled ? '\x1b[?1000h\x1b[?1006h' : '') + '\x1b[2J\x1b[H');
+    out.write('\x1b[?1049h\x1b[?25l\x1b[?2004h' + (this.mouseEnabled ? '\x1b[?1000h\x1b[?1002h\x1b[?1006h' : '') + '\x1b[2J\x1b[H');
     inp.setRawMode(true);
     inp.resume();
     inp.setEncoding('utf8');
@@ -382,6 +720,20 @@ export class TuiApp {
         this.state.toast = null;
         this.requestRender();
       }
+      // Background-task completions surface even between turns (the loop
+      // drains the same queue mid-turn; drainCompletedNotifications marks
+      // each task once, so whichever path runs first wins).
+      const finished = drainCompletedNotifications();
+      if (finished.length) {
+        for (const t of finished) {
+          const text = `Background task #${t.id} ${t.status}${t.exitCode !== null && t.exitCode !== undefined ? ` (exit ${t.exitCode})` : ''}: ${truncate(t.command, 70)} — /tasks to inspect`;
+          if (!this.state.running && !this.state.overlay) {
+            this.state.items.push({ type: 'notice', level: t.status === 'done' ? 'info' : 'warn', text });
+          }
+          this.toast(text, t.status === 'done' ? 'success' : 'warn', 3600);
+        }
+        this.requestRender();
+      }
       if (this.needsAnimation()) this.requestRender();
     }, 90);
     this._tickTimer.unref?.();
@@ -390,6 +742,7 @@ export class TuiApp {
   cleanup() {
     if (this._cleaned) return;
     this._cleaned = true;
+    try { this.mcp?.dispose(); } catch { /* ignore */ }
     this.disposed = true;
     clearInterval(this._tickTimer);
     clearTimeout(this._renderTimer);
@@ -420,7 +773,7 @@ export class TuiApp {
       /* ignore */
     }
     try {
-      out.write('\x1b[?2004l' + (this.mouseEnabled ? '\x1b[?1006l\x1b[?1000l' : '') + '\x1b[0m\x1b[?25h\x1b[?1049l');
+      out.write('\x1b[?2004l' + (this.mouseEnabled ? '\x1b[?1006l\x1b[?1002l\x1b[?1000l' : '') + '\x1b[0m\x1b[?25h\x1b[?1049l');
     } catch {
       /* ignore */
     }
@@ -481,6 +834,8 @@ export class TuiApp {
     const width = Math.max(20, process.stdout.columns || 100);
     const height = Math.max(8, process.stdout.rows || 30);
     const frame = renderFrame(this.state, { width, height, P: this.P, theme: this.theme, glyphs: this.glyphs, now: Date.now() });
+    this._lastLines = frame.split('\r\n');
+    this._trackSelection();
     try {
       process.stdout.write('\x1b[?2026h\x1b[H' + frame + '\x1b[?2026l');
     } catch {
@@ -553,6 +908,7 @@ export class TuiApp {
     this.state.readyCount = this.state.chips.filter((c) => c.state === 'connected').length;
     this.updateContextLimit();
     if (this.state.overlay?.type === 'model') this.rebuildModelOverlay();
+    if (this.state.overlay?.type === 'health') this._rebuildHealthOverlay();
     this.requestRender();
   }
 
@@ -592,18 +948,146 @@ export class TuiApp {
     this.requestRender();
   }
 
+  async _readClipboardImage(destPath) {
+    return readClipboardImage(destPath);
+  }
+
+  async _pasteImageFromClipboard() {
+    const st = this.state;
+    if (this.disposed) return;
+    st.pendingImages = st.pendingImages || [];
+    if (st.pendingImages.length >= 4) {
+      this.toast('Already 4 pasted images attached — send the message or delete a token first.', 'warn', 3200);
+      return;
+    }
+    const dir = path.join(dataDir(), 'pastes');
+    try { fs.mkdirSync(dir, { recursive: true }); } catch { /* surfaced by the read attempt below */ }
+    const dest = path.join(dir, `paste-${Date.now().toString(36)}-${Math.floor(Math.random() * 1e6).toString(36)}.png`);
+    let method;
+    try {
+      method = await this._readClipboardImage(dest);
+    } catch {
+      this.toast('No image on the clipboard (needs pngpaste, wl-clipboard, or xclip).', 'warn', 3600);
+      return;
+    }
+    if (this.disposed) return;
+    st.pendingImages.push({ path: dest, mediaType: 'image/png' });
+    const before = st.input.value.slice(0, st.input.cursor);
+    this.insertInput(`${before && !/\s$/.test(before) ? ' ' : ''}@${dest} `);
+    this.toast(`Image pasted (${method}) — attaches when you send.`, 'success', 2600);
+    this.requestRender();
+  }
+
+  // Merge Ctrl+V pasted images whose @token is still in the outgoing text.
+  // Tokens are stripped from the prompt (the image itself travels in
+  // `images`); entries whose token was deleted are pruned unless a queued
+  // message still references them. Runs BEFORE @mention expansion so the
+  // out-of-workspace paste path is never mistaken for a skipped mention.
+  _consumePendingImages(promptText) {
+    const st = this.state;
+    const pending = st.pendingImages || [];
+    if (!pending.length || typeof promptText !== 'string') return { text: promptText, images: [], notices: [], paths: [] };
+    const queuedText = (st.queued || []).join('\n');
+    st.pendingImages = pending.filter((p) => promptText.includes('@' + p.path) || queuedText.includes('@' + p.path));
+    const present = pending.filter((p) => promptText.includes('@' + p.path));
+    if (!present.length) return { text: promptText, images: [], notices: [], paths: [] };
+    let text = promptText;
+    for (const p of present) text = text.split('@' + p.path).join('');
+    text = text.replace(/ {2,}/g, ' ').replace(/^\s+|\s+$/g, '');
+    if (!text) text = 'Look at the attached image(s).';
+    const images = [];
+    for (const p of present) {
+      try {
+        const buf = fs.readFileSync(p.path);
+        const mediaType = buf.length >= 2 && buf[0] === 0xff && buf[1] === 0xd8 ? 'image/jpeg' : (p.mediaType || 'image/png');
+        images.push({ path: displayPath(p.path), mediaType, data: buf.toString('base64'), bytes: buf.length });
+      } catch { /* paste file cleaned up externally — skip it */ }
+    }
+    st.pendingImages = st.pendingImages.filter((p) => !present.includes(p));
+    const notices = images.length
+      ? [{ level: 'info', text: `Attached ${images.length} pasted image${images.length === 1 ? '' : 's'} — needs a vision-capable model` }]
+      : [];
+    return { text, images, notices, paths: present.map((p) => p.path) };
+  }
+
+  async _runVerifyHook(stats) {
+    const cmd = typeof this.config?.ui?.verifyCommand === 'string' ? this.config.ui.verifyCommand.trim() : '';
+    if (!cmd || !stats) return;
+    const st = this.state;
+    if (st.runAbort?.signal?.aborted) return;
+    const risk = classifyCommand(cmd);
+    if (risk.level === 'blocked') {
+      st.items.push({ type: 'notice', level: 'warn', text: `Verify hook skipped — "${truncate(cmd, 60)}" is blocked by the safety policy (${risk.reason}).` });
+      return;
+    }
+    st.items.push({ type: 'notice', level: 'info', text: `Verify: ${truncate(cmd, 90)}` });
+    this.requestRender();
+    try {
+      const res = await runCommand({ command: cmd, timeout_ms: 180_000 }, { cwd: this.cwd, extraRoots: [], signal: st.runAbort?.signal });
+      if (st.runAbort?.signal?.aborted) return;
+      const exitCode = res?.meta?.exitCode ?? res?.exitCode;
+      const ok = !res?.isError && (exitCode === undefined || exitCode === null || exitCode === 0);
+      const tail = truncate(String(res?.output || '').trim().split('\n').slice(-6).join('\n'), 600);
+      st.items.push({
+        type: 'notice',
+        level: ok ? 'info' : 'error',
+        summary: ok,
+        text: `Verify ${ok ? 'passed' : 'FAILED'}: ${truncate(cmd, 70)}${tail ? `\n${tail}` : ''}`,
+      });
+    } catch (err) {
+      if (st.runAbort?.signal?.aborted) return;
+      st.items.push({ type: 'notice', level: 'error', text: `Verify failed to run: ${truncate(err?.message || String(err), 200)}` });
+    }
+    this.requestRender();
+  }
+
+  _pushTurnSummary() {
+    const st = this.state;
+    const from = Number.isInteger(st._turnStartIndex) ? st._turnStartIndex : st.items.length;
+    const stats = summarizeToolChanges(st.items.slice(from));
+    if (stats) {
+      st.items.push({ type: 'notice', level: 'info', summary: true, text: formatChangeSummary(stats) });
+    }
+    st._turnStartIndex = st.items.length;
+  }
+
   toast(text, tone = 'info', ms = 2600) {
     const t = String(text ?? '');
-    this.state.toast = { text: t, tone, until: Date.now() + ms };
-    clearTimeout(this._toastTimer);
-    this._toastTimer = setTimeout(() => {
-      if (!this.disposed && this.state.toast?.text === t) {
-        this.state.toast = null;
-        this.requestRender();
-      }
-    }, ms + 30);
-    this._toastTimer.unref?.();
+    const st = this.state;
+    st.toasts = st.toasts || [];
+    const now = Date.now();
+    const last = st.toasts[st.toasts.length - 1];
+    if (last && last.text === t && last.tone === tone) {
+      last.until = now + ms;
+    } else {
+      st.toasts.push({ text: t, tone, until: now + ms });
+      while (st.toasts.length > 3) st.toasts.shift();
+    }
+    st.toast = st.toasts[st.toasts.length - 1];
+    this._scheduleToastTimer();
     this.requestRender();
+  }
+
+  // Up to 3 toasts are kept: the newest owns the footer line, older ones
+  // float at the top-right of the frame (see renderFrame). One timer
+  // prunes whichever expires next and re-arms for the rest.
+  _scheduleToastTimer() {
+    clearTimeout(this._toastTimer);
+    const list = this.state.toasts || [];
+    if (!list.length) {
+      this.state.toast = null;
+      return;
+    }
+    const delay = Math.max(30, Math.min(...list.map((t) => t.until)) - Date.now() + 30);
+    this._toastTimer = setTimeout(() => {
+      if (this.disposed) return;
+      const now = Date.now();
+      this.state.toasts = (this.state.toasts || []).filter((t) => t.until > now);
+      this.state.toast = this.state.toasts[this.state.toasts.length - 1] || null;
+      if (this.state.toasts.length) this._scheduleToastTimer();
+      this.requestRender();
+    }, delay);
+    this._toastTimer.unref?.();
   }
 
   // -------------------------------------------------------------------------
@@ -621,8 +1105,20 @@ export class TuiApp {
 
   _handleKey(key) {
     if (key.name === 'ctrl-l') {
+      // Redraw and jump back to the latest output.
+      this.state.scroll = 0;
+      this.state.selection = null;
       this.flush();
       return;
+    }
+    if (key.name === 'mouse-down' || key.name === 'mouse-drag' || key.name === 'mouse-up') {
+      return this.handleMouseSelection(key);
+    }
+    // Any keyboard input (including wheel scroll) invalidates a mouse
+    // selection: the frame content is about to change under it.
+    if (this.state.selection) {
+      this.state.selection = null;
+      this.requestRender();
     }
     const ov = this.state.overlay;
     if (ov?.type === 'model' && (key.name === 'ctrl-g' || key.name === 'alt-m')) {
@@ -645,6 +1141,9 @@ export class TuiApp {
       }
       if (key.name === 'alt-s' && !this.state.running && !this.state.compacting && !this.state.historySearch) {
         return this.openSessionsOverlay();
+      }
+      if (key.name === 'alt-h' && !this.state.historySearch) {
+        return this.openHealthOverlay();
       }
       if (key.name === 'alt-c' && !this.state.historySearch) {
         return this.openCopyOverlay();
@@ -669,10 +1168,35 @@ export class TuiApp {
         return this.openQueueOverlay();
       }
       if (key.name === 'mouse-click') {
-        // Toggle reasoning expansion on mouse click in the transcript
-        this.state.showReasoning = !this.state.showReasoning;
-        this.toast(this.state.showReasoning ? 'Reasoning: expanded' : 'Reasoning: collapsed', 'info', 1400);
-        this.requestRender();
+        // Toggle ONLY the block under the cursor: a thought block toggles
+        // that thought, a tool header/output toggles that tool's details.
+        // Clicks anywhere else (or without coordinates, e.g. legacy X10
+        // reports) must not change anything here.
+        const sbPage = this._scrollbarPage(key);
+        if (sbPage) { this.scrollBy(sbPage); return; }
+        const target = this._toggleTargetAt(key);
+        if (target) {
+          const item = (this.state.items || [])[target.index];
+          if (item) {
+            if (target.kind === 'user') {
+              this._beginEditFromMessage(target.index);
+            } else if (target.kind === 'copy') {
+              this._runAsync(this.copyToClipboard(item.text || '', 'Copied answer'));
+            } else {
+              const current = target.kind === 'reasoning'
+                ? (item.expanded ?? this.state.showReasoning)
+                : (item.expanded ?? this.state.verboseTools);
+              item.expanded = !current;
+              this._persistExpandedItem(target.index, target.kind);
+              this.toast(
+                target.kind === 'reasoning'
+                  ? (item.expanded ? 'Reasoning expanded' : 'Reasoning collapsed')
+                  : (item.expanded ? 'Details expanded' : 'Details collapsed'),
+                'info', 1200);
+              this.requestRender();
+            }
+          }
+        }
         return;
       }
     }
@@ -681,6 +1205,15 @@ export class TuiApp {
       if (ov.type === 'model') return this.handleModelKey(key);
       if (ov.type === 'login') return this.handleLoginKey(key);
       if (ov.type === 'help') return this.handleHelpKey(key);
+      if (ov.type === 'health') return this.handleHealthKey(key);
+      if (ov.type === 'keys') return this.handleKeysKey(key);
+      if (ov.type === 'rewind') return this.handleRewindKey(key);
+      if (ov.type === 'theme') return this.handleThemeKey(key);
+      if (ov.type === 'usage') return this.handleUsageKey(key);
+      if (ov.type === 'audit') return this.handleAuditKey(key);
+      if (ov.type === 'diff') return this.handleDiffKey(key);
+      if (ov.type === 'context') return this.handleContextKey(key);
+      if (ov.type === 'tasks') return this.handleTasksKey(key);
       if (ov.type === 'sessions') return this.handleSessionsKey(key);
       if (ov.type === 'copy') return this.handleCopyKey(key);
       if (ov.type === 'queue') return this.handleQueueKey(key);
@@ -692,7 +1225,7 @@ export class TuiApp {
   _matches() {
     const st = this.state;
     if (st.overlay || st.running || st.compacting) return null;
-    return slashMenuMatches(st.input.value);
+    return slashMenuMatches(st.input.value, st.customCommands);
   }
 
   _clampSlash(matches) {
@@ -705,6 +1238,7 @@ export class TuiApp {
 
   handleComposerKey(key) {
     if (this.state.historySearch) return this.handleHistorySearchKey(key);
+    if (this.state.transcriptSearch) return this.handleTranscriptSearchKey(key);
     const k = key.name;
     const st = this.state;
     const matches = this._matches();
@@ -716,6 +1250,7 @@ export class TuiApp {
 
     if (k === 'text') return this.insertInput(key.text);
     if (k === 'paste') return this.insertInput(key.text, { paste: true });
+    if (k === 'ctrl-v') { this._runAsync(this._pasteImageFromClipboard()); return; }
     if (k === 'enter') {
       if (matches) {
         const cmd = matches[this._clampSlash(matches)];
@@ -819,6 +1354,10 @@ export class TuiApp {
         inp.cursor = mentionMenu.mention.start;
         st.mentionIndex = 0;
         this.requestRender();
+      } else if (st.editBranch) {
+        st.editBranch = null;
+        this.toast('Edit cancelled — history unchanged.', 'info', 1800);
+        this.requestRender();
       } else if (st.input.value) {
         this.clearInput();
       } else if (st.scroll > 0) {
@@ -838,14 +1377,20 @@ export class TuiApp {
       this.openHistorySearch();
       return;
     }
+    if (k === 'ctrl-f') {
+      this.openTranscriptFind();
+      return;
+    }
+    if (k === 'ctrl-x') {
+      this.openExternalEditor();
+      return;
+    }
     if (k === 'ctrl-o') {
-      st.verboseTools = !st.verboseTools;
-      this.toast(st.verboseTools ? 'Tool output: expanded' : 'Tool output: collapsed', 'info', 1400);
+      this.toggleVerboseAll();
       return;
     }
     if (k === 'ctrl-t') {
-      st.showReasoning = !st.showReasoning;
-      this.toast(st.showReasoning ? 'Reasoning: expanded' : 'Reasoning: collapsed', 'info', 1400);
+      this.toggleReasoningAll();
       return;
     }
     if (k === 'pageup' || k === 'wheel-up') return this.scrollBy(k === 'pageup' ? 10 : 3);
@@ -855,6 +1400,277 @@ export class TuiApp {
   // -------------------------------------------------------------------------
   // Reverse prompt history search (Ctrl+R)
   // -------------------------------------------------------------------------
+
+  openExternalEditor() {
+    const st = this.state;
+    if (this.disposed || st.running || st.compacting || this._editorOpen) return;
+    if (!process.stdin.isTTY || !process.stdout.isTTY) {
+      const spec = resolveEditorCommand();
+      this.toast(`External editor needs a real terminal (would run: ${spec.shell || spec.command}).`, 'warn', 3000);
+      return;
+    }
+    const file = path.join(os.tmpdir(), `lemurix-prompt-${process.pid}.md`);
+    try {
+      fs.writeFileSync(file, st.input.value || '', { mode: 0o600 });
+    } catch (err) {
+      this.toast('Could not create a temp file for the editor: ' + (err?.message || err), 'warn', 2800);
+      return;
+    }
+    this._editorOpen = true;
+    this._suspendTerminal();
+    let res = null;
+    let spawnError = null;
+    try {
+      res = runEditorOnFile(file);
+    } catch (err) {
+      spawnError = err;
+    } finally {
+      this._resumeTerminal();
+      this._editorOpen = false;
+    }
+    const edited = readEditedPrompt(file);
+    try {
+      fs.unlinkSync(file);
+    } catch {
+      /* ignore */
+    }
+    const failure = spawnError || res?.error;
+    if (failure) {
+      this.toast(`Could not launch your editor (${failure.message || 'spawn failed'}) — prompt unchanged.`, 'warn', 3200);
+    } else if (res && res.status !== 0) {
+      this.toast('Editor exited with an error — prompt unchanged.', 'warn', 2800);
+    } else if (edited !== null && edited !== st.input.value) {
+      st.input.value = edited;
+      st.input.cursor = edited.length;
+      st.input.historyIndex = -1;
+      st.input.draft = '';
+      st.slashIndex = 0;
+      this.toast('Prompt updated from your editor.', 'success', 1600);
+    }
+    this.requestRender();
+  }
+
+  _suspendTerminal() {
+    clearTimeout(this._renderTimer);
+    this._renderTimer = null;
+    try {
+      process.stdin.removeListener('data', this._onData);
+      process.stdin.pause();
+    } catch {
+      /* ignore */
+    }
+    try {
+      if (process.stdin.isTTY) process.stdin.setRawMode(false);
+    } catch {
+      /* ignore */
+    }
+    try {
+      process.stdout.write('\x1b[?2004l' + (this.mouseEnabled ? '\x1b[?1006l\x1b[?1002l\x1b[?1000l' : '') + '\x1b[0m\x1b[?25h\x1b[?1049l');
+    } catch {
+      /* ignore */
+    }
+  }
+
+  _resumeTerminal() {
+    try {
+      process.stdout.write('\x1b[?1049h\x1b[?25l\x1b[?2004h' + (this.mouseEnabled ? '\x1b[?1000h\x1b[?1002h\x1b[?1006h' : '') + '\x1b[2J\x1b[H');
+    } catch {
+      /* ignore */
+    }
+    try {
+      if (process.stdin.isTTY) process.stdin.setRawMode(true);
+    } catch {
+      /* ignore */
+    }
+    try {
+      process.stdin.resume();
+      process.stdin.on('data', this._onData);
+    } catch {
+      /* ignore */
+    }
+    if (!this.disposed) this.flush();
+  }
+
+  openContextOverlay() {
+    const st = this.state;
+    const report = buildContextReport({
+      cwd: this.cwd,
+      mode: st.mode,
+      modelSpec: st.modelSpec,
+      session: this.session,
+      limit: st.context?.limit || 0,
+      reportedTokens: st.context?.tokens || 0,
+      theme: this.theme,
+    });
+    st.overlay = { type: 'context', scroll: 0, report };
+    this.requestRender();
+  }
+
+  handleContextKey(key) {
+    const ov = this.state.overlay;
+    if (!ov || ov.type !== 'context') return;
+    const k = key.name;
+    if (k === 'escape' || k === 'ctrl-c' || k === 'enter' || (k === 'text' && key.text.trim().toLowerCase() === 'q')) {
+      this.state.overlay = null;
+      this.requestRender();
+      return;
+    }
+    const page = Math.max(1, (process.stdout.rows || 30) - 8);
+    if (k === 'up' || k === 'history-prev' || k === 'wheel-up') ov.scroll = Math.max(0, (ov.scroll || 0) - 1);
+    else if (k === 'down' || k === 'history-next' || k === 'wheel-down') ov.scroll = (ov.scroll || 0) + 1;
+    else if (k === 'pageup') ov.scroll = Math.max(0, (ov.scroll || 0) - page);
+    else if (k === 'pagedown') ov.scroll = (ov.scroll || 0) + page;
+    else if (k === 'home') ov.scroll = 0;
+    else if (k === 'end') ov.scroll = Number.MAX_SAFE_INTEGER;
+    this.requestRender();
+  }
+
+  _taskSnapshot() {
+    return listBackgroundTasks().map((t) => ({
+      id: t.id, command: t.command, cwd: t.cwd, status: t.status,
+      exitCode: t.exitCode, startedAt: t.startedAt, endedAt: t.endedAt,
+    }));
+  }
+
+  openTasksOverlay() {
+    this.state.overlay = { type: 'tasks', index: 0, tasks: this._taskSnapshot() };
+    this.requestRender();
+  }
+
+  _refreshTasksOverlay() {
+    const ov = this.state.overlay;
+    if (!ov || ov.type !== 'tasks') return;
+    ov.tasks = this._taskSnapshot();
+    ov.index = ov.tasks.length ? Math.max(0, Math.min(ov.tasks.length - 1, ov.index || 0)) : 0;
+  }
+
+  handleTasksKey(key) {
+    const ov = this.state.overlay;
+    if (!ov || ov.type !== 'tasks') return;
+    const k = key.name;
+    const tasks = ov.tasks || [];
+    if (k === 'escape' || k === 'ctrl-c') {
+      this.state.overlay = null;
+      this.requestRender();
+      return;
+    }
+    if (k === 'text' && key.text === 'r') { this._refreshTasksOverlay(); this.requestRender(); return; }
+    if (k === 'up' || k === 'history-prev' || k === 'wheel-up' || (k === 'text' && key.text === 'k')) {
+      if (tasks.length) ov.index = (ov.index - 1 + tasks.length) % tasks.length;
+      this.requestRender();
+      return;
+    }
+    if (k === 'down' || k === 'tab' || k === 'history-next' || k === 'wheel-down' || (k === 'text' && key.text === 'j')) {
+      if (tasks.length) ov.index = (ov.index + 1) % tasks.length;
+      this.requestRender();
+      return;
+    }
+    const sel = tasks.length ? tasks[Math.max(0, Math.min(tasks.length - 1, ov.index || 0))] : null;
+    if (!sel) return;
+    if (k === 'text' && key.text === 'x') {
+      const res = killBackgroundTask(sel.id);
+      this.toast(res.message, res.ok ? 'info' : 'warn', 2400);
+      this._refreshTasksOverlay();
+      this.requestRender();
+      return;
+    }
+    if (k === 'text' && key.text === 'c') {
+      const removed = clearFinishedBackgroundTasks();
+      this.toast(removed ? `Cleared ${removed} finished task${removed === 1 ? '' : 's'}.` : 'No finished tasks to clear.', 'info', 2000);
+      this._refreshTasksOverlay();
+      this.requestRender();
+      return;
+    }
+    if (k === 'text' && key.text === 'o') {
+      const live = getBackgroundTask(sel.id);
+      if (!live) { this.toast(`Task #${sel.id} is gone.`, 'warn', 2000); this._refreshTasksOverlay(); this.requestRender(); return; }
+      const lines = formatBackgroundTask(live, { tailChars: 20_000 }).split('\n');
+      this.state.overlay = {
+        type: 'diff', title: `Task #${live.id} output`, scroll: Number.MAX_SAFE_INTEGER,
+        lines, summary: '', untracked: [], truncated: taskBufferTruncated(live), freshRepo: false,
+      };
+      this.requestRender();
+    }
+  }
+
+  openMemoryOverlay() {
+    const files = listInstructionFiles(this.cwd);
+    const active = readProjectInstructions(this.cwd);
+    const lines = [];
+    for (const f of files) {
+      const mark = f.exists ? (active?.file === f.rel ? '● active' : '○ present') : '○ missing';
+      lines.push(`${mark}  ${f.rel}${f.exists ? `  (${f.bytes} bytes)` : ''}`);
+    }
+    lines.push('');
+    if (active) {
+      lines.push(`Active file: ${active.file} (first match wins; loaded into every system prompt)`);
+      lines.push('');
+      for (const line of active.text.split('\n')) lines.push(line);
+    } else {
+      lines.push('No project instructions found yet.');
+      lines.push('Create LEMURIX.md with conventions for future sessions, or run /init.');
+      lines.push('Tip: /remember <note> saves a durable note into LEMURIX.md.');
+    }
+    this.state.overlay = { type: 'diff', title: 'Project memory', scroll: 0, lines, summary: '', untracked: [], truncated: false, freshRepo: false };
+    this.requestRender();
+  }
+
+  handleRememberCommand(args) {
+    const note = String(args || '').trim();
+    if (!note) {
+      this.toast('Usage: /remember <note> — saved to project memory (LEMURIX.md).', 'warn', 2800);
+      return;
+    }
+    if (this.state.mode === 'plan') {
+      this.toast('Plan mode is read-only — switch modes (Shift+Tab) before /remember.', 'warn', 3000);
+      return;
+    }
+    try {
+      const { file, created } = rememberNote(this.cwd, note);
+      this.toast(created ? `Created ${file} with your note — applies from your next message.` : `Remembered in ${file} — applies from your next message.`, 'success', 3000);
+    } catch (err) {
+      this.toast('Could not save note: ' + (err?.message || err), 'warn', 3000);
+    }
+    this.requestRender();
+  }
+
+  handlePlanCommand() {
+    if (this.state.mode === 'plan') {
+      this.setMode('ask');
+      this.toast('Plan mode off — Ask mode: edits and commands will ask for approval.', 'info', 2800);
+    } else {
+      this.setMode('plan');
+    }
+  }
+
+  openDiffOverlay() {
+    const res = getWorkingTreeDiff(this.cwd);
+    if (res.error === 'not-a-repo') {
+      this.toast('Not a git repository — /diff shows uncommitted changes inside a git work tree.', 'warn', 3400);
+      return;
+    }
+    this.state.overlay = { type: 'diff', scroll: 0, ...res };
+    this.requestRender();
+  }
+
+  handleDiffKey(key) {
+    const ov = this.state.overlay;
+    if (!ov || ov.type !== 'diff') return;
+    const k = key.name;
+    if (k === 'escape' || k === 'ctrl-c' || (k === 'text' && key.text.trim().toLowerCase() === 'q')) {
+      this.state.overlay = null;
+      this.requestRender();
+      return;
+    }
+    const page = Math.max(1, (process.stdout.rows || 30) - 8);
+    if (k === 'up' || k === 'history-prev' || k === 'wheel-up') ov.scroll = Math.max(0, (ov.scroll || 0) - 1);
+    else if (k === 'down' || k === 'history-next' || k === 'wheel-down') ov.scroll = (ov.scroll || 0) + 1;
+    else if (k === 'pageup') ov.scroll = Math.max(0, (ov.scroll || 0) - page);
+    else if (k === 'pagedown') ov.scroll = (ov.scroll || 0) + page;
+    else if (k === 'home') ov.scroll = 0;
+    else if (k === 'end') ov.scroll = Number.MAX_SAFE_INTEGER;
+    this.requestRender();
+  }
 
   openHistorySearch() {
     const st = this.state;
@@ -925,6 +1741,316 @@ export class TuiApp {
       this.state.historySearch = null;
       this.requestRender();
     }
+  }
+
+  // -------------------------------------------------------------------------
+  // Transcript find (Ctrl+F)
+  // -------------------------------------------------------------------------
+
+  openTranscriptFind() {
+    const st = this.state;
+    if (st.historySearch) st.historySearch = null;
+    st.transcriptSearch = { query: '', index: 0 };
+    st._find = null;
+    this.requestRender();
+  }
+
+  _setFindQuery(q) {
+    const ts = this.state.transcriptSearch;
+    if (!ts) return;
+    ts.query = q;
+    ts.index = 0;
+    this.flush(); // recompute _find matches for the new query
+    this._jumpToFindMatch(0);
+    this.requestRender();
+  }
+
+  _jumpToFindMatch(dir) {
+    const ts = this.state.transcriptSearch;
+    const f = this.state._find;
+    if (!ts || !f || !f.matches?.length) return;
+    const n = f.matches.length;
+    ts.index = (((ts.index || 0) + dir) % n + n) % n;
+    const row = f.matches[ts.index].row;
+    const maxStart = Math.max(0, f.total - f.bodyH);
+    const start = Math.max(0, Math.min(maxStart, row - Math.floor(f.bodyH / 3)));
+    this.state.scroll = Math.max(0, f.maxScroll - start);
+  }
+
+  handleTranscriptSearchKey(key) {
+    const ts = this.state.transcriptSearch;
+    if (!ts) return;
+    const k = key.name;
+    const close = () => {
+      this.state.transcriptSearch = null;
+      this.state._find = null;
+      this.requestRender();
+    };
+    if (k === 'escape' || k === 'ctrl-c' || k === 'ctrl-g') { close(); return; }
+    if (k === 'enter' || k === 'ctrl-n') { this._jumpToFindMatch(1); this.requestRender(); return; }
+    if (k === 'ctrl-p') { this._jumpToFindMatch(-1); this.requestRender(); return; }
+    if (k === 'pageup' || k === 'wheel-up') return this.scrollBy(k === 'pageup' ? 10 : 3);
+    if (k === 'pagedown' || k === 'wheel-down') return this.scrollBy(k === 'pagedown' ? -10 : -3);
+    if (k === 'up') return this.scrollBy(3);
+    if (k === 'down') return this.scrollBy(-3);
+    if (k === 'home') { this.state.scroll = this.state.maxScroll || 0; this.requestRender(); return; }
+    if (k === 'end') { this.state.scroll = 0; this.requestRender(); return; }
+    if (k === 'backspace') { this._setFindQuery([...(ts.query || '')].slice(0, -1).join('')); return; }
+    if (k === 'ctrl-u') { this._setFindQuery(''); return; }
+    if (k === 'text' || k === 'paste') {
+      this._setFindQuery((ts.query || '') + sanitizeTerminal(key.text || '').replace(/[\r\n]+/g, ' '));
+      return;
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Undo last exchange (/undo)
+  // -------------------------------------------------------------------------
+
+  /**
+   * Persist one item's click-toggle state onto its backing session message
+   * (reasoningExpanded / detailsExpanded) so a resumed session restores the
+   * same expanded/collapsed view. Best-effort: the ordinal match is verified
+   * against item content / tool call id, so an aborted partial turn can
+   * never shift flags onto the wrong message.
+   */
+  _persistExpandedItem(itemIndex, kind, save = true) {
+    const done = this._applyExpandedToMessage(itemIndex, kind);
+    if (done && save) {
+      try { this.store.save(this.session); } catch { /* best effort */ }
+    }
+    return done;
+  }
+
+  _persistAllExpanded() {
+    const st = this.state;
+    let changed = false;
+    (st.items || []).forEach((item, idx) => {
+      if (item.type === 'assistant' && item.reasoning && item.expanded !== undefined) {
+        changed = this._applyExpandedToMessage(idx, 'reasoning') || changed;
+      } else if (item.type === 'tool' && item.expanded !== undefined) {
+        changed = this._applyExpandedToMessage(idx, 'tool') || changed;
+      }
+    });
+    if (changed) {
+      try { this.store.save(this.session); } catch { /* best effort */ }
+    }
+  }
+
+  _applyExpandedToMessage(itemIndex, kind) {
+    const st = this.state;
+    const item = (st.items || [])[itemIndex];
+    if (!item || !this.session) return false;
+    const isReasoning = kind === 'reasoning';
+    const role = isReasoning ? 'assistant' : 'tool';
+    const field = isReasoning ? 'reasoningExpanded' : 'detailsExpanded';
+    const itemType = isReasoning ? 'assistant' : 'tool';
+    let ordinal = -1;
+    let count = 0;
+    for (let i = 0; i <= itemIndex; i++) {
+      if (st.items[i].type === itemType) ordinal = count++;
+    }
+    if (ordinal < 0) return false;
+    const msgs = this.session.messages || [];
+    let seen = -1;
+    for (const m of msgs) {
+      if (m.role !== role || ++seen !== ordinal) continue;
+      if (isReasoning) {
+        if (String(m.content || '') !== String(item.text || '')) return false;
+      } else if (item.callId && m.tool_call_id !== item.callId) {
+        return false;
+      }
+      if (item.expanded === undefined) delete m[field];
+      else m[field] = Boolean(item.expanded);
+      return true;
+    }
+    return false;
+  }
+
+  /**
+   * Branch editing: clicking a past user message's header loads it into the
+   * composer. Nothing is truncated until the edited text is actually sent
+   * (submitInput calls _applyEditBranch), so abandoning the edit — Esc, or
+   * clearing the composer — leaves history intact.
+   */
+  _beginEditFromMessage(itemIndex) {
+    const st = this.state;
+    if (st.running || st.compacting) {
+      this.toast('Agent is busy — press Esc to cancel first.', 'warn', 2200);
+      return;
+    }
+    const item = (st.items || [])[itemIndex];
+    if (!item || item.type !== 'user') return;
+    st.editBranch = { itemIndex };
+    const prompt = String(item.text || '');
+    st.input.value = prompt;
+    st.input.cursor = prompt.length;
+    st.input.historyIndex = -1;
+    st.input.draft = '';
+    st.selection = null;
+    st.scroll = 0;
+    this.toast('Editing this message — sending replaces everything after it. Esc cancels.', 'info', 3400);
+    this.requestRender();
+  }
+
+  /** Apply a pending branch edit: drop every message/item from the branched user turn onward. */
+  _applyEditBranch() {
+    const st = this.state;
+    const branch = st.editBranch;
+    st.editBranch = null;
+    if (!branch || !this.session) return;
+    const itemIndex = branch.itemIndex;
+    const items = st.items || [];
+    if (!items[itemIndex] || items[itemIndex].type !== 'user') return;
+    let ordinal = -1;
+    let count = 0;
+    for (let i = 0; i <= itemIndex; i++) {
+      if (items[i].type === 'user') ordinal = count++;
+    }
+    if (ordinal < 0) return;
+    const msgs = this.session.messages || [];
+    let seen = -1;
+    let msgIdx = -1;
+    for (let i = 0; i < msgs.length; i++) {
+      if (msgs[i].role === 'user' && ++seen === ordinal) { msgIdx = i; break; }
+    }
+    if (msgIdx >= 0) this.session.messages = msgs.slice(0, msgIdx);
+    st.items = items.slice(0, itemIndex);
+    try { st.context.tokens = messagesTokens(this.session.messages); } catch { /* best effort */ }
+    st.scroll = 0;
+    st.selection = null;
+  }
+
+  /** Run git in the workspace; resolves stdout, or null on any failure. */
+  _git(args) {
+    return new Promise((resolve) => {
+      execFile('git', ['-C', this.cwd, ...args], { encoding: 'utf8', timeout: 20_000, maxBuffer: 1_048_576 }, (err, stdout) => {
+        resolve(err ? null : String(stdout || ''));
+      });
+    });
+  }
+
+  /**
+   * Snapshot tracked files before an agent turn (`git stash create` makes
+   * a commit object without touching the worktree or index). Returns the
+   * hash, or null outside a git repo / on a clean tree. Keeps the last 20.
+   */
+  async _createCheckpoint(prompt) {
+    try {
+      const inside = await this._git(['rev-parse', '--is-inside-work-tree']);
+      if (!inside || !inside.trim()) return null;
+      const out = await this._git(['stash', 'create', '-m', 'lemurix checkpoint']);
+      const hash = (out || '').trim().split('\n')[0];
+      if (!/^[0-9a-f]{7,64}$/i.test(hash) || !this.session) return null;
+      const list = [...(this.session.checkpoints || []), { hash, at: Date.now(), prompt: truncate(String(prompt || ''), 80) }];
+      this.session.checkpoints = list.slice(-20);
+      try { this.store.save(this.session); } catch { /* best effort */ }
+      return hash;
+    } catch {
+      return null;
+    }
+  }
+
+  /** Restore tracked files to a checkpoint (untracked files untouched). */
+  async _restoreCheckpoint(hash) {
+    const out = await this._git(['checkout', hash, '--', '.']);
+    return out !== null;
+  }
+
+  openRewindOverlay() {
+    const rows = [...(this.session?.checkpoints || [])].reverse();
+    this.state.overlay = { type: 'rewind', rows, index: 0, scroll: 0, armed: null };
+    this.requestRender();
+  }
+
+  handleRewindKey(key) {
+    const ov = this.state.overlay;
+    if (!ov || ov.type !== 'rewind') return;
+    const k = key.name;
+    const rows = ov.rows || [];
+    const clamp = () => { ov.index = Math.max(0, Math.min(Math.max(0, rows.length - 1), ov.index || 0)); };
+    if (k === 'escape' || k === 'ctrl-c' || (k === 'text' && key.text.trim().toLowerCase() === 'q')) {
+      this.state.overlay = null;
+      this.requestRender();
+      return;
+    }
+    if (k === 'up' || k === 'wheel-up' || k === 'history-prev') { ov.index = (ov.index || 0) - 1; ov.armed = null; clamp(); }
+    else if (k === 'down' || k === 'wheel-down' || k === 'history-next') { ov.index = (ov.index || 0) + 1; ov.armed = null; clamp(); }
+    else if (k === 'pageup') { ov.index = (ov.index || 0) - 10; ov.armed = null; clamp(); }
+    else if (k === 'pagedown') { ov.index = (ov.index || 0) + 10; ov.armed = null; clamp(); }
+    else if (k === 'home') { ov.index = 0; ov.armed = null; clamp(); }
+    else if (k === 'end') { ov.index = rows.length - 1; ov.armed = null; clamp(); }
+    else if (k === 'enter') {
+      const row = rows[Math.max(0, Math.min(rows.length - 1, ov.index || 0))];
+      if (!row) return;
+      if (ov.armed !== row.hash) {
+        ov.armed = row.hash;
+        this.toast('Press Enter again to restore tracked files to this checkpoint.', 'warn', 3200);
+        this.requestRender();
+        return;
+      }
+      this.state.overlay = null;
+      this.requestRender();
+      this._runAsync((async () => {
+        const ok = await this._restoreCheckpoint(row.hash);
+        if (this.disposed) return;
+        this.toast(
+          ok
+            ? 'Files restored to checkpoint — untracked files untouched. Review with /diff.'
+            : 'Restore failed — the working tree may have conflicts. Check git status.',
+          ok ? 'success' : 'error', 4200);
+        this.requestRender();
+      })());
+      return;
+    } else return;
+    this.requestRender();
+  }
+
+  undoLastExchange() {
+    const st = this.state;
+    if (st.running || st.compacting) {
+      this.toast('Agent is busy — press Esc to cancel first.', 'warn', 2200);
+      return;
+    }
+    if (st.overlay) {
+      this.toast('Close the current overlay first (Esc).', 'warn', 2000);
+      return;
+    }
+    const msgs = this.session?.messages || [];
+    let idx = -1;
+    for (let i = msgs.length - 1; i >= 0; i--) {
+      if (msgs[i].role === 'user') { idx = i; break; }
+    }
+    if (idx < 0) {
+      this.toast('Nothing to undo yet.', 'info', 1800);
+      return;
+    }
+    const undone = msgs[idx];
+    this.session.messages = msgs.slice(0, idx);
+    try { this.store.save(this.session); } catch { /* best effort */ }
+    // Mirror in the transcript: drop everything from the last user item on.
+    let itemIdx = -1;
+    for (let i = st.items.length - 1; i >= 0; i--) {
+      if (st.items[i].type === 'user') { itemIdx = i; break; }
+    }
+    if (itemIdx >= 0) st.items = st.items.slice(0, itemIdx);
+    st.scroll = 0;
+    st.selection = null;
+    st.editBranch = null;
+    // Restore the undone prompt (as typed, before @mention expansion).
+    const prompt = String(undone.displayText || undone.content || '');
+    st.input.value = prompt;
+    st.input.cursor = prompt.length;
+    st.input.historyIndex = -1;
+    st.input.draft = '';
+    st.slashIndex = 0;
+    // Recount context exactly like session load does.
+    const lastAssistant = [...this.session.messages].reverse().find((m) => m.role === 'assistant' && m.usage);
+    st.context.tokens = this.session.messages.length
+      ? Math.max(lastAssistant?.usage?.totalTokens || 0, estimateTokens(this.session.messages))
+      : 0;
+    this.toast('Undid the last exchange — prompt restored in the composer.', 'success', 2400);
+    this.requestRender();
   }
 
   _applyEdit(res) {
@@ -1052,7 +2178,10 @@ export class TuiApp {
   abortRun() {
     const st = this.state;
     if (st.overlay?.type === 'queue') st.overlay = null;
-    if (st.runAbort) {
+    if (this._shellAbort) {
+      this._shellAbort.abort();
+      this.toast('Cancelling shell command…', 'warn', 1400);
+    } else if (st.runAbort) {
       st.runAbort.abort();
       const dropped = (st.queued || []).length;
       st.queued = [];
@@ -1079,6 +2208,63 @@ export class TuiApp {
     return chips.length > 0 && chips.every((c) => c.state !== 'connected');
   }
 
+  /**
+   * `!command` direct shell: runs a user-typed command without the model
+   * and appends the call + output to the session, so the next turn can
+   * see what happened. Blocked in Plan mode and by the catastrophic
+   * classifier; Esc aborts via abortRun.
+   */
+  async runDirectShell(command) {
+    const st = this.state;
+    if (!this.session) this.session = newSession({ cwd: this.cwd, model: st.modelSpec, mode: st.mode });
+    const id = `sh${Date.now().toString(36)}${Math.floor(Math.random() * 1e4).toString(36)}`;
+    const item = {
+      type: 'tool', id, callId: id, name: 'run_command',
+      summary: `$ ${command}`, status: 'running',
+      startedAt: Date.now(), durationMs: 0, content: '', liveOutput: '',
+      meta: { kind: 'command' },
+    };
+    st.items.push(item);
+    const toolMsg = { role: 'tool', tool_call_id: id, name: 'run_command', content: '', meta: { kind: 'command' }, at: Date.now() };
+    this.session.messages.push(
+      { role: 'assistant', content: '', tool_calls: [{ id, type: 'function', function: { name: 'run_command', arguments: JSON.stringify({ command }) } }] },
+      toolMsg,
+    );
+    const ac = new AbortController();
+    this._shellAbort = ac;
+    st.running = true;
+    st.scroll = 0;
+    this.requestRender();
+    const started = Date.now();
+    let res;
+    try {
+      res = await executeTool('run_command', { command }, {
+        cwd: this.cwd,
+        sessionId: this.session.id,
+        signal: ac.signal,
+        extraRoots: this.permissions?.extraRoots || [],
+        onToolOutput: ({ text }) => {
+          item.liveOutput = (item.liveOutput + text).slice(-200_000);
+          this.requestRender();
+        },
+      });
+    } catch (err) {
+      res = { ok: false, content: `Error: ${err?.message || String(err)}`, meta: {}, isError: true };
+    }
+    const durationMs = Date.now() - started;
+    this._shellAbort = null;
+    st.running = false;
+    item.status = res.isError ? 'error' : 'ok';
+    item.durationMs = durationMs;
+    item.content = res.content || '';
+    item.liveOutput = item.content;
+    item.meta = { kind: 'command', command, exitCode: res.meta?.exitCode ?? (res.isError ? 1 : 0), durationMs };
+    toolMsg.content = item.content;
+    toolMsg.meta = item.meta;
+    try { this.store.save(this.session); } catch { /* best effort */ }
+    this.requestRender();
+  }
+
   async submitInput() {
     const st = this.state;
     const inp = st.input;
@@ -1097,6 +2283,7 @@ export class TuiApp {
         inp.history.push(text);
         if (inp.history.length > 100) inp.history.shift();
       }
+      st.editBranch = null;
       st.queued.push(text);
       inp.value = '';
       inp.cursor = 0;
@@ -1110,7 +2297,7 @@ export class TuiApp {
       this.toast('Compacting… press Esc to cancel first.', 'warn', 2000);
       return;
     }
-    if (!text.startsWith('/') && this._needsProviderSetup()) {
+    if (!text.startsWith('/') && !text.startsWith('!') && this._needsProviderSetup()) {
       // First-run dead end avoided: instead of failing the turn after the
       // user hits Enter, open provider setup and keep their typed draft.
       this.handleLoginCommand('');
@@ -1131,6 +2318,25 @@ export class TuiApp {
       await this.runSlash(text);
       return;
     }
+    if (text.startsWith('!')) {
+      const command = text.slice(1).trim();
+      if (!command) {
+        this.toast('Type a command after ! — e.g. !git status', 'warn', 2000);
+        return;
+      }
+      if (st.mode === 'plan') {
+        this.toast('Shell commands are blocked in Plan mode — press Shift+Tab to switch mode.', 'warn', 3000);
+        return;
+      }
+      const cls = classifyCommand(command);
+      if (cls.level === 'blocked') {
+        this.toast(`Blocked (${cls.reason || 'dangerous command'}): ${truncate(command, 60)}`, 'error', 3600);
+        return;
+      }
+      await this.runDirectShell(command);
+      return;
+    }
+    this._applyEditBranch();
     await this.startAgentTurn(text);
   }
 
@@ -1143,6 +2349,16 @@ export class TuiApp {
     if (!parsed) return;
     const cmd = findCommand(parsed.name);
     if (!cmd) {
+      const custom = this._customCommands?.get(parsed.name);
+      if (custom) {
+        if (this.state.running || this.state.compacting) {
+          this.toast('Agent is busy — wait for the current run, then retry.', 'warn', 2600);
+          return;
+        }
+        const text = expandCustomCommand(custom.prompt, parsed.rawArgs);
+        this._runAsync(this.startAgentTurn(text, { displayText: `/${parsed.name}${parsed.rawArgs ? ` ${truncate(parsed.rawArgs, 60)}` : ''}` }));
+        return;
+      }
       this.toast(`Unknown command /${parsed.name} — type /help for the list.`, 'warn', 2600);
       return;
     }
@@ -1157,8 +2373,38 @@ export class TuiApp {
       case 'retry':
         this.retryLastTurn();
         break;
+      case 'undo':
+        this.undoLastExchange();
+        break;
+      case 'rewind':
+        this.openRewindOverlay();
+        break;
+      case 'btw':
+        await this.handleBtwCommand(args);
+        break;
       case 'queue':
         this.openQueueOverlay();
+        break;
+      case 'diff':
+        this.openDiffOverlay();
+        break;
+      case 'edit':
+        this.openExternalEditor();
+        break;
+      case 'context':
+        this.openContextOverlay();
+        break;
+      case 'tasks':
+        this.openTasksOverlay();
+        break;
+      case 'memory':
+        this.openMemoryOverlay();
+        break;
+      case 'remember':
+        this.handleRememberCommand(args);
+        break;
+      case 'plan':
+        this.handlePlanCommand();
         break;
       case 'login':
         this.handleLoginCommand(args);
@@ -1189,6 +2435,9 @@ export class TuiApp {
         if (this.state.mode === 'plan') this.toast('Plan mode is read-only — switch modes (Shift+Tab) before /init.', 'warn', 3000);
         else this._runAsync(this.startAgentTurn(INIT_PROMPT, { displayText: '/init' }));
         break;
+      case 'prime':
+        this._runAsync(this.startAgentTurn(buildPrimeContext(this.cwd), { displayText: '/prime' }));
+        break;
       case 'export':
         this.handleExport(args);
         break;
@@ -1198,19 +2447,44 @@ export class TuiApp {
       case 'providers':
         this.handleProvidersInfo();
         break;
+      case 'health':
+        this.openHealthOverlay();
+        break;
       case 'limits':
         await this.handleLimitsCommand();
         break;
       case 'status':
         this.handleStatusInfo();
         break;
+      case 'usage':
+        this.openUsageOverlay();
+        break;
+      case 'audit':
+        this.openAuditOverlay();
+        break;
+      case 'trust':
+        this.handleTrustCommand(args);
+        break;
+      case 'commit':
+        await this.handleCommitCommand(args);
+        break;
+      case 'pr':
+        await this.handlePrCommand(args);
+        break;
+      case 'fork':
+        this.handleForkCommand(args);
+        break;
+      case 'mcp':
+        this.handleMcpCommand();
+        break;
       case 'verbose':
-        this.state.verboseTools = !this.state.verboseTools;
-        this.toast(this.state.verboseTools ? 'Tool output: expanded' : 'Tool output: collapsed', 'info', 1400);
+        this.toggleVerboseAll();
         break;
       case 'think':
-        this.state.showReasoning = !this.state.showReasoning;
-        this.toast(this.state.showReasoning ? 'Reasoning: expanded' : 'Reasoning: collapsed', 'info', 1400);
+        this.toggleReasoningAll();
+        break;
+      case 'theme':
+        this.handleThemeCommand(args);
         break;
       case 'copy':
         this.copyLastAnswer();
@@ -1292,13 +2566,25 @@ export class TuiApp {
   _openLoginForProvider(provider, afterSpec) {
     const st = this.state;
     if (!provider.requiresKey && !provider.needsAccountId) {
-      // Local or keyless endpoint: just verify reachability.
-      st.overlay = null;
-      this._runAsync(this._connectLocal(provider, afterSpec));
+      // Keyless/local endpoint: an API key is optional — some gateways
+      // (auth-required proxies, paid tiers) reject keyless calls. Offer the
+      // optional-key stage; an empty entry falls back to plain verification.
+      const prev = st.overlay;
+      if (prev && (prev.type === 'model' || prev.type === 'keys')) this._loginReturn = { overlay: prev };
+      st.overlay = {
+        type: 'login',
+        stage: 'optkey',
+        provider,
+        inputs: { key: '', accountId: '' },
+        busy: false,
+        error: null,
+        afterLogin: afterSpec ? { spec: afterSpec } : null,
+      };
+      this.requestRender();
       return;
     }
     const prev = st.overlay;
-    if (prev && prev.type === 'model') this._loginReturn = { overlay: prev };
+    if (prev && (prev.type === 'model' || prev.type === 'keys')) this._loginReturn = { overlay: prev };
     st.overlay = {
       type: 'login',
       stage: 'key',
@@ -1390,8 +2676,13 @@ export class TuiApp {
         const provider = getProviders(this.config).find((p) => p.id === row.id);
         if (!provider) return;
         if (!provider.requiresKey && !provider.needsAccountId) {
-          this.closeLoginBack();
-          this._runAsync(this._connectLocal(provider, ov.afterLogin?.spec || null));
+          // Keyless endpoint: offer the optional-key stage instead of only
+          // verifying reachability (auth-required gateways need a key).
+          ov.stage = 'optkey';
+          ov.provider = provider;
+          ov.inputs = { key: '', accountId: '' };
+          ov.error = null;
+          this.requestRender();
         } else {
           this.startKeyStage(provider, ov.afterLogin);
         }
@@ -1520,6 +2811,14 @@ export class TuiApp {
         this.requestRender();
         return;
       }
+    }
+    if (ov.stage === 'optkey' && !key) {
+      // No key pasted: keyless providers stay keyless — just verify the
+      // endpoint (no credential is stored, nothing is overwritten).
+      const spec = ov.afterLogin?.spec || null;
+      this.state.overlay = null;
+      this._runAsync(this._connectLocal(provider, spec));
+      return;
     }
     const credential = { key, accountId };
     ov.busy = true;
@@ -1674,17 +2973,426 @@ export class TuiApp {
     }
   }
 
+  openKeysOverlay(preferProviderId = null) {
+    this.state.overlay = { type: 'keys', index: 0, scroll: 0, rows: [] };
+    this._rebuildKeysOverlay(preferProviderId);
+    this.requestRender();
+  }
+
+  _keysRowsData() {
+    const providers = getProviders(this.config).filter((p) => !p.invalid);
+    const withCreds = [];
+    let storedCount = 0;
+    let envCount = 0;
+    for (const provider of providers) {
+      const stored = listStoredCredentials(provider);
+      const env = getCredentials(provider).filter((c) => c.source.startsWith('env:'));
+      if (stored.length || env.length) withCreds.push({ provider, stored, env });
+    }
+    withCreds.sort((a, b) => a.provider.name.localeCompare(b.provider.name));
+    const rows = [];
+    for (const { provider, stored, env } of withCreds) {
+      storedCount += stored.length;
+      envCount += env.length;
+      const active = getCredential(provider);
+      const total = stored.length + env.length;
+      const metaParts = [`${total} key${total === 1 ? '' : 's'}`];
+      if (active.source === 'stored') metaParts.push(`active: ${active.label}`);
+      else if (active.source.startsWith('env:')) metaParts.push(active.envVar);
+      else if (provider.requiresKey) metaParts.push('no active key');
+      rows.push({ kind: 'provider', providerId: provider.id, name: provider.name, meta: metaParts.join(' · ') });
+      for (const e of stored) {
+        rows.push({
+          kind: 'cred', providerId: provider.id, source: 'stored', id: e.id,
+          label: e.label, maskedKey: e.maskedKey, accountId: e.accountId || '',
+          active: Boolean(e.active), envVar: '', coolingUntil: e.cooldownUntil || 0,
+          lastErrorCode: e.lastErrorCode || '',
+        });
+      }
+      for (const e of env) {
+        rows.push({
+          kind: 'cred', providerId: provider.id, source: 'env', id: e.credentialId,
+          label: e.label, maskedKey: maskKey(e.key), accountId: e.accountId || '',
+          active: false, envVar: e.envVar || '', coolingUntil: 0, lastErrorCode: '',
+        });
+      }
+    }
+    const pCount = withCreds.length;
+    rows.unshift({
+      kind: 'summary',
+      text: pCount
+        ? `${pCount} provider${pCount === 1 ? '' : 's'} with credentials · ${storedCount} stored · ${envCount} from env · raw keys never shown`
+        : 'No credentials configured yet',
+    });
+    return rows;
+  }
+
+  _rebuildKeysOverlay(preferProviderId = null) {
+    const ov = this.state.overlay;
+    if (!ov || ov.type !== 'keys') return;
+    ov.rows = this._keysRowsData();
+    const credRows = ov.rows.map((r, i) => (r.kind === 'cred' ? i : -1)).filter((i) => i >= 0);
+    if (preferProviderId) {
+      const at = ov.rows.findIndex((r) => r.kind === 'cred' && r.providerId === preferProviderId);
+      if (at >= 0) {
+        ov.index = credRows.indexOf(at);
+        ov.scroll = 0;
+      }
+    }
+    ov.index = Math.max(0, Math.min(Math.max(0, credRows.length - 1), ov.index || 0));
+  }
+
+  /** Live key-validation seam for the keys overlay (Enter). */
+  async _validateKey(provider, credential) {
+    return validateCredential(provider, credential, { timeoutMs: 12_000 });
+  }
+
+  _selectedKeyRow() {
+    const ov = this.state.overlay;
+    if (!ov || ov.type !== 'keys') return null;
+    const creds = (ov.rows || []).filter((r) => r.kind === 'cred');
+    if (!creds.length) return null;
+    return creds[Math.max(0, Math.min(creds.length - 1, ov.index || 0))] || null;
+  }
+
+  handleKeysKey(key) {
+    const ov = this.state.overlay;
+    if (!ov || ov.type !== 'keys') return;
+    const k = key.name;
+    const count = (ov.rows || []).filter((r) => r.kind === 'cred').length;
+    const move = (d) => { ov.index = Math.max(0, Math.min(Math.max(0, count - 1), (ov.index || 0) + d)); };
+    if (k === 'escape' || k === 'ctrl-c' || (k === 'text' && key.text.trim().toLowerCase() === 'q')) {
+      this.state.overlay = null;
+      this.requestRender();
+      return;
+    }
+    if (k === 'up' || k === 'wheel-up' || k === 'history-prev') move(-1);
+    else if (k === 'down' || k === 'wheel-down' || k === 'history-next') move(1);
+    else if (k === 'pageup') move(-10);
+    else if (k === 'pagedown') move(10);
+    else if (k === 'home') move(-9999);
+    else if (k === 'end') move(9999);
+    else if (k === 'enter') {
+      const row = this._selectedKeyRow();
+      const provider = row ? getProviders(this.config).find((p) => p.id === row.providerId) : null;
+      if (!row || !provider || ov.validating) return;
+      const cred = getCredentials(provider).find((c) => c.credentialId === row.id
+        && (row.source === 'env' ? c.source.startsWith('env:') : c.source === 'stored'));
+      if (!cred) {
+        this.toast('That credential is no longer available.', 'warn', 2200);
+        return;
+      }
+      ov.validating = `${row.source}:${row.id}`;
+      this.requestRender();
+      this._runAsync((async () => {
+        let v;
+        try {
+          v = await this._validateKey(provider, { key: cred.key || '', accountId: cred.accountId || '' });
+        } catch (err) {
+          v = { ok: false, code: 'network_error', error: err?.message || String(err) };
+        }
+        if (this.disposed || this.state.overlay !== ov) return;
+        ov.validating = null;
+        try {
+          if (v.ok) recordCredentialSuccess(provider, cred);
+          else recordCredentialFailure(provider, cred, v);
+        } catch { /* best effort */ }
+        this._rebuildKeysOverlay();
+        this.toast(
+          v.ok
+            ? `${provider.name} key valid · ${v.modelCount || 0} models · ${Math.round(v.latencyMs || 0)}ms`
+            : `${provider.name} key check failed: ${v.error || v.code || 'unknown error'}`,
+          v.ok ? 'success' : 'warn', 3800);
+        this.requestRender();
+      })());
+      return;
+    } else if (k === 'text' && key.text === 'r') {
+      this._rebuildKeysOverlay();
+      this.toast('Credentials refreshed', 'info', 1200);
+    } else if (k === 'text' && key.text === 'a') {
+      const row = this._selectedKeyRow();
+      if (row) {
+        const provider = getProviders(this.config).find((p) => p.id === row.providerId);
+        if (provider) {
+          this._openLoginForProvider(provider, null);
+          return;
+        }
+      } else {
+        this._loginReturn = { overlay: ov };
+        this.state.overlay = { type: 'login', stage: 'pick', providers: this.buildLoginProviders(), index: 0, afterLogin: null };
+        this.requestRender();
+      }
+      return;
+    } else if (k === 'text' && key.text === 'u') {
+      const row = this._selectedKeyRow();
+      if (!row) return;
+      if (row.source === 'env') {
+        this.toast(`That key comes from ${row.envVar || 'the environment'} — manage it in your shell, not here.`, 'warn', 3200);
+        return;
+      }
+      if (row.active) {
+        this.toast('That key is already active.', 'info', 1800);
+        return;
+      }
+      try {
+        const entry = setActiveCredential(row.providerId, row.id);
+        const provider = getProviders(this.config).find((p) => p.id === row.providerId);
+        if (provider) this._runAsync(this.refreshProviderModels(provider, { refresh: false }));
+        this._rebuildKeysOverlay();
+        this.toast(`Active key: ${entry.label}`, 'success', 2200);
+      } catch (err) {
+        this.toast(err.message || String(err), 'warn', 3200);
+      }
+      this.requestRender();
+      return;
+    } else if (k === 'text' && key.text === 'x') {
+      const row = this._selectedKeyRow();
+      if (!row) return;
+      if (row.source === 'env') {
+        this.toast(`Environment keys (${row.envVar || 'env'}) cannot be removed here — unset the variable instead.`, 'warn', 3200);
+        return;
+      }
+      const provider = getProviders(this.config).find((p) => p.id === row.providerId);
+      const removed = removeStoredCredential(row.providerId, row.id);
+      if (provider) this._runAsync(this.refreshProviderModels(provider, { refresh: false }));
+      this._rebuildKeysOverlay();
+      const left = provider ? listStoredCredentials(provider).length : 0;
+      this.toast(
+        removed
+          ? `Removed ${row.label || 'key'}${provider ? ` from ${provider.name}` : ''}${left === 0 ? ' — no stored keys left for it' : ''}`
+          : 'No stored key matched that entry',
+        removed ? 'success' : 'info', 2800);
+      this.requestRender();
+      return;
+    } else return;
+    this.requestRender();
+  }
+
+  applyTheme(name, { silent = false } = {}) {
+    const wanted = String(name || '').trim().toLowerCase();
+    const theme = getTheme(wanted);
+    if (!theme) {
+      if (!silent) this.toast(`Unknown theme "${truncate(wanted, 24)}" — try night, paper or ocean.`, 'warn', 3000);
+      return false;
+    }
+    this.theme = theme;
+    this.config.ui = { ...(this.config.ui || {}), theme: wanted };
+    try {
+      saveConfig(this.config);
+    } catch (err) {
+      if (!silent) this.toast('Could not save theme: ' + err.message, 'warn', 3000);
+    }
+    this.state.config = this.config;
+    const choice = THEME_CHOICES.find((c) => c.id === wanted);
+    if (!silent) this.toast(`Theme: ${choice?.label || wanted}`, 'success', 2000);
+    this.requestRender();
+    return true;
+  }
+
+  handleThemeCommand(args) {
+    const name = args.trim();
+    if (!name) {
+      const current = getTheme(this.config?.ui?.theme) ? String(this.config.ui.theme).toLowerCase() : 'night';
+      this.state.overlay = {
+        type: 'theme',
+        rows: THEME_CHOICES.map((c) => ({ ...c })),
+        index: Math.max(0, THEME_CHOICES.findIndex((c) => c.id === current)),
+        current,
+      };
+      this.requestRender();
+      return;
+    }
+    this.applyTheme(name);
+  }
+
+  handleThemeKey(key) {
+    const ov = this.state.overlay;
+    if (!ov || ov.type !== 'theme') return;
+    const k = key.name;
+    const rows = ov.rows || [];
+    const clamp = () => { ov.index = Math.max(0, Math.min(Math.max(0, rows.length - 1), ov.index || 0)); };
+    if (k === 'escape' || k === 'ctrl-c' || (k === 'text' && key.text.trim().toLowerCase() === 'q')) {
+      this.state.overlay = null;
+      this.requestRender();
+      return;
+    }
+    if (k === 'up' || k === 'wheel-up' || k === 'history-prev') { ov.index = (ov.index || 0) - 1; clamp(); }
+    else if (k === 'down' || k === 'wheel-down' || k === 'history-next') { ov.index = (ov.index || 0) + 1; clamp(); }
+    else if (k === 'enter') {
+      const row = rows[Math.max(0, Math.min(rows.length - 1, ov.index || 0))];
+      this.state.overlay = null;
+      if (row) this.applyTheme(row.id);
+      return;
+    } else return;
+    this.requestRender();
+  }
+
+  openUsageOverlay() {
+    this.state.overlay = {
+      type: 'usage',
+      report: buildUsageReport({ session: this.session, items: this.state.items, catalog: this.state.catalog }),
+    };
+    this.requestRender();
+  }
+
+  openAuditOverlay() {
+    const rows = buildAuditReport({ items: this.state.items, cwd: this.cwd });
+    // Start at the latest activity; the renderer clamps to the last page.
+    this.state.overlay = { type: 'audit', rows, scroll: rows.length };
+    this.requestRender();
+  }
+
+  handleAuditKey(key) {
+    const ov = this.state.overlay;
+    if (!ov || ov.type !== 'audit') return;
+    const k = key.name;
+    if (k === 'escape' || k === 'ctrl-c' || (k === 'text' && key.text.trim().toLowerCase() === 'q')) {
+      this.state.overlay = null;
+      this.requestRender();
+      return;
+    }
+    const maxScroll = Math.max(0, (ov.rows || []).length - 1);
+    if (k === 'up') ov.scroll = Math.max(0, (ov.scroll || 0) - 1);
+    else if (k === 'down') ov.scroll = Math.min(maxScroll, (ov.scroll || 0) + 1);
+    else if (k === 'pageup') ov.scroll = Math.max(0, (ov.scroll || 0) - 10);
+    else if (k === 'pagedown') ov.scroll = Math.min(maxScroll, (ov.scroll || 0) + 10);
+    else if (k === 'text' && key.text === 'r') {
+      ov.rows = buildAuditReport({ items: this.state.items, cwd: this.cwd });
+      this.toast('Audit trail refreshed', 'info', 1200);
+    } else return;
+    this.requestRender();
+  }
+
+  async _requireGitRepo(what) {
+    const inside = await this._git(['rev-parse', '--is-inside-work-tree']);
+    if (!inside) {
+      this.toast(`Not a git repository — ${what} needs one.`, 'warn', 3000);
+      return false;
+    }
+    return true;
+  }
+
+  async handleCommitCommand(args = '') {
+    const st = this.state;
+    if (st.running || st.compacting) { this.toast('Agent is busy — wait for the current run.', 'warn', 2400); return; }
+    if (st.mode === 'plan') { this.toast('Plan mode is read-only — switch modes (Shift+Tab) before /commit.', 'warn', 3000); return; }
+    if (!(await this._requireGitRepo('/commit'))) return;
+    const status = await this._git(['status', '--porcelain']);
+    if (!status || !status.trim()) { this.toast('Working tree is clean — nothing to commit.', 'info', 2600); return; }
+    const message = String(args || '').trim();
+    const prompt = `Create a git commit of the current changes:\n\n1. Run \`git status\` and \`git diff\` plus \`git diff --cached\` to understand every change (use \`git diff --stat HEAD\` for an overview).\n2. Stage everything with \`git add -A\`.\n3. ${message ? `Commit with exactly this message: ${JSON.stringify(message)}` : 'Write a concise conventional-commit style subject line (e.g. "fix: nil cache on startup") and use it.'}\n4. Run \`git log -1 --oneline\` and report the new commit hash and subject.\nDo not push. If some changes look unrelated, half-finished, or risky to include, stop and explain instead of committing.`;
+    this._runAsync(this.startAgentTurn(prompt, { displayText: message ? `/commit ${truncate(message, 60)}` : '/commit' }));
+  }
+
+  async handlePrCommand(args = '') {
+    const st = this.state;
+    if (st.running || st.compacting) { this.toast('Agent is busy — wait for the current run.', 'warn', 2400); return; }
+    if (st.mode === 'plan') { this.toast('Plan mode is read-only — switch modes (Shift+Tab) before /pr.', 'warn', 3000); return; }
+    if (!(await this._requireGitRepo('/pr'))) return;
+    const gh = spawnSync('gh', ['--version'], { encoding: 'utf8', timeout: 8000 });
+    if (gh.status !== 0) { this.toast('GitHub CLI (gh) not found — install it to use /pr: https://cli.github.com', 'warn', 3600); return; }
+    const title = String(args || '').trim();
+    const prompt = `Open a pull request for the current branch:\n\n1. Run \`git status\` and \`git log origin/main..HEAD --oneline\` (fall back to \`git log -10 --oneline\` if there is no origin/main) to see what will be included. Summarize the changes.\n2. If the branch has no upstream, push it with \`git push -u origin HEAD\`.\n3. Create the PR with \`gh pr create\`. ${title ? `Use exactly this title: ${JSON.stringify(title)}` : 'Write a concise title from the commit subjects.'} Fill the body with a short summary of the changes and how they were tested.\n4. Report the PR URL. If creation fails (e.g. no commits ahead, auth issues), report the exact error instead of retrying blindly.`;
+    this._runAsync(this.startAgentTurn(prompt, { displayText: title ? `/pr ${truncate(title, 60)}` : '/pr' }));
+  }
+
+  handleForkCommand(args = '') {
+    const st = this.state;
+    if (st.running || st.compacting) { this.toast('Agent is busy — wait for the current run to finish before forking.', 'warn', 2600); return; }
+    if (!this.session || !this.session.messages?.length) { this.toast('Nothing to fork yet — start a conversation first.', 'info', 2600); return; }
+    const forked = newSession({ cwd: this.cwd, model: this.session.model || st.modelSpec, mode: st.mode });
+    forked.messages = structuredClone(this.session.messages || []);
+    forked.usage = structuredClone(this.session.usage || {});
+    forked.title = truncate(String(args || '').trim() || `${this.session.title || 'Fork'} (fork)`, 120);
+    forked.checkpoints = structuredClone(this.session.checkpoints || []);
+    forked.lastUsedSpec = this.session.lastUsedSpec || null;
+    if (Array.isArray(this.session.todos)) forked.todos = structuredClone(this.session.todos);
+    try { this.store.save(forked); } catch { /* loadSession works from memory regardless */ }
+    this.loadSession(forked);
+    this.toast(`Forked into a new session (${forked.id}) — the original is untouched.`, 'success', 3000);
+    this.requestRender();
+  }
+
+  handleMcpCommand() {
+    const mgr = this.mcp;
+    if (!mgr || !mgr.configuredCount) {
+      this.toast('No MCP servers configured — add "mcpServers" to config.json (see README).', 'info', 3600);
+      return;
+    }
+    const lines = mgr.status().map((s) => (s.connected
+      ? `${s.name}: connected (${s.tools.length} tool${s.tools.length === 1 ? '' : 's'}: ${s.tools.slice(0, 6).join(', ')}${s.tools.length > 6 ? '…' : ''})`
+      : `${s.name}: not connected${s.error ? ` — ${truncate(s.error, 80)}` : ''}`));
+    this.state.items.push({ type: 'notice', level: 'info', text: `MCP servers:\n${lines.join('\n')}` });
+    this.requestRender();
+  }
+
+  handleTrustCommand(args = '') {
+    const action = String(args || '').trim().toLowerCase().split(/\s+/)[0] || '';
+    const cwd = this.cwd;
+    const trust = instructionFingerprint(cwd);
+    if (!trust.fingerprint) {
+      this.toast('No project instruction files found (LEMURIX.md / AGENTS.md).', 'info', 2800);
+      return;
+    }
+    this.config.ui = this.config.ui || {};
+    const seen = this.config.ui.instructionTrust || (this.config.ui.instructionTrust = {});
+    const persist = () => { try { saveConfig(this.config); } catch { /* toast still confirms in-session */ } };
+    if (action === 'approve' || action === 'allow') {
+      seen[cwd] = trust.fingerprint;
+      this._instructionsGated = false;
+      this._trustFingerprint = trust.fingerprint;
+      persist();
+      this.toast(`Trusted ${trust.files.join(', ')} — instructions load from your next message.`, 'success', 3200);
+      return;
+    }
+    if (action === 'reject' || action === 'block') {
+      seen[cwd] = `blocked:${trust.fingerprint}`;
+      this._instructionsGated = true;
+      this._trustFingerprint = trust.fingerprint;
+      persist();
+      this.toast(`Rejected ${trust.files.join(', ')} — held back from the agent's guidance.`, 'warn', 3200);
+      return;
+    }
+    if (action === 'reset') {
+      delete seen[cwd];
+      this._instructionsGated = true;
+      this._trustFingerprint = trust.fingerprint;
+      persist();
+      this.toast('Trust record cleared — instructions are held back until approved.', 'info', 3200);
+      return;
+    }
+    const recorded = seen[cwd];
+    const stateLabel = recorded === trust.fingerprint
+      ? 'trusted'
+      : recorded === `blocked:${trust.fingerprint}` ? 'rejected (held back)' : 'not yet approved (held back)';
+    this.toast(
+      `Instructions from ${trust.files.join(', ')}: ${stateLabel}. /trust approve|reject|reset`,
+      recorded === trust.fingerprint ? 'success' : 'warn',
+      4400,
+    );
+  }
+
+  handleUsageKey(key) {
+    const ov = this.state.overlay;
+    if (!ov || ov.type !== 'usage') return;
+    const k = key.name;
+    if (k === 'escape' || k === 'ctrl-c' || (k === 'text' && key.text.trim().toLowerCase() === 'q')) {
+      this.state.overlay = null;
+      this.requestRender();
+      return;
+    }
+    if (k === 'text' && key.text === 'r') {
+      ov.report = buildUsageReport({ session: this.session, items: this.state.items, catalog: this.state.catalog }),
+      this.toast('Usage refreshed', 'info', 1200);
+      this.requestRender();
+    }
+  }
+
   async handleKeysCommand(args) {
     const parts = args.trim().split(/\s+/).filter(Boolean);
     const providers = getProviders(this.config).filter((p) => !p.invalid);
     if (!parts.length) {
-      const lines = providers.filter((p) => listStoredCredentials(p).length || getCredentials(p).some((c) => c.source.startsWith('env:'))).map((p) => {
-        const stored = listStoredCredentials(p);
-        const active = getCredential(p);
-        return `${p.id}: ${stored.length} stored key${stored.length === 1 ? '' : 's'}${active.source === 'stored' ? ` · active ${active.label}` : active.source.startsWith('env:') ? ` · ${active.envVar}` : ''}`;
-      });
-      this.state.items.push({ type: 'notice', level: 'info', text: lines.length ? ['Credentials (masked):', ...lines, '', 'Use /keys <provider> to list; /keys <provider> use <id> to activate.'].join('\n') : 'No stored or environment credentials.' });
-      this.requestRender();
+      this.openKeysOverlay();
       return;
     }
     const provider = findProvider(providers, parts[0]);
@@ -1694,16 +3402,17 @@ export class TuiApp {
     }
     const action = parts[1] || 'list';
     const selector = parts[2] || null;
+    if (action === 'add') {
+      // Open the key-entry stage for ANY provider (including keyless ones,
+      // via the optional-key stage) so a key can be added in-app.
+      this._openLoginForProvider(provider, null);
+      return;
+    }
     if (action === 'list') {
-      const stored = listStoredCredentials(provider);
-      const env = getCredentials(provider).filter((c) => c.source.startsWith('env:'));
-      const lines = [
-        `${provider.name} credentials (never show raw keys):`,
-        ...stored.map((entry) => `${entry.active ? '*' : '-'} ${entry.label} [${entry.id}] ${entry.maskedKey}${entry.accountId ? ` · account ${entry.accountId}` : ''}`),
-        ...env.map((entry) => `- ${entry.label} [${entry.credentialId}] ${maskKey(entry.key)} · environment`),
-      ];
-      this.state.items.push({ type: 'notice', level: 'info', text: lines.join('\n') });
-      this.requestRender();
+      this.openKeysOverlay(provider.id);
+      const has = listStoredCredentials(provider).length
+        || getCredentials(provider).some((c) => c.source.startsWith('env:'));
+      if (!has) this.toast(`No keys stored for ${provider.name} yet — press a in the list to add one.`, 'info', 3400);
       return;
     }
     if (action === 'use' && selector) {
@@ -1722,7 +3431,7 @@ export class TuiApp {
       this.toast(removed ? `Removed stored key from ${provider.name}` : `No stored key matching that selector for ${provider.name}`, removed ? 'success' : 'info', 2600);
       return;
     }
-    this.toast('Usage: /keys <provider> [list|use <id-or-label>|rm <id-or-label>]; /login <provider> adds a key.', 'warn', 4200);
+    this.toast('Usage: /keys [provider] · /keys <provider> add|use <id>|rm <id>', 'warn', 4200);
   }
 
   newSessionAction() {
@@ -1739,6 +3448,7 @@ export class TuiApp {
     this.state.currentStreamId = null;
     this.state.lastUsedSpec = null;
     this._loginReturn = null;
+    this.state.editBranch = null;
     this.updateContextLimit();
     this.toast('New session started', 'success', 1800);
     this.requestRender();
@@ -1750,6 +3460,7 @@ export class TuiApp {
       s.cwd = this.cwd;
       this.session = s;
       this.state.items = hydrateItems(s);
+      this.state.editBranch = null;
       this.state.input.history = historyFromSession(s);
       this.state.input.historyIndex = -1;
       this.state.overlay = null;
@@ -1767,6 +3478,99 @@ export class TuiApp {
       this.toast(err.message || String(err), 'error', 3600);
       return false;
     }
+  }
+
+  /**
+   * /btw <question>: a read-only side agent answers in a throwaway session
+   * (seeded with a digest of the latest exchange for context) without
+   * touching the main conversation history.
+   */
+  async handleBtwCommand(args) {
+    const st = this.state;
+    const question = args.trim();
+    if (!question) {
+      this.toast('Usage: /btw <question>', 'warn', 2400);
+      return;
+    }
+    if (st.running || st.compacting) {
+      this.toast('Agent is busy — wait for the current run to finish.', 'warn', 2800);
+      return;
+    }
+    st.items.push({ type: 'notice', level: 'info', text: `Side question: ${truncate(question, 120)}` });
+    const item = {
+      type: 'assistant', id: `side-${Date.now().toString(36)}`, text: '', reasoning: '',
+      streaming: true, hasToolCalls: false, model: st.modelSpec, side: true, startedAt: Date.now(),
+    };
+    st.items.push(item);
+    const ac = new AbortController();
+    st.runAbort = ac;
+    st.running = true;
+    st.scroll = 0;
+    this.requestRender();
+    try {
+      const res = await this._runSideAgent({ question, onText: (t) => { item.text = t; this.requestRender(); } });
+      if (this.disposed) return;
+      item.text = res?.text || item.text || '';
+      item.usage = res?.usage || null;
+      if (res?.spec) item.model = res.spec;
+      if (!res?.ok && !item.text) {
+        const idx = st.items.indexOf(item);
+        if (idx >= 0) st.items.splice(idx, 1);
+        st.items.push({ type: 'notice', level: 'error', text: 'Side question failed or was cancelled.' });
+      }
+    } catch (err) {
+      if (!this.disposed) {
+        const idx = st.items.indexOf(item);
+        if (idx >= 0) st.items.splice(idx, 1);
+        st.items.push({ type: 'notice', level: 'error', text: `Side question failed: ${sanitizeTerminal(err?.message || String(err))}` });
+      }
+    } finally {
+      item.streaming = false;
+      if (!this.disposed) {
+        st.running = false;
+        st.runAbort = null;
+        this.drainQueue();
+        this.requestRender();
+      }
+    }
+  }
+
+  async _runSideAgent({ question, onText = () => {} }) {
+    const st = this.state;
+    const items = st.items || [];
+    const lastUser = [...items].reverse().find((i) => i.type === 'user');
+    const lastAsst = [...items].reverse().find((i) => i.type === 'assistant' && !i.side);
+    const digest = [
+      lastUser ? `User asked: ${truncate(String(lastUser.text || ''), 600)}` : '',
+      lastAsst ? `Assistant replied: ${truncate(String(lastAsst.text || ''), 1200)}` : '',
+    ].filter(Boolean).join('\n');
+    const prompt = `Answer this side question directly and briefly. You may use the read-only tools to check facts; do not modify anything.\n\nQuestion: ${question}${digest ? `\n\nRecent conversation (for reference only):\n${digest}` : ''}`;
+    const session = newSession({ cwd: this.cwd, model: st.modelSpec, mode: st.mode });
+    let text = '';
+    const res = await runAgent({
+      prompt,
+      session,
+      store: null,
+      config: this.config,
+      permissions: this.permissions,
+      workspace: this.cwd,
+      emit: (ev) => {
+        if (ev?.type === 'text_delta' && ev.delta) {
+          text += ev.delta;
+          onText(text);
+        }
+      },
+      signal: st.runAbort?.signal,
+      modelSpec: st.modelSpec,
+      catalog: st.catalog || null,
+      maxSteps: 8,
+      allowedTools: ['read_file', 'list_dir', 'glob', 'grep'],
+    });
+    if (!text) {
+      const last = [...session.messages].reverse().find((m) => m.role === 'assistant');
+      text = String(last?.content || '');
+    }
+    return { text, ok: res?.ok !== false, usage: res?.usage || null, spec: res?.spec || null };
   }
 
   handleExport(args) {
@@ -1966,10 +3770,228 @@ export class TuiApp {
       return;
     }
     try {
-      await writeClipboard(value);
-      this.toast(successText, 'success', 1800);
+      const res = await writeClipboard(value);
+      if (this.disposed) return;
+      if (res.native) {
+        this.toast(successText, 'success', 1800);
+      } else if (res.osc52) {
+        // The terminal was asked via OSC 52, but no native helper confirmed.
+        // Many terminals honor it; some (and tmux without set-clipboard)
+        // silently drop it — say which path was used instead of overclaiming.
+        this.toast(`${successText} (via terminal)`, 'success', 2200);
+      } else {
+        this.toast('Copy failed — no clipboard method available. Install xclip/xsel (X11) or wl-clipboard (Wayland).', 'warn', 3800);
+      }
     } catch (err) {
       this.toast(`Copy failed: ${err?.message || err}`, 'warn', 2600);
+    }
+  }
+
+  _frameLines() {
+    if (Array.isArray(this._lastLines) && this._lastLines.length) return this._lastLines;
+    const width = Math.max(20, process.stdout.columns || 100);
+    const height = Math.max(8, process.stdout.rows || 30);
+    const frame = renderFrame(this.state, { width, height, P: this.P, theme: this.theme, glyphs: this.glyphs, now: Date.now() });
+    this._lastLines = frame.split('\r\n');
+    return this._lastLines;
+  }
+
+  /**
+   * Mouse-drag text selection over the rendered frame; copies on release.
+   * The selection is anchored to a snapshot of the press-time frame plus the
+   * anchor row's text, so streaming output scrolling the transcript cannot
+   * corrupt it: flush() keeps the anchor glued via _trackSelection(), and
+   * release maps the pointer back into snapshot coordinates before copying.
+   */
+  /**
+   * True when a click at (x, y) lands on a reasoning header row of the last
+   * rendered frame. Frame geometry: row 0 = header, then body rows; the
+   * transcript is scrolled by state.scroll from the bottom. render.js
+   * records each item's first transcript row in state._itemRows and the
+   * reasoning blocks sit at the START of an assistant item, so a click on
+   * the first 1-2 rows of an assistant item counts. Falls back to true for
+   * coordinate-less clicks (legacy X10) so old terminals keep working.
+   */
+  /**
+   * The clickable toggle block under a click, or null. render.js records
+   * absolute transcript-row spans (state._toggleSpans) for every thought
+   * block and tool output; frame row 0 is the header, so the clicked
+   * transcript row is viewStart + (y - 1). Coordinate-less clicks return
+   * null — they cannot be localized to one block, so they toggle nothing.
+   */
+  /**
+   * Clicking the scrollbar track pages the transcript (+10 toward older
+   * entries above the thumb, -10 toward the latest below it). Uses the
+   * same thumb geometry as renderFrame; returns 0 for non-scrollbar clicks.
+   */
+  _scrollbarPage(key) {
+    if (key.x == null || key.y == null) return 0;
+    const st = this.state;
+    if (st.overlay || !(st.maxScroll > 0)) return 0;
+    const find = st._find;
+    if (!find || !Array.isArray(this._lastLines) || !this._lastLines.length) return 0;
+    const lineLen = stripAnsi(this._lastLines[0] || '').length;
+    if (key.x < lineLen - 1) return 0;
+    if (key.y < 1 || key.y > find.bodyH) return 0;
+    const bodyH = find.bodyH;
+    const thumbH = Math.max(1, Math.min(bodyH, Math.round((bodyH / (bodyH + st.maxScroll)) * bodyH)));
+    const thumbTop = Math.round((st.scroll / st.maxScroll) * (bodyH - thumbH));
+    const row = key.y - 1;
+    if (row < thumbTop) return 10;
+    if (row >= thumbTop + thumbH) return -10;
+    return 0;
+  }
+
+  _toggleTargetAt(key) {
+    if (key.x == null || key.y == null) return null;
+    const st = this.state;
+    if (st.overlay) return null;
+    const spans = st._toggleSpans;
+    const find = st._find;
+    if (!spans || !spans.length || !find) return null;
+    if (!Array.isArray(this._lastLines) || !this._lastLines.length) return null;
+    if (key.y < 1 || key.y > find.bodyH) return null;
+    const absRow = find.viewStart + (key.y - 1);
+    return spans.find((sp) => absRow >= sp.start && absRow < sp.end) || null;
+  }
+
+  /** Ctrl+T / /think: flip the default AND every existing thought block. */
+  toggleReasoningAll() {
+    const st = this.state;
+    st.showReasoning = !st.showReasoning;
+    for (const item of st.items || []) {
+      if (item.type === 'assistant' && item.reasoning) item.expanded = st.showReasoning;
+    }
+    this._persistAllExpanded();
+    this.toast(st.showReasoning ? 'Reasoning: expanded' : 'Reasoning: collapsed', 'info', 1400);
+  }
+
+  /** Ctrl+O / /verbose: flip the default AND every existing tool output. */
+  toggleVerboseAll() {
+    const st = this.state;
+    st.verboseTools = !st.verboseTools;
+    for (const item of st.items || []) {
+      if (item.type === 'tool') item.expanded = st.verboseTools;
+    }
+    this._persistAllExpanded();
+    this.toast(st.verboseTools ? 'Tool output: expanded' : 'Tool output: collapsed', 'info', 1400);
+  }
+
+  handleMouseSelection(key) {
+    const st = this.state;
+    const pt = { x: Math.max(0, key.x || 0), y: Math.max(0, key.y || 0) };
+    if (key.name === 'mouse-down') {
+      const lines = this._frameLines();
+      const anchorText = stripAnsi(lines[pt.y] || '');
+      st.selection = {
+        anchor: { ...pt },
+        head: { ...pt },
+        origin: { ...pt },
+        snapshot: lines,
+        anchorText,
+        anchorPrefix: anchorText.slice(0, pt.x + 1),
+        // A blank anchor row has no fingerprint to track through a
+        // scrolling stream; it falls back to press-time coordinates.
+        detached: !anchorText.trim(),
+      };
+      // Double-click selects a word, triple-click the whole line. The
+      // streak derives from the last completed plain click (see mouse-up
+      // below); a drag breaks the chain.
+      const now = Date.now();
+      const lc = this._dblClick;
+      const fresh = lc && now - lc.t <= 450 && lc.x === pt.x && lc.y === pt.y;
+      const streak = fresh ? Math.min(3, lc.streak + 1) : 1;
+      this._gesture = { x: pt.x, y: pt.y, streak, dragged: false };
+      if (streak >= 2) this._applyClickSelect(st.selection, pt, streak === 2 ? 'word' : 'line');
+      this.requestRender();
+      return;
+    }
+    if (!st.selection) { this._gesture = null; return; }
+    // Only actual drag motion marks the gesture as dragged, and an
+    // undragged release must not shrink a double/triple-click word/line
+    // selection back to the click cell.
+    if (key.name === 'mouse-drag' && this._gesture) this._gesture.dragged = true;
+    const keepHead = st.selection.keep && key.name === 'mouse-up' && this._gesture && !this._gesture.dragged;
+    if (!keepHead) st.selection.head = pt;
+    this.requestRender();
+    if (key.name !== 'mouse-up') return;
+    const selState = st.selection;
+    const origin = selState.origin || selState.anchor;
+    // Streaming may have scrolled the content since the press: undo the
+    // anchor's drift (anchor.y - origin.y) to map the head back into the
+    // snapshot's coordinate space.
+    const dy = selState.anchor.y - origin.y;
+    const snapHead = { x: selState.head.x, y: Math.max(0, selState.head.y - dy) };
+    const sel = normalizedSelection(origin, snapHead);
+    const clicked = !selState.keep && sel.x0 === sel.x1 && sel.y0 === sel.y1;
+    const text = clicked ? '' : selectionTextFromLines(selState.snapshot || this._frameLines(), sel);
+    if (!clicked && text.trim()) {
+      this._runAsync(this.copyToClipboard(text, `Copied ${text.length} chars`));
+      // Keep the highlight (like a terminal selection) until the next
+      // click or keypress clears it.
+    } else {
+      st.selection = null;
+      this.requestRender();
+    }
+    // Maintain the double/triple-click chain: an undragged press+release
+    // continues it (with this gesture's streak); a drag breaks it.
+    const g = this._gesture;
+    this._gesture = null;
+    if (g && !g.dragged) {
+      this._dblClick = { x: g.x, y: g.y, t: Date.now(), streak: g.streak };
+    } else {
+      this._dblClick = null;
+    }
+  }
+
+  /** Expand a fresh click selection to the word or line under the cursor. */
+  _applyClickSelect(sel, pt, mode) {
+    const rowText = sel.anchorText || '';
+    if (!rowText.trim()) return;
+    if (mode === 'line') {
+      sel.anchor = { x: 0, y: pt.y };
+      sel.origin = { x: 0, y: pt.y };
+      sel.head = { x: Math.max(0, rowText.length - 1), y: pt.y };
+    } else {
+      if (pt.x >= rowText.length || rowText[pt.x] === ' ') return;
+      let s0 = pt.x;
+      let e0 = pt.x;
+      while (s0 > 0 && rowText[s0 - 1] !== ' ') s0--;
+      while (e0 < rowText.length - 1 && rowText[e0 + 1] !== ' ') e0++;
+      sel.anchor = { x: s0, y: pt.y };
+      sel.origin = { x: s0, y: pt.y };
+      sel.head = { x: e0, y: pt.y };
+      sel.anchorPrefix = rowText.slice(0, s0 + 1);
+    }
+    sel.keep = true;
+    sel.detached = false;
+  }
+
+  /** Re-anchor an active selection after a frame rewrite (streaming, spinners). */
+  _trackSelection() {
+    const sel = this.state.selection;
+    if (!sel || sel.detached || !sel.anchorText || !Array.isArray(this._lastLines)) return;
+    let found = -1;
+    let best = Infinity;
+    for (let y = 0; y < this._lastLines.length; y++) {
+      if (stripAnsi(this._lastLines[y] || '') !== sel.anchorText) continue;
+      const d = Math.abs(y - sel.anchor.y);
+      if (d < best) { best = d; found = y; }
+    }
+    if (found < 0 && sel.anchorPrefix && sel.anchorPrefix.length >= 12) {
+      // The anchor row itself is the growing stream line: its prefix is
+      // stable even though appended text changed the full row.
+      for (let y = 0; y < this._lastLines.length; y++) {
+        if (!stripAnsi(this._lastLines[y] || '').startsWith(sel.anchorPrefix)) continue;
+        const d = Math.abs(y - sel.anchor.y);
+        if (d < best) { best = d; found = y; }
+      }
+    }
+    if (found < 0) { sel.detached = true; return; } // anchor scrolled off-screen
+    const dy = found - sel.anchor.y;
+    if (dy !== 0) {
+      sel.anchor.y = found;
+      sel.head.y = Math.max(0, sel.head.y + dy);
     }
   }
 
@@ -2079,6 +4101,87 @@ export class TuiApp {
     this.requestRender();
   }
 
+  openHealthOverlay() {
+    this.state.overlay = { type: 'health', index: 0, scroll: 0, rows: [] };
+    this._rebuildHealthOverlay();
+    this.requestRender();
+  }
+
+  _rebuildHealthOverlay() {
+    const ov = this.state.overlay;
+    if (!ov || ov.type !== 'health') return;
+    ov.rows = buildHealthRows(this.state, healthSnapshot(), { P: this.P, theme: this.theme, glyphs: this.glyphs, now: Date.now() });
+    const count = ov.rows.filter((r) => r.kind === 'provider').length;
+    ov.index = Math.max(0, Math.min(Math.max(0, count - 1), ov.index || 0));
+  }
+
+  _healthSelectedProviderId() {
+    const ov = this.state.overlay;
+    if (!ov || ov.type !== 'health') return null;
+    const ids = (ov.rows || []).filter((r) => r.kind === 'provider').map((r) => r.providerId);
+    if (!ids.length) return null;
+    return ids[Math.max(0, Math.min(ids.length - 1, ov.index || 0))] || null;
+  }
+
+  _healthProviderName(providerId) {
+    return this.state.catalog?.providers.find((p) => p.id === providerId)?.name
+      || (this.state.chips || []).find((c) => c.id === providerId)?.name
+      || providerId;
+  }
+
+  handleHealthKey(key) {
+    const ov = this.state.overlay;
+    if (!ov || ov.type !== 'health') return;
+    const k = key.name;
+    const count = (ov.rows || []).filter((r) => r.kind === 'provider').length;
+    const move = (d) => { ov.index = Math.max(0, Math.min(Math.max(0, count - 1), (ov.index || 0) + d)); };
+    if (k === 'escape' || k === 'ctrl-c' || (k === 'text' && key.text.trim().toLowerCase() === 'q')) {
+      this.state.overlay = null;
+      this.requestRender();
+      return;
+    }
+    if (k === 'text' && key.text === 'r') {
+      this._rebuildHealthOverlay();
+      this.toast('Provider health refreshed', 'info', 1200);
+      this._runAsync(this.loadCatalog({ refresh: true, silent: true }));
+      this.requestRender();
+      return;
+    }
+    if (k === 'text' && key.text === 'x') {
+      const pid = this._healthSelectedProviderId();
+      const name = this._healthProviderName(pid);
+      const cleared = pid ? clearProviderCooldowns(pid) : 0;
+      this._rebuildHealthOverlay();
+      this.toast(
+        cleared
+          ? `Cleared ${cleared} cooldown(s) for ${name} — those models may fail again immediately`
+          : `No active cooldowns for ${name}`,
+        cleared ? 'success' : 'warn',
+        2600,
+      );
+      this.requestRender();
+      return;
+    }
+    if (k === 'enter') {
+      const pid = this._healthSelectedProviderId();
+      if (!pid) return;
+      const chip = (this.state.chips || []).find((c) => c.id === pid);
+      const provider = this.state.catalog?.providers.find((p) => p.id === pid);
+      if (chip?.state === 'unconfigured') this.toast(`Connect it with /login ${pid}`, 'info', 2200);
+      else if (chip?.state === 'offline' && provider?.startHint) this.toast(provider.startHint, 'info', 2800);
+      else this.toast(`${this._healthProviderName(pid)}: press x to clear any cooldowns`, 'info', 2200);
+      return;
+    }
+    if (k === 'up' || k === 'wheel-up' || k === 'history-prev') move(-1);
+    else if (k === 'down' || k === 'wheel-down' || k === 'history-next') move(1);
+    else if (k === 'pageup') move(-10);
+    else if (k === 'pagedown') move(10);
+    else if (k === 'home') move(-9999);
+    else if (k === 'end') move(9999);
+    else return;
+    this.requestRender();
+  }
+
   openSessionsOverlay() {
     this.state.overlay = { type: 'sessions', index: 0, query: '', list: this.store.list({ cwd: this.cwd, limit: 40 }) };
     this.requestRender();
@@ -2089,6 +4192,61 @@ export class TuiApp {
     if (!ov || ov.type !== 'sessions') return;
     const k = key.name;
     const list = filteredSessions(ov);
+    if (ov.rename) {
+      const rn = ov.rename;
+      if (k === 'escape' || k === 'ctrl-c') {
+        ov.rename = null;
+        this.requestRender();
+        return;
+      }
+      if (k === 'enter') {
+        const value = rn.value.trim();
+        if (value) {
+          try {
+            const saved = this.store.rename(rn.id, value);
+            const entry = (ov.list || []).find((s) => s.id === saved.id);
+            if (entry) entry.title = saved.title;
+            if (this.session?.id === saved.id) this.session.title = saved.title;
+            this.toast(`Session renamed to "${truncate(saved.title, 48)}".`, 'success', 2200);
+          } catch (err) {
+            this.toast('Rename failed: ' + (err?.message || err), 'warn', 2800);
+          }
+        } else {
+          this.toast('Title cannot be empty — press Esc to cancel.', 'warn', 2200);
+        }
+        ov.rename = null;
+        this.requestRender();
+        return;
+      }
+      if (k === 'text' || k === 'paste') {
+        const t = sanitizeTerminal(key.text || '').replace(/\s+/g, ' ');
+        if (t) {
+          rn.value = rn.value.slice(0, rn.cursor) + t + rn.value.slice(rn.cursor);
+          rn.cursor += t.length;
+          this.requestRender();
+        }
+        return;
+      }
+      if (k === 'backspace') {
+        if (rn.cursor > 0) {
+          rn.value = rn.value.slice(0, rn.cursor - 1) + rn.value.slice(rn.cursor);
+          rn.cursor -= 1;
+        }
+        this.requestRender();
+        return;
+      }
+      if (k === 'delete') {
+        rn.value = rn.value.slice(0, rn.cursor) + rn.value.slice(rn.cursor + 1);
+        this.requestRender();
+        return;
+      }
+      if (k === 'left') { rn.cursor = Math.max(0, rn.cursor - 1); this.requestRender(); return; }
+      if (k === 'right') { rn.cursor = Math.min(rn.value.length, rn.cursor + 1); this.requestRender(); return; }
+      if (k === 'home') { rn.cursor = 0; this.requestRender(); return; }
+      if (k === 'end') { rn.cursor = rn.value.length; this.requestRender(); return; }
+      if (k === 'ctrl-u') { rn.value = ''; rn.cursor = 0; this.requestRender(); return; }
+      return;
+    }
     if (k === 'escape' || k === 'ctrl-c') {
       if (ov.query) {
         ov.query = '';
@@ -2098,6 +4256,39 @@ export class TuiApp {
         this.state.overlay = null;
         this.requestRender();
       }
+      return;
+    }
+    if ((k === 'f2' || k === 'alt-r') && list.length) {
+      const selNow = Math.max(0, Math.min(list.length - 1, ov.index || 0));
+      const target = list[selNow];
+      ov.rename = { id: target.id, value: String(target.title || ''), cursor: String(target.title || '').length };
+      this.requestRender();
+      return;
+    }
+    if (k !== 'delete') ov.confirmDelete = null;
+    if (k === 'delete' && list.length) {
+      const selNow = Math.max(0, Math.min(list.length - 1, ov.index || 0));
+      const target = list[selNow];
+      if (this.session?.id === target.id) {
+        this.toast('That is the current session — start a /new session before deleting it.', 'warn', 3200);
+        return;
+      }
+      if (ov.confirmDelete !== target.id) {
+        ov.confirmDelete = target.id;
+        this.toast(`Press Delete again to permanently delete "${truncate(String(target.title || 'Untitled'), 40)}".`, 'warn', 3200);
+        this.requestRender();
+        return;
+      }
+      ov.confirmDelete = null;
+      try {
+        this.store.delete(target.id);
+        ov.list = (ov.list || []).filter((s) => s.id !== target.id);
+        ov.index = Math.max(0, Math.min(Math.max(0, ov.list.length - 1), ov.index || 0));
+        this.toast(`Deleted session "${truncate(String(target.title || 'Untitled'), 40)}".`, 'success', 2600);
+      } catch (err) {
+        this.toast('Delete failed: ' + (err?.message || err), 'warn', 3000);
+      }
+      this.requestRender();
       return;
     }
     if (k === 'text' || k === 'paste') {
@@ -2501,17 +4692,63 @@ export class TuiApp {
   // Agent turn
   // -------------------------------------------------------------------------
 
+  /**
+   * Local servers started after Lemurix launched (or still starting) show as
+   * offline with no models, which silently excludes them from auto mode.
+   * Re-probe just those providers before a turn so Ollama/LM Studio/etc.
+   * join the chain as soon as they appear.
+   */
+  async refreshOfflineLocals() {
+    const cat = this.state.catalog;
+    if (!cat?.providers) return;
+    const stale = cat.providers.filter((provider) => {
+      if (!provider.local || provider.invalid) return false;
+      const res = cat.byProvider[provider.id];
+      return !res || res.source === 'offline' || !(res.models || []).length;
+    });
+    if (!stale.length) return;
+    const signal = typeof AbortSignal !== 'undefined' && AbortSignal.timeout ? AbortSignal.timeout(4000) : undefined;
+    await Promise.all(
+      stale.map(async (provider) => {
+        try {
+          const res = await modelsForProvider(provider, this.config, { refresh: true, signal });
+          if (!this.disposed) cat.byProvider[provider.id] = res;
+        } catch {
+          /* still offline; the turn proceeds without it */
+        }
+      }),
+    );
+    this.state.context.limit = contextLimitFor(this.state.catalog, this.state.modelSpec, this.state.lastUsedSpec, this.config.autoOrder);
+    this.requestRender();
+  }
+
   async startAgentTurn(promptText, { displayText = null, appendUserItem = true, appendSessionUser = true } = {}) {
     const st = this.state;
     if (st.running || st.compacting || this.disposed) return;
     if (!this.session) this.session = newSession({ cwd: this.cwd, model: st.modelSpec, mode: st.mode });
     this.session.cwd = this.cwd;
-    const shownText = displayText ?? promptText;
+    let shownText = displayText ?? promptText;
     const attachmentNotices = [];
+    let promptImages = null;
+    if (appendSessionUser) {
+      const consumed = this._consumePendingImages(promptText);
+      if (consumed.images.length) {
+        promptText = consumed.text;
+        promptImages = consumed.images;
+        attachmentNotices.push(...consumed.notices);
+        if (typeof shownText === 'string') {
+          for (const raw of consumed.paths) shownText = shownText.split('@' + raw).join('@' + path.basename(raw));
+        }
+      }
+    }
     if (appendSessionUser && typeof promptText === 'string' && promptText.includes('@')) {
       const expanded = expandFileMentions(promptText, { cwd: this.cwd, roots: this.permissions?.roots?.() || [this.cwd] });
-      if (expanded.attached.length || expanded.skipped.length) {
+      if (expanded.attached.length || expanded.skipped.length || expanded.images?.length) {
         promptText = expanded.text;
+        if (expanded.images?.length) {
+          promptImages = [...(promptImages || []), ...expanded.images];
+          attachmentNotices.push({ level: 'info', text: `Attached ${expanded.images.length} image${expanded.images.length === 1 ? '' : 's'}: ${expanded.images.map((a) => a.path).join(', ')} — needs a vision-capable model` });
+        }
         if (expanded.attached.length) {
           attachmentNotices.push({ level: 'info', text: `Attached ${expanded.attached.length} file${expanded.attached.length === 1 ? '' : 's'}: ${expanded.attached.map((a) => a.path).join(', ')}` });
         }
@@ -2520,6 +4757,7 @@ export class TuiApp {
         }
       }
     }
+    st._turnStartIndex = st.items.length;
     if (appendUserItem) st.items.push({ type: 'user', text: shownText, at: Date.now() });
     for (const notice of attachmentNotices) st.items.push({ type: 'notice', level: notice.level, text: notice.text });
     st.scroll = 0;
@@ -2530,11 +4768,14 @@ export class TuiApp {
     st.currentStreamId = null;
     const ac = new AbortController();
     st.runAbort = ac;
+    await this._createCheckpoint(shownText);
     this.requestRender();
     try {
+      await this.refreshOfflineLocals();
       const res = await runAgent({
         prompt: appendSessionUser ? promptText : null,
         displayText: appendSessionUser ? shownText : null,
+        images: appendSessionUser ? promptImages : null,
         session: this.session,
         store: this.store,
         config: this.config,
@@ -2543,6 +4784,8 @@ export class TuiApp {
         emit: (ev) => this.onAgentEvent(ev),
         signal: ac.signal,
         modelSpec: st.modelSpec,
+        includeInstructions: !this._instructionsGated,
+        mcp: this.mcp || null,
         maxSteps: Number.isFinite(Number(this.flags.maxSteps)) && Number(this.flags.maxSteps) >= 1 ? Number(this.flags.maxSteps) : undefined,
         catalog: st.catalog || null,
       });
@@ -2560,6 +4803,9 @@ export class TuiApp {
       st.activeSpec = null;
       st.currentStreamId = null;
       if (!this.disposed) {
+        const turnStats = summarizeToolChanges(st.items.slice(Number.isInteger(st._turnStartIndex) ? st._turnStartIndex : st.items.length));
+        this._pushTurnSummary();
+        await this._runVerifyHook(turnStats);
         this.loadSessions();
         this.drainQueue();
         this.requestRender();
@@ -2668,7 +4914,24 @@ export class TuiApp {
     }
   }
 
+  /** Desktop notification (OSC 777) or bell for long finished runs. */
+  _maybeNotifyTurnComplete(startedAt) {
+    try {
+      const mode = this.config?.ui?.notify ?? 'auto';
+      if (mode === 'off' || mode === false) return;
+      const elapsed = startedAt ? Date.now() - startedAt : 0;
+      if (elapsed < 10_000) return; // short turns already have your attention
+      if (mode === 'bell') process.stdout.write('\x07');
+      else process.stdout.write('\x1b]777;notify;Lemurix;Turn complete\x07');
+    } catch {
+      /* best effort */
+    }
+  }
+
   onAgentEvent(ev) {
+    // Streaming deltas rewrite the frame under any mouse selection, but the
+    // selection now tracks its anchor row (see _trackSelection) and copies
+    // from its press-time snapshot, so it survives the stream untouched.
     if (this.disposed) return;
     const st = this.state;
     switch (ev.type) {
@@ -2805,6 +5068,12 @@ export class TuiApp {
         it.status = ev.denied ? 'denied' : ev.isError ? 'error' : 'ok';
         it.content = ev.content || '';
         it.meta = ev.meta || {};
+        if (ev.name === 'todo' && Array.isArray(ev.meta?.todos)) {
+          const todosItem = { type: 'todos', todos: ev.meta.todos };
+          const tIdx = st.items.findIndex((i) => i.type === 'todos');
+          if (tIdx >= 0) st.items[tIdx] = todosItem;
+          else st.items.push(todosItem);
+        }
         it.durationMs = ev.durationMs || 0;
         it.endedAt = Date.now();
         this.requestRender();
@@ -2816,6 +5085,7 @@ export class TuiApp {
         break;
       }
       case 'done': {
+        this._maybeNotifyTurnComplete(st.runStartedAt);
         st.running = false;
         st.runAbort = null;
         st.currentStreamId = null;

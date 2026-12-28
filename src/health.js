@@ -6,8 +6,15 @@ import path from 'node:path';
 import { cacheDir, ensureDir } from './paths.js';
 import { truncate } from './util/misc.js';
 
-const HEALTH_VERSION = 2;
+const HEALTH_VERSION = 3;
 const MAX_TRACKED = 400;
+// Local providers: a 404 means "model not pulled / server still starting",
+// never "this model is broken for a day", so they get no model_not_found
+// cooldown (see recordModelFailure).
+const LOCAL_PROVIDER_IDS = new Set([
+  'ollama', 'lmstudio', 'llamacpp', 'localai', 'vllm', 'sglang', 'aphrodite',
+  'koboldcpp', 'textgen', 'gpt4all', 'jan', 'xinference', 'lmdeploy', 'litellm',
+]);
 
 // Only model-specific failures get a cooldown. Provider-wide problems (auth,
 // billing, outages) are not recorded as model health because switching models
@@ -41,6 +48,23 @@ function loadHealth() {
       for (const [spec, entry] of Object.entries(parsed.models)) {
         if (entry?.lastErrorCode === 'tools_unsupported') continue;
         migrated.models[spec] = entry;
+      }
+      saveHealth(migrated);
+      return migrated;
+    }
+    // v2 gave local models (Ollama etc.) a 24h cooldown on model_not_found.
+    // A local 404 usually means "not pulled yet" or a startup race, so it
+    // poisoned working setups for a day. Clear those cooldowns on upgrade;
+    // the failure history itself stays for display.
+    if (parsed && parsed.version === 2 && parsed.models && typeof parsed.models === 'object') {
+      const migrated = { version: HEALTH_VERSION, models: {} };
+      for (const [spec, entry] of Object.entries(parsed.models)) {
+        const providerId = String(spec).split('/')[0];
+        if (entry?.lastErrorCode === 'model_not_found' && LOCAL_PROVIDER_IDS.has(providerId)) {
+          migrated.models[spec] = { ...entry, cooldownUntil: 0 };
+        } else {
+          migrated.models[spec] = entry;
+        }
       }
       saveHealth(migrated);
       return migrated;
@@ -105,11 +129,15 @@ export function recordModelSuccess(spec, { latencyMs = null, now = Date.now(), c
  * Record a model-specific failure. Returns the cooldown in ms (or 0 when the
  * error does not warrant cooling down the model).
  */
-export function recordModelFailure(spec, err, { now = Date.now(), credentialId = null } = {}) {
+export function recordModelFailure(spec, err, { now = Date.now(), credentialId = null, local = false } = {}) {
   if (!spec || !err) return 0;
   const code = err.code || 'error';
   const base = HEALTH_COOLDOWNS[code];
   if (!base) return 0;
+  // Local 404s are transient (pull the model / server was starting): record
+  // the failure for display but never sideline the model for 24h.
+  const providerId = String(spec).split('/')[0];
+  if (code === 'model_not_found' && (local || LOCAL_PROVIDER_IDS.has(providerId))) return 0;
   const text = `${err.detail || ''} ${err.message || ''}`;
   const upstream = /rate[- ]?limited upstream|temporarily rate-limit/i.test(text);
   // OpenRouter upstream model 429s are per-model and often clear quickly.
@@ -209,6 +237,26 @@ export function healthSnapshot({ now = Date.now() } = {}) {
 /** Active cooldowns across all sessions (for the router's avoid map). */
 export function healthCooldowns({ now = Date.now() } = {}) {
   return healthSnapshot({ now }).cooldowns;
+}
+
+/** Clear active cooldowns for every model of one provider (keeps stats). */
+export function clearProviderCooldowns(providerId, { now = Date.now() } = {}) {
+  if (!providerId) return 0;
+  const health = loadHealth();
+  let cleared = 0;
+  for (const [spec, entry] of Object.entries(health.models)) {
+    if (String(spec).split('/')[0] !== providerId) continue;
+    const hadCooldown = (typeof entry.cooldownUntil === 'number' && entry.cooldownUntil > now)
+      || Object.values(entry.credentialCooldowns || {}).some((u) => typeof u === 'number' && u > now);
+    if (!hadCooldown) continue;
+    const next = { ...entry, cooldownUntil: 0 };
+    delete next.credentialCooldowns;
+    // The failure stays visible as degraded history; only the sideline ends.
+    health.models[spec] = next;
+    cleared++;
+  }
+  if (cleared) saveHealth(health);
+  return cleared;
 }
 
 /** Clear health info (all models, or one spec). */
