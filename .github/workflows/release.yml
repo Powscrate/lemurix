@@ -28,16 +28,14 @@ jobs:
             label: linux_arm64
             exe: lemurix
             node_arch: ''
-          - os: macos-14
+          - os: macos-26
             label: macos_arm64
             exe: lemurix
             node_arch: ''
-          - os: macos-14
+          - os: macos-26-intel
             label: macos_x64
             exe: lemurix
-            # Intel macs: build the x64 Node under Rosetta on the arm64 runner
-            # (GitHub is retiring Intel-only macOS runners).
-            node_arch: x64
+            node_arch: ''
           - os: windows-2022
             label: windows_x64
             exe: lemurix.exe
