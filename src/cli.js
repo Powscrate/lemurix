@@ -132,7 +132,7 @@ function helpText(ui) {
   row(`${BIN_NAME} logout <provider> [key]`, 'Remove one stored key, or all keys for the provider');
   row(`${BIN_NAME} config [list|get|set|path]`, 'View or change settings (e.g. mode, model, autoOrder)');
   row(`${BIN_NAME} sessions [list|show|rm]`, 'List, inspect or delete saved sessions');
-  row(`${BIN_NAME} doctor [--deep]`, 'Diagnose setup and keys; --deep sends a tiny live chat probe per provider');
+  row(`${BIN_NAME} doctor [--deep|--security]`, 'Diagnose setup and keys; --deep sends a tiny live chat probe per provider; --security audits env scrubbing, permissions and instruction trust');
   row(`${BIN_NAME} limits`, 'Show live OpenRouter usage and free daily request quota');
   row(`${BIN_NAME} resume [id]`, 'Open the TUI with a saved session (latest if no id)');
   row(`${BIN_NAME} help`, 'Show this help');

@@ -22,6 +22,8 @@ export const TUI_COMMANDS = [
   { name: 'limits', args: '', desc: 'Show live OpenRouter usage and free daily quota' },
   { name: 'status', args: '', desc: 'Show session, model, mode and usage' },
   { name: 'usage', args: '', desc: 'Token usage this session, broken down by model' },
+  { name: 'audit', args: '', desc: 'Show this session approval and tool-activity trail' },
+  { name: 'trust', args: '[approve|reject|reset]', desc: 'Approve, reject, or reset trust for repo instruction files' },
   { name: 'verbose', args: '', desc: 'Toggle expanded tool output' },
   { name: 'think', args: '', desc: 'Toggle expanded model reasoning' },
   { name: 'theme', args: '[name]', desc: 'Switch color theme: night | paper | ocean' },

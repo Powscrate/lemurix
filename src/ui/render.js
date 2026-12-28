@@ -3,6 +3,7 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { MODE_INFO } from '../permissions.js';
 import { displayPath, shortPath } from '../paths.js';
+import { redactSecrets } from '../util/redact.js';
 import { applyAnsiBg, padAnsi, sanitizeTerminal, stringWidth, stripAnsi, truncateAnsi, wrapAnsi } from '../util/ansi.js';
 import { formatDuration, formatTokens, parseModelSpec, relativeTime, truncate } from '../util/misc.js';
 import { THEME, MODE_COLORS, providerColor, modelBadge, getGlyphs } from './theme.js';
@@ -253,6 +254,7 @@ export function renderFooter(state, width, P, theme, glyphs, now = Date.now()) {
 function renderUserItem(item, W, P, theme, glyphs, state, sink) {
   const out = [];
   let text = sanitizeTerminal(item.text);
+  if (state.config?.ui?.redactOutput) text = redactSecrets(text);
   if (typeof text === 'string' && text.startsWith('/')) {
     // Hidden prompts (e.g. /init) look like user turns; keep them as typed.
   }
@@ -293,6 +295,7 @@ function renderAssistantItem(item, W, P, theme, glyphs, state, now, sink) {
   if (sink && copyable) sink.copy = { from: 0, to: 1 };
 
   const reasoning = sanitizeTerminal(item.reasoning || '');
+  const shownReasoning = state.config?.ui?.redactOutput ? redactSecrets(reasoning) : reasoning;
   if (reasoning) {
     // Per-item expansion: item.expanded (set by clicking THIS block) wins
     // over the global default, which Ctrl+T / /think flips for all blocks.
@@ -300,19 +303,19 @@ function renderAssistantItem(item, W, P, theme, glyphs, state, now, sink) {
     if (expanded) {
       const from = out.length;
       out.push(`  ${P.fg(theme.purple, glyphs.think)} ${P.fg(theme.purple, 'Reasoning', { bold: true })}${streaming ? '' : P.fg(theme.textFaint, ' · click to collapse')}`);
-      let lines = wrapAnsi(P.fg(theme.textDim, reasoning.trim()), Math.max(10, W - 6));
+      let lines = wrapAnsi(P.fg(theme.textDim, shownReasoning.trim()), Math.max(10, W - 6));
       const cap = streaming ? 10 : 28;
       if (lines.length > cap) lines = lines.slice(-cap);
       for (const l of lines) out.push(`  ${P.fg(theme.border, glyphs.v)} ${l}`);
       if (sink && !streaming) sink.reasoning = { from, to: out.length };
     } else if (streaming && !item.text) {
-      const tail = reasoning.trim().split('\n').slice(-2);
+      const tail = shownReasoning.trim().split('\n').slice(-2);
       for (const l of tail) out.push(`  ${P.fg(theme.textFaint, truncate(l.trim(), Math.max(10, W - 4)))}`);
     } else if (!streaming) {
       // Collapsed thinking indicator — clicking these two rows expands
       // only this block (see the span recorded for the TUI click routing).
       const from = out.length;
-      const lineCount = reasoning.trim().split('\n').length;
+      const lineCount = shownReasoning.trim().split('\n').length;
       out.push(`  ${P.fg(theme.purple, glyphs.think)} ${P.fg(theme.textFaint, 'Thought process')} ${P.fg(theme.textFaint, `· ${lineCount} line${lineCount === 1 ? '' : 's'}`)}`);
       out.push(`  ${P.fg(theme.textFaint, '· Click to expand ·')}`);
       if (sink) sink.reasoning = { from, to: out.length };
@@ -320,6 +323,7 @@ function renderAssistantItem(item, W, P, theme, glyphs, state, now, sink) {
   }
 
   let bodyText = sanitizeTerminal(item.text || '');
+  if (state.config?.ui?.redactOutput) bodyText = redactSecrets(bodyText);
   const showBody = bodyText.length > 0 || (streaming && !item.hasToolCalls) || (!streaming && !item.hasToolCalls && !item.error);
   if (showBody) {
     if (streaming) {
@@ -441,7 +445,8 @@ function renderToolItem(item, W, P, theme, glyphs, state, now, sink) {
   const toolContent = running
     ? ''
     : (meta0.kind === 'command' && item.liveOutput && !error && !denied ? item.liveOutput : sanitizeTerminal(item.content || ''));
-  const hasMore = toggleable && toolContent.trim().split('\n').length > 1;
+  const shownContent = state.config?.ui?.redactOutput ? redactSecrets(toolContent) : toolContent;
+  const hasMore = toggleable && shownContent.trim().split('\n').length > 1;
   const hint = hasMore && !verbose ? P.fg(theme.textFaint, ' · click to expand') : '';
   const room = Math.max(8, W - prefixW - statusW - 3 - stringWidth(hint));
   const sumText = summary ? truncate(summary, room) : '';
@@ -459,7 +464,7 @@ function renderToolItem(item, W, P, theme, glyphs, state, now, sink) {
 
   const expand = !running && (verbose || error || denied);
   if (expand) {
-    const content = toolContent;
+    const content = shownContent;
     let lines = content.split('\n').map((l) => l.replace(/\s+$/, ''));
     while (lines.length && lines[0] === '') lines.shift();
     while (lines.length && lines[lines.length - 1] === '') lines.pop();
@@ -1651,6 +1656,38 @@ function renderUsageOverlay(state, overlay, { width, height, P, theme, glyphs })
   return boxModal({ width: modalW, title: 'Session usage', rightText: right, lines: [...lines, '', hint], P, theme, glyphs, borderColor: theme.accent });
 }
 
+function renderAuditOverlay(state, overlay, { width, height, P, theme, glyphs }) {
+  const modalW = Math.max(48, Math.min(width - 4, 92));
+  const rows = overlay.rows || [];
+  const lines = [];
+  if (!rows.length) {
+    lines.push('  ' + P.fg(theme.text, 'No tool activity yet.', { bold: true }));
+    lines.push('  ' + P.fg(theme.textDim, 'Approvals, denied tools, blocked commands and outside-workspace writes appear here.'));
+  } else {
+    const visible = Math.max(3, height - 6);
+    const maxScroll = Math.max(0, rows.length - visible);
+    const scroll = Math.max(0, Math.min(overlay.scroll || 0, maxScroll));
+    const glyph = { denied: glyphs.cross, blocked: glyphs.cross, error: '!', outside: glyphs.brand, ran: glyphs.check };
+    const color = { denied: theme.red, blocked: theme.red, error: theme.yellow, outside: theme.yellow, ran: theme.textDim };
+    for (const r of rows.slice(scroll, scroll + visible)) {
+      const raw = state.config?.ui?.redactOutput ? redactSecrets(r.text) : r.text;
+      lines.push(`  ${P.fg(color[r.kind] || theme.textDim, glyph[r.kind] || glyphs.dot)} ${P.fg(theme.text, truncate(sanitizeTerminal(raw), modalW - 10))}`);
+    }
+    if (scroll + visible < rows.length) {
+      lines.push('  ' + P.fg(theme.textFaint, `… ${rows.length - scroll - visible} more below · PgDn`));
+    }
+  }
+  const counts = rows.reduce((m, r) => { m[r.kind] = (m[r.kind] || 0) + 1; return m; }, {});
+  const bits = [];
+  if (counts.denied) bits.push(`${counts.denied} denied`);
+  if (counts.blocked) bits.push(`${counts.blocked} blocked`);
+  if (counts.outside) bits.push(`${counts.outside} outside`);
+  if (counts.error) bits.push(`${counts.error} failed`);
+  const right = P.fg(theme.textFaint, bits.length ? bits.join(' · ') : `${rows.length} events`);
+  const hint = P.fg(theme.textFaint, 'PgUp/PgDn scroll · r refresh · Esc close');
+  return boxModal({ width: modalW, title: 'Session audit trail', rightText: right, lines: [...lines, '', hint], P, theme, glyphs, borderColor: theme.red });
+}
+
 function renderRewindOverlay(state, overlay, { width, height, P, theme, glyphs }) {
   const modalW = Math.max(48, Math.min(width - 4, 92));
   const innerW = modalW - 4;
@@ -2113,6 +2150,8 @@ export function renderOverlay(state, overlay, opts) {
       return renderThemeOverlay(state, overlay, opts);
     case 'usage':
       return renderUsageOverlay(state, overlay, opts);
+    case 'audit':
+      return renderAuditOverlay(state, overlay, opts);
     case 'sessions':
       return renderSessionsOverlay(state, overlay, opts);
     case 'diff':
