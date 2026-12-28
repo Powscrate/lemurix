@@ -10,7 +10,7 @@ import { SessionError } from './session.js';
 import { AuthError } from './auth.js';
 import { MODES } from './permissions.js';
 
-const SUBCOMMANDS = new Set(['run', 'chat', 'tui', 'resume', 'models', 'providers', 'login', 'logout', 'keys', 'config', 'sessions', 'doctor', 'limits', 'help', 'version']);
+const SUBCOMMANDS = new Set(['run', 'chat', 'tui', 'resume', 'models', 'providers', 'login', 'logout', 'keys', 'config', 'sessions', 'doctor', 'update', 'limits', 'help', 'version']);
 const VALUE_FLAGS = {
   model: 'model',
   mode: 'mode',
@@ -37,6 +37,7 @@ const BOOL_FLAGS = {
   verbose: 'verbose',
   quiet: 'quiet',
   refresh: 'refresh',
+  check: 'check',
   all: 'all',
   force: 'force',
   help: 'help',
@@ -132,7 +133,8 @@ function helpText(ui) {
   row(`${BIN_NAME} logout <provider> [key]`, 'Remove one stored key, or all keys for the provider');
   row(`${BIN_NAME} config [list|get|set|path]`, 'View or change settings (e.g. mode, model, autoOrder)');
   row(`${BIN_NAME} sessions [list|show|rm]`, 'List, inspect or delete saved sessions');
-  row(`${BIN_NAME} doctor [--deep|--security]`, 'Diagnose setup and keys; --deep sends a tiny live chat probe per provider; --security audits env scrubbing, permissions and instruction trust; also hints when a newer Lemurix is on npm');
+  row(`${BIN_NAME} doctor [--deep|--security]`, 'Diagnose setup and keys; --deep sends a tiny live chat probe per provider; --security audits env scrubbing, permissions and instruction trust; also hints when a newer Lemurix is available on GitHub');
+  row(`${BIN_NAME} update [--check]`, 'Update Lemurix to the latest GitHub release — downloads the new binary, verifies its SHA256, then swaps it in');
   row(`${BIN_NAME} limits`, 'Show live OpenRouter usage and free daily request quota');
   row(`${BIN_NAME} resume [id]`, 'Open the TUI with a saved session (latest if no id)');
   row(`${BIN_NAME} help`, 'Show this help');
@@ -226,6 +228,11 @@ async function dispatch(parsed, ui) {
     case 'doctor': {
       const { cmdDoctor } = await import('./commands/doctor.js');
       await cmdDoctor(parsed, ui);
+      return;
+    }
+    case 'update': {
+      const { cmdUpdate } = await import('./commands/update.js');
+      await cmdUpdate(parsed, ui);
       return;
     }
     case 'limits': {
