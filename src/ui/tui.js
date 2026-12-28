@@ -12,7 +12,9 @@ import { openRouterOAuth } from '../providers/oauth.js';
 import { formatOpenRouterLimits, openRouterLimitsWarning } from '../commands/limits.js';
 import { resolveCandidates } from '../providers/router.js';
 import { runAgent } from '../agent/loop.js';
-import { buildSystemPrompt, listInstructionFiles, readProjectInstructions, rememberNote } from '../agent/prompt.js';
+import { buildSystemPrompt, listInstructionFiles, readProjectInstructions, rememberNote, instructionFingerprint } from '../agent/prompt.js';
+
+export { instructionFingerprint };
 import { messagesTokens } from '../agent/context.js';
 import { getToolSchemas, executeTool } from '../tools/index.js';
 import { classifyCommand } from '../tools/shell.js';
@@ -229,25 +231,29 @@ export function buildPrimeContext(cwd = '.') {
   return parts.join('\n\n');
 }
 
-/**
- * Fingerprint of the repo instruction files that would shape the prompt
- * (LEMURIX.md / AGENTS.md / .lemurix/instructions.md). Used for the
- * workspace-trust notice: these files act like prompt text, so a new or
- * changed file deserves a one-time heads-up the first time it is seen.
- */
-export function instructionFingerprint(cwd) {
-  const files = listInstructionFiles(cwd).filter((f) => f.exists);
-  if (!files.length) return { fingerprint: null, files: [] };
-  let h = 5381;
-  const rels = [];
-  for (const f of files) {
-    rels.push(f.rel);
-    let text = '';
-    try { text = fs.readFileSync(path.join(cwd, f.rel), 'utf8'); } catch { continue; }
-    const joined = `${f.rel}\0${text.length}\0${text}`;
-    for (let i = 0; i < joined.length; i++) h = ((h << 5) + h + joined.charCodeAt(i)) >>> 0;
+/** Derive the audit trail (denied / blocked / outside / ran) from transcript tool items. */
+export function buildAuditReport({ items = [], cwd = '' } = {}) {
+  const rows = [];
+  const root = cwd ? path.resolve(cwd) : '';
+  const insideWorkspace = (p) => {
+    if (!p || !root) return true;
+    const abs = path.resolve(root, String(p));
+    return abs === root || abs.startsWith(root + path.sep);
+  };
+  for (const it of items) {
+    if (!it || it.type !== 'tool') continue;
+    const meta = it.meta || {};
+    const text = `${it.name || 'tool'}${it.summary ? ` — ${it.summary}` : ''}`;
+    const at = it.startedAt || it.at || 0;
+    const blob = `${it.summary || ''} ${it.content || ''}`;
+    if (it.status === 'denied') rows.push({ kind: 'denied', text, at });
+    else if (it.status === 'error' && /blocked|refused/i.test(blob)) rows.push({ kind: 'blocked', text, at });
+    else if (it.status === 'error') rows.push({ kind: 'error', text, at });
+    else if ((meta.kind === 'write' || meta.kind === 'edit') && meta.path && !insideWorkspace(meta.path)) {
+      rows.push({ kind: 'outside', text: `${text} (outside workspace)`, at });
+    } else rows.push({ kind: 'ran', text, at });
   }
-  return { fingerprint: h.toString(36), files: rels };
+  return rows;
 }
 
 export function buildUsageReport({ session = null, items = [] } = {}) {
@@ -538,24 +544,33 @@ export class TuiApp {
     this.session = session;
 
     const items = hydrateItems(session);
-    // Workspace trust: instruction files shape the agent's prompt like
-    // user text does, so warn once per unseen/changed fingerprint.
+    // Workspace trust (hard gate): instruction files shape the prompt like
+    // user text does, so an unseen/changed fingerprint is HELD BACK from
+    // the system prompt until the user approves it (/trust approve).
+    // Approving/rejecting records the fingerprint in config.ui, so later
+    // visits stay quiet; repos approved by an older soft-warn build have
+    // their fingerprint recorded already and are unaffected.
+    this._instructionsGated = false;
+    this._trustFingerprint = null;
     try {
       const trust = instructionFingerprint(cwd);
       if (trust.fingerprint) {
+        this._trustFingerprint = trust.fingerprint;
         const seen = this.config.ui?.instructionTrust || {};
-        if (seen[cwd] !== trust.fingerprint) {
+        const recorded = seen[cwd];
+        if (recorded !== trust.fingerprint) {
+          this._instructionsGated = true;
+          const blocked = recorded === `blocked:${trust.fingerprint}`;
           items.unshift({
             type: 'notice',
-            level: 'warn',
-            text: `Project instructions from ${trust.files.join(', ')} are included in the agent's guidance. They shape its behavior like a prompt — review them any time with /prime.`,
+            level: blocked ? 'info' : 'warn',
+            text: blocked
+              ? `Project instructions from ${trust.files.join(', ')} were rejected earlier and are held back from the agent's guidance. Run /trust approve to load them.`
+              : `Project instructions from ${trust.files.join(', ')} are being held back until you approve them — they shape the agent's behavior like a prompt. /trust approve to load them, /trust reject to keep them off.`,
           });
-          this.config.ui = this.config.ui || {};
-          this.config.ui.instructionTrust = { ...seen, [cwd]: trust.fingerprint };
-          saveConfig(this.config);
         }
       }
-    } catch { /* the trust notice is best-effort; never block startup on it */ }
+    } catch { /* the trust gate is best-effort; never block startup on it */ }
     const lastAssistant = [...session.messages].reverse().find((m) => m.role === 'assistant' && m.usage);
     const tokens = session.messages.length ? Math.max(lastAssistant?.usage?.totalTokens || 0, estimateTokens(session.messages)) : 0;
     const chips = buildChips(null, config);
@@ -1126,6 +1141,7 @@ export class TuiApp {
       if (ov.type === 'rewind') return this.handleRewindKey(key);
       if (ov.type === 'theme') return this.handleThemeKey(key);
       if (ov.type === 'usage') return this.handleUsageKey(key);
+      if (ov.type === 'audit') return this.handleAuditKey(key);
       if (ov.type === 'diff') return this.handleDiffKey(key);
       if (ov.type === 'context') return this.handleContextKey(key);
       if (ov.type === 'tasks') return this.handleTasksKey(key);
@@ -2364,6 +2380,12 @@ export class TuiApp {
       case 'usage':
         this.openUsageOverlay();
         break;
+      case 'audit':
+        this.openAuditOverlay();
+        break;
+      case 'trust':
+        this.handleTrustCommand(args);
+        break;
       case 'verbose':
         this.toggleVerboseAll();
         break;
@@ -3120,6 +3142,80 @@ export class TuiApp {
       report: buildUsageReport({ session: this.session, items: this.state.items }),
     };
     this.requestRender();
+  }
+
+  openAuditOverlay() {
+    const rows = buildAuditReport({ items: this.state.items, cwd: this.cwd });
+    // Start at the latest activity; the renderer clamps to the last page.
+    this.state.overlay = { type: 'audit', rows, scroll: rows.length };
+    this.requestRender();
+  }
+
+  handleAuditKey(key) {
+    const ov = this.state.overlay;
+    if (!ov || ov.type !== 'audit') return;
+    const k = key.name;
+    if (k === 'escape' || k === 'ctrl-c' || (k === 'text' && key.text.trim().toLowerCase() === 'q')) {
+      this.state.overlay = null;
+      this.requestRender();
+      return;
+    }
+    const maxScroll = Math.max(0, (ov.rows || []).length - 1);
+    if (k === 'up') ov.scroll = Math.max(0, (ov.scroll || 0) - 1);
+    else if (k === 'down') ov.scroll = Math.min(maxScroll, (ov.scroll || 0) + 1);
+    else if (k === 'pageup') ov.scroll = Math.max(0, (ov.scroll || 0) - 10);
+    else if (k === 'pagedown') ov.scroll = Math.min(maxScroll, (ov.scroll || 0) + 10);
+    else if (k === 'text' && key.text === 'r') {
+      ov.rows = buildAuditReport({ items: this.state.items, cwd: this.cwd });
+      this.toast('Audit trail refreshed', 'info', 1200);
+    } else return;
+    this.requestRender();
+  }
+
+  handleTrustCommand(args = '') {
+    const action = String(args || '').trim().toLowerCase().split(/\s+/)[0] || '';
+    const cwd = this.cwd;
+    const trust = instructionFingerprint(cwd);
+    if (!trust.fingerprint) {
+      this.toast('No project instruction files found (LEMURIX.md / AGENTS.md).', 'info', 2800);
+      return;
+    }
+    this.config.ui = this.config.ui || {};
+    const seen = this.config.ui.instructionTrust || (this.config.ui.instructionTrust = {});
+    const persist = () => { try { saveConfig(this.config); } catch { /* toast still confirms in-session */ } };
+    if (action === 'approve' || action === 'allow') {
+      seen[cwd] = trust.fingerprint;
+      this._instructionsGated = false;
+      this._trustFingerprint = trust.fingerprint;
+      persist();
+      this.toast(`Trusted ${trust.files.join(', ')} — instructions load from your next message.`, 'success', 3200);
+      return;
+    }
+    if (action === 'reject' || action === 'block') {
+      seen[cwd] = `blocked:${trust.fingerprint}`;
+      this._instructionsGated = true;
+      this._trustFingerprint = trust.fingerprint;
+      persist();
+      this.toast(`Rejected ${trust.files.join(', ')} — held back from the agent's guidance.`, 'warn', 3200);
+      return;
+    }
+    if (action === 'reset') {
+      delete seen[cwd];
+      this._instructionsGated = true;
+      this._trustFingerprint = trust.fingerprint;
+      persist();
+      this.toast('Trust record cleared — instructions are held back until approved.', 'info', 3200);
+      return;
+    }
+    const recorded = seen[cwd];
+    const stateLabel = recorded === trust.fingerprint
+      ? 'trusted'
+      : recorded === `blocked:${trust.fingerprint}` ? 'rejected (held back)' : 'not yet approved (held back)';
+    this.toast(
+      `Instructions from ${trust.files.join(', ')}: ${stateLabel}. /trust approve|reject|reset`,
+      recorded === trust.fingerprint ? 'success' : 'warn',
+      4400,
+    );
   }
 
   handleUsageKey(key) {
@@ -4534,6 +4630,7 @@ export class TuiApp {
         emit: (ev) => this.onAgentEvent(ev),
         signal: ac.signal,
         modelSpec: st.modelSpec,
+        includeInstructions: !this._instructionsGated,
         maxSteps: Number.isFinite(Number(this.flags.maxSteps)) && Number(this.flags.maxSteps) >= 1 ? Number(this.flags.maxSteps) : undefined,
         catalog: st.catalog || null,
       });

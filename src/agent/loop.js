@@ -127,6 +127,7 @@ async function runSubAgent({ prompt, maxSteps, onProgress, env }) {
     session: childSession,
     store: null,
     config: env.config,
+    includeInstructions: env.includeInstructions !== false,
     permissions: childPermissions,
     workspace: env.cwd,
     emit: (ev) => {
@@ -232,6 +233,7 @@ export async function runAgent({
   modelSpec = null,
   temperature,
   maxSteps,
+  includeInstructions = true,
   stream: _stream = true,
   allowedTools = null,
   _subagentDepth = 0,
@@ -325,7 +327,7 @@ export async function runAgent({
     else if (note.type === 'unknown_model') emit({ type: 'notice', level: 'warn', message: `Model "${note.model}" not found — using ${baseCandidates[0].spec} instead.` });
   }
 
-  let systemPrompt = buildSystemPrompt({ cwd, mode: permissions.mode, modelSpec: requestedSpec });
+  let systemPrompt = buildSystemPrompt({ cwd, mode: permissions.mode, modelSpec: requestedSpec, includeInstructions });
   if (session.summary) {
     systemPrompt += `\n\n# Earlier conversation summary\nThe conversation so far was compacted into this summary. Use it as context and continue seamlessly:\n\n${session.summary}`;
   }
@@ -586,7 +588,7 @@ export async function runAgent({
           onToolOutput: ({ stream, text }) => emit({ type: 'tool_output', id: tc.id, stream, text }),
           runSubagent: _subagentDepth === 0 ? ({ prompt, maxSteps: subMax, onProgress }) => runSubAgent({
             prompt, maxSteps: subMax, onProgress,
-            env: { cwd, config, signal, catalog: cat, requestedSpec, sessionId: session.id, extraRoots: permissions.extraRoots },
+            env: { cwd, config, signal, catalog: cat, requestedSpec, sessionId: session.id, extraRoots: permissions.extraRoots, includeInstructions },
           }) : undefined,
         });
       }

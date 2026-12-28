@@ -156,6 +156,8 @@ Bracketed paste is supported, including multi-line pastes into the composer. A r
 | `/compact` | Summarise the conversation with the current model, save the summary in the session and clear old messages to free context |
 | `/init` | Ask the agent to inspect the repo and create `LEMURIX.md` |
 | `/prime` | Load a repo snapshot (tree + instruction files) into context |
+| `/audit` | Review this session's approval and tool-activity trail |
+| `/trust [approve/reject/reset]` | Approve, reject, or reset trust for this repo's instruction files |
 | `/export [file]` | Save the conversation as Markdown (default `lemurix-<session-id>.md`) |
 | `/add-dir <path>` | Grant tools access to another folder for this session |
 | `/providers` | Provider status and setup hints |
@@ -190,13 +192,14 @@ Tool output and command results are capped before being sent back to the model. 
 ### Safety model
 
 - Catastrophic commands are **always blocked**, even in Auto or if the model asks twice: recursive deletes of `/`, `/home`, `/home/<user>`, `~`, `$HOME`, `/etc` and similar top-level paths; `mkfs`; `wipefs`; `dd`/`shred`/redirection to block devices; recursive `chmod`/`chown` on system paths; shutdown/reboot; fork bombs; writes (redirection or `tee`) into system directories (`/etc`, `/boot`, `/usr`, `/sys`, `/proc`) or credential/shell dotfiles (`~/.ssh`, `~/.aws`, `~/.bashrc`, …).
-- Risky commands ask in every mode: `sudo`/`doas`, `rm -r`, other `dd`/`shred`, `kill -9`/`pkill`/`killall`, `git push --force`, `git reset --hard`, `git clean -f`, `git checkout -- .` / `git restore .` (discards uncommitted work), `git push --delete`, writes into `/var`, `find -delete`, package publishes, `terraform destroy`, `kubectl delete`, Docker prune, `curl|wget … | sh`.
+- Risky commands ask in every mode: `sudo`/`doas`, `rm -r`, other `dd`/`shred`, `kill -9`/`pkill`/`killall`, `git push --force`, `git reset --hard`, `git clean -f`, `git checkout -- .` / `git restore .` (discards uncommitted work), `git push --delete`, writes into `/var`, `find -delete`, package publishes, `terraform destroy`, `kubectl delete`, Docker prune, `curl|wget … | sh`, uploading local files (`curl -d @file`, `-F file=@…`, paste/file hosts, `nc < file`).
 - Credential-like files (`.env*`, `id_rsa*`, `*.pem`, `*.key`, `.npmrc`, `.netrc`, `.ssh/`, `.aws/`, `.kube/config`, `.docker/config.json`, `service-account*.json`, `lemurix/auth.json`) always need approval before an agent reads them. `.env.example`-style templates are exempt. `grep`/`glob` skip these files during directory walks.
 - Path containment is checked on **canonical (symlink-resolved) paths**, including for files that do not exist yet, so a symlink cannot silently escape the workspace.
 - API keys are redacted from provider error messages. Terminal control sequences from model output, files, command output and session titles are stripped before rendering.
-- Shell commands run with a **scrubbed environment**: variables that look like credentials (`*_API_KEY`, `*_TOKEN`, `*SECRET*`, `*_KEY`, …) are removed before spawning, so `env` dumps and stray binaries cannot leak your provider keys to the model. Export a token inline in the command itself if a task truly needs one.
+- Shell commands run with a **scrubbed environment**: variables that look like credentials (`*_API_KEY`, `*_TOKEN`, `*SECRET*`, `*_KEY`, …) — and credential-bearing values like `DATABASE_URL`s with embedded passwords — are removed before spawning, so `env` dumps and stray binaries cannot leak your provider keys to the model. Export a token inline in the command itself if a task truly needs one.
 - Sessions are stored `0600`, and credential-shaped strings (API keys, tokens, JWTs, private-key blocks, `password=…`) are **redacted from the stored transcript and from `/export`** — your terminal still shows real output; only persisted copies are masked.
-- If a repo's instruction file (`AGENTS.md` / `LEMURIX.md`) appears or changes, Lemurix shows a **one-time notice** — those files act as prompt-shaping guidance. Review exactly what is loaded any time with `/prime`.
+- Unseen or changed instruction files (`AGENTS.md` / `LEMURIX.md`) are **held back from the agent's prompt** until you approve them (`/trust approve`; `/trust reject` keeps them off) — they act as prompt-shaping guidance, so approval is yours. Review what exists any time with `/prime`, and preview the whole posture with `lemurix doctor --security`.
+- Optional `ui.redactOutput: true` in config also masks secrets in the **live transcript** — handy for screen shares and recordings (off by default).
 - **Important:** permissions are an approval layer, not an OS sandbox. Approved tools run as your user (with provider credentials scrubbed from their environment). Use a container, VM or dedicated user for untrusted repositories.
 
 ## One-shot / print mode
@@ -230,7 +233,7 @@ lemurix -m mistral/mistral-small-latest "review my error handling"
 | `lemurix logout <provider> [key]` | Remove one stored key by id/label, or all stored keys for the provider |
 | `lemurix config [list\|get <key>\|set <key> <value>\|path]` | Inspect or change configuration (including `favorites`, e.g. `lemurix config set favorites "openrouter/z-ai/glm-5.3:free,groq/openai/gpt-oss-120b"`) |
 | `lemurix sessions [list\|show <id>\|rm <id>] [--here] [--json]` | Manage saved sessions |
-| `lemurix doctor [--deep] [--json]` | Check Node, folders, permissions, shell/git/PATH and every provider — validating **every** stored/environment key (masked labels only); `--deep` sends a tiny live chat probe per connected provider and updates the health cache |
+| `lemurix doctor [--deep\|--security] [--json]` | Check Node, folders, permissions, shell/git/PATH and every provider — validating **every** stored/environment key (masked labels only); `--deep` sends a tiny live chat probe per connected provider and updates the health cache; `--security` audits env scrubbing, credential URLs, session/config permissions and instruction-trust state |
 | `lemurix limits [--json]` | Live OpenRouter usage, spending limit and free daily request quota (`/api/v1/key`) — checked per stored key when several are saved |
 | `lemurix resume [id]` | Open the TUI with a session (latest in this folder if omitted) |
 | `lemurix help` / `lemurix --version` | Help / version |

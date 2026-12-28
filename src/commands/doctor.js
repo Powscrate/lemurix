@@ -3,7 +3,9 @@ import { spawnSync } from 'node:child_process';
 import { VERSION } from '../version.js';
 import { loadConfig } from '../config.js';
 import { authFilePermissions, getCredential, getCredentials, providerConfigured, recordCredentialFailure, recordCredentialSuccess } from '../auth.js';
-import { configDir, configFile, dataDir } from '../paths.js';
+import { configDir, configFile, dataDir, sessionsDir } from '../paths.js';
+import { scrubEnv, URL_WITH_PASSWORD_RE } from '../tools/shell.js';
+import { instructionFingerprint } from '../agent/prompt.js';
 import { getProviders } from '../providers/registry.js';
 import { validateCredential, streamChat } from '../providers/client.js';
 import { getCatalog } from '../providers/catalog.js';
@@ -14,9 +16,82 @@ import { wraps } from '../ui/log.js';
 
 const ICONS = { ok: '✓', warn: '!', fail: '✗', info: '○' };
 
-export async function runChecks({ deep = false } = {}) {
+
+function loadConfigQuiet() {
+  try { return loadConfig(); } catch { return null; }
+}
+
+function addSecurityChecks(add, { env, cwd, config }) {
+  const scrubbed = scrubEnv(env);
+  const removed = Object.keys(env || {}).filter((k) => !(k in scrubbed));
+  if (removed.length) {
+    add('Shell env scrubbing', 'ok', `${removed.length} credential-shaped variable${removed.length === 1 ? '' : 's'} hidden from agent commands: ${removed.slice(0, 6).join(', ')}${removed.length > 6 ? ` +${removed.length - 6} more` : ''}`, 'Names only — values are never shown. Inline a token in the command itself if a task needs one.');
+  } else {
+    add('Shell env scrubbing', 'ok', 'no credential-shaped variables found in this environment');
+  }
+  const urlNames = Object.keys(env || {}).filter((k) => URL_WITH_PASSWORD_RE.test(String(env[k] ?? '')));
+  if (urlNames.length) {
+    add('Credential URLs in env', 'warn', `${urlNames.slice(0, 6).join(', ')} embed${urlNames.length === 1 ? 's' : ''} a password — scrubbed from agent shell commands`, 'Rename or split the credential out if the agent needs unprivileged access.');
+  } else {
+    add('Credential URLs in env', 'ok', 'no credential-bearing URLs found');
+  }
+  try {
+    const dir = sessionsDir();
+    if (fs.existsSync(dir)) {
+      const st = fs.statSync(dir);
+      const mode = (st.mode & 0o777).toString(8).padStart(3, '0');
+      const secure = (st.mode & 0o077) === 0;
+      add('Session storage', secure ? 'ok' : 'warn', `${dir} (mode ${mode})`, secure ? '' : 'Sessions hold transcripts; chmod 700 the sessions directory.');
+    } else {
+      add('Session storage', 'info', 'no sessions directory yet (created on first session)');
+    }
+  } catch (err) {
+    add('Session storage', 'warn', `could not inspect ${sessionsDir()}: ${err.message}`);
+  }
+  try {
+    const file = configFile();
+    if (fs.existsSync(file)) {
+      const st = fs.statSync(file);
+      const mode = (st.mode & 0o777).toString(8).padStart(3, '0');
+      const secure = (st.mode & 0o077) === 0;
+      add('Config permissions', secure ? 'ok' : 'warn', `${file} (mode ${mode})`, secure ? '' : 'chmod 600 config.json if it ever holds secrets.');
+    }
+  } catch { /* best effort */ }
+  add('Transcript redaction', 'ok', 'credential-shaped strings are masked in saved sessions and /export output');
+  try {
+    const trust = instructionFingerprint(cwd);
+    if (!trust.fingerprint) {
+      add('Project instructions', 'info', 'no LEMURIX.md / AGENTS.md in this workspace');
+    } else {
+      const recorded = config?.ui?.instructionTrust?.[cwd];
+      if (recorded === trust.fingerprint) {
+        add('Project instructions', 'ok', `${trust.files.join(', ')} trusted (fingerprint ${trust.fingerprint})`);
+      } else if (recorded === `blocked:${trust.fingerprint}`) {
+        add('Project instructions', 'warn', `${trust.files.join(', ')} REJECTED — held back from the agent prompt`, 'Approve any time with /trust approve in the TUI.');
+      } else {
+        add('Project instructions', 'warn', `${trust.files.join(', ')} not yet approved — held back from the agent prompt`, 'Review with /prime; approve with /trust approve in the TUI.');
+      }
+    }
+  } catch (err) {
+    add('Project instructions', 'warn', `could not inspect instruction files: ${err.message}`);
+  }
+}
+
+/** Pure security-posture checks (also used by `lemurix doctor --security`). */
+export function buildSecurityChecks({ env = process.env, cwd = process.cwd(), config = null } = {}) {
+  const checks = [];
+  addSecurityChecks((name, status, detail, hint = '') => checks.push({ name, status, detail, hint, group: 'security' }), { env, cwd, config });
+  return checks;
+}
+
+export async function runChecks({ deep = false, securityOnly = false } = {}) {
   const checks = [];
   const add = (name, status, detail, hint = '', group = 'system') => checks.push({ name, status, detail, hint, group });
+
+  if (securityOnly) {
+    addSecurityChecks(add, { env: process.env, cwd: process.cwd(), config: loadConfigQuiet() });
+    return { checks, ok: !checks.some((c) => c.status === 'fail') };
+  }
 
   // Node version
   const major = Number(process.versions.node.split('.')[0]);
@@ -181,19 +256,21 @@ export function statusIcon(ui, status, P = ui.P) {
 export async function cmdDoctor(parsed, ui) {
   const { P } = ui;
   const deep = Boolean(parsed.flags.deep);
-  const { checks, ok } = await runChecks({ deep });
+  const securityOnly = Boolean(parsed.flags.security);
+  const { checks, ok } = await runChecks({ deep, securityOnly });
   if (parsed.flags.json) {
-    ui.out(JSON.stringify({ ok, deep, checks }, null, 2));
+    ui.out(JSON.stringify({ ok, deep, security: securityOnly, checks }, null, 2));
     if (!ok) process.exitCode = 1;
     return;
   }
   ui.out('');
-  ui.out('  ' + ui.gradient('Doctor', { span: 12 }) + P.fg(THEME.textFaint, `  ·  Lemurix v${VERSION} · Node ${process.versions.node} · ${process.platform}${deep ? ' · deep probes' : ''}`));
+  ui.out('  ' + ui.gradient('Doctor', { span: 12 }) + P.fg(THEME.textFaint, `  ·  Lemurix v${VERSION} · Node ${process.versions.node} · ${process.platform}${deep ? ' · deep probes' : ''}${securityOnly ? ' · security audit' : ''}`));
   ui.out('');
 
   const groups = [
     ['system', 'System'],
     ['providers', 'Providers'],
+    ['security', 'Security'],
   ];
   const width = Math.min(ui.width() - 6, 94);
   for (const [key, label] of groups) {

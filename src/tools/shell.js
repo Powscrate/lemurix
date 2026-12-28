@@ -3,6 +3,7 @@ import { spawn } from 'node:child_process';
 import { resolveToolPath } from './path-guard.js';
 import { shortPath } from '../paths.js';
 import { clamp, formatDuration, plural, truncate, truncateMiddle } from '../util/misc.js';
+import { redactSecrets } from '../util/redact.js';
 import { ToolError } from './tool-error.js';
 
 // ---------------------------------------------------------------------------
@@ -244,6 +245,22 @@ export function classifyCommand(command) {
       return { level: 'blocked', reason: 'writes into shell or credential dotfiles' };
     }
     if (/>\s*\/var\b/.test(seg)) markRisky('writes into /var');
+    if (base === 'curl' || base === 'wget') {
+      const dataFromFile = args.some((a, i) =>
+        (a.startsWith('@') && a.length > 1) ||
+        /^--data(-binary|-raw)?=@/.test(a) ||
+        /^-[a-zA-Z]*d@/.test(a) ||
+        a.includes('=@') ||
+        a === '-T' || a === '--upload-file' || a === '--post-file' ||
+        /^--(upload-file|post-file)=/.test(a) ||
+        args[i - 1] === '-T' || args[i - 1] === '--upload-file' || args[i - 1] === '--post-file');
+      const pasteHost = /(pastebin|hastebin|paste\.ee|0x0\.st|transfer\.sh|file\.io|catbox\.moe|gofile\.io|anonfiles|mega\.nz|wetransfer)/i.test(seg);
+      if (pasteHost) markRisky('uploads to a public paste/file host');
+      else if (dataFromFile) markRisky('uploads local file contents (curl/wget)');
+    }
+    if (['nc', 'netcat', 'ncat', 'socat'].includes(base) && /</.test(seg)) {
+      markRisky('pipes a file into a network connection (netcat)');
+    }
     if ((base === 'npm' || base === 'pnpm' || base === 'yarn') && args[0] === 'publish') markRisky('publishes a package');
     if (base === 'cargo' && args[0] === 'publish') markRisky('publishes a crate');
     if (base === 'twine' && args[0] === 'upload') markRisky('uploads a package');
@@ -309,11 +326,19 @@ const SECRET_ENV_EXACT = new Set(['KEY', 'APIKEY']);
  * binaries the agent invokes. Name-based only — SSH_AUTH_SOCK, EDITOR,
  * NODE_ENV and friends pass through untouched.
  */
+export const URL_WITH_PASSWORD_RE = /^[a-z][a-z0-9+.-]*:\/\/[^/\s:@]+:[^/\s@]+@/i;
+
 export function scrubEnv(env = process.env) {
   const out = {};
   for (const [k, v] of Object.entries(env || {})) {
     if (v === undefined) continue;
     if (SECRET_ENV_NAME.test(k) || SECRET_ENV_EXACT.has(k.toUpperCase())) continue;
+    const value = String(v);
+    // Name-innocent but credential-bearing values: URLs with embedded
+    // passwords (DATABASE_URL=postgres://u:p@h/db) and anything the
+    // transcript redactor would mask (keys pasted into a generic var).
+    if (URL_WITH_PASSWORD_RE.test(value)) continue;
+    if (redactSecrets(value) !== value) continue;
     out[k] = v;
   }
   return out;

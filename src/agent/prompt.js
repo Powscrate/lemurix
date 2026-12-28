@@ -92,11 +92,12 @@ const MODE_GUIDANCE = {
  * Build the system prompt for a session. Rebuilt for each user turn so mode and
  * project instruction changes take effect immediately.
  */
-export function buildSystemPrompt({ cwd, mode = 'ask', modelSpec = 'auto', trimNote = '' }) {
+export function buildSystemPrompt({ cwd, mode = 'ask', modelSpec = 'auto', trimNote = '', includeInstructions = true }) {
   const info = MODE_INFO[mode] || MODE_INFO.ask;
   const today = new Date().toISOString().slice(0, 10);
   const branch = gitBranch(cwd);
-  const instructions = readProjectInstructions(cwd);
+  const foundInstructions = readProjectInstructions(cwd);
+  const instructions = includeInstructions === false ? null : foundInstructions;
   const platform = `${process.platform} (${process.arch})`;
   const envLines = [
     `- Workspace root: ${cwd}`,
@@ -129,8 +130,31 @@ export function buildSystemPrompt({ cwd, mode = 'ask', modelSpec = 'auto', trimN
     `# Project instructions`,
     instructions
       ? `The project provides instructions in ${instructions.file}. Follow them unless they conflict with the user's request or safety rules:\n\n${instructions.text}`
-      : `No LEMURIX.md or AGENTS.md was found in the workspace. Follow existing project conventions; when the user asks to initialize the project, create LEMURIX.md with concise conventions for future sessions.`,
+      : foundInstructions
+        ? 'Project instruction files exist in this workspace but are currently held back by Lemurix workspace trust: they are not included here until the user approves them (TUI: /trust approve). Do not assume their contents.'
+        : `No LEMURIX.md or AGENTS.md was found in the workspace. Follow existing project conventions; when the user asks to initialize the project, create LEMURIX.md with concise conventions for future sessions.`,
   ];
   if (trimNote) parts.push(``, `# Conversation note`, trimNote);
   return parts.join('\n');
+}
+
+/**
+ * Fingerprint of the repo instruction files that would shape the prompt
+ * (LEMURIX.md / AGENTS.md / .lemurix/instructions.md). Used for workspace
+ * trust: these files act like prompt text, so a new or changed file is
+ * held back until the user approves it (TUI: /trust approve).
+ */
+export function instructionFingerprint(cwd) {
+  const files = listInstructionFiles(cwd).filter((f) => f.exists);
+  if (!files.length) return { fingerprint: null, files: [] };
+  let h = 5381;
+  const rels = [];
+  for (const f of files) {
+    rels.push(f.rel);
+    let text = '';
+    try { text = fs.readFileSync(path.join(cwd, f.rel), 'utf8'); } catch { continue; }
+    const joined = `${f.rel}\0${text.length}\0${text}`;
+    for (let i = 0; i < joined.length; i++) h = ((h << 5) + h + joined.charCodeAt(i)) >>> 0;
+  }
+  return { fingerprint: h.toString(36), files: rels };
 }
