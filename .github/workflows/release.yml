@@ -4,10 +4,18 @@ name: Release
 # version in package.json — the build job fails otherwise.
 # Builds native SEA binaries for Linux/macOS/Windows, generates
 # SHA256SUMS, and attaches everything to a GitHub Release.
+# Can also be re-run manually (Actions tab → Run workflow → tag) to rebuild
+# and replace the assets of an existing release.
 on:
   push:
     tags:
       - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to (re)build, e.g. v0.4.0'
+        required: true
+        type: string
 
 permissions:
   contents: write
@@ -16,6 +24,9 @@ jobs:
   build:
     name: Build ${{ matrix.label }}
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    env:
+      RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.tag || github.ref_name }}
     strategy:
       fail-fast: false
       matrix:
@@ -28,7 +39,7 @@ jobs:
             label: linux_arm64
             exe: lemurix
             node_arch: ''
-          - os: macos-26
+          - os: macos-15
             label: macos_arm64
             exe: lemurix
             node_arch: ''
@@ -42,6 +53,8 @@ jobs:
             node_arch: ''
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.RELEASE_TAG }}
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -50,7 +63,7 @@ jobs:
       - name: Verify tag matches package.json version
         shell: bash
         run: |
-          TAG="${GITHUB_REF_NAME#v}"
+          TAG="${RELEASE_TAG#v}"
           PKG="$(node -p "require('./package.json').version")"
           if [ "$TAG" != "$PKG" ]; then
             echo "::error::Tag v$TAG does not match package.json version $PKG. Bump the version, then re-tag."
@@ -61,12 +74,12 @@ jobs:
       - name: Build SEA binary
         shell: bash
         env:
-          LEMURIX_RELEASE_VERSION: ${{ github.ref_name }}
+          LEMURIX_RELEASE_VERSION: ${{ env.RELEASE_TAG }}
         run: npm run build:binary
       - name: Smoke test binary
         shell: bash
         run: |
-          "./dist/${{ matrix.exe }}" --version | grep -F "${GITHUB_REF_NAME#v}"
+          "./dist/${{ matrix.exe }}" --version | grep -F "${RELEASE_TAG#v}"
           "./dist/${{ matrix.exe }}" help >/dev/null
       - name: Stage asset
         shell: bash
@@ -74,7 +87,7 @@ jobs:
           mkdir -p stage
           EXT=""
           if [ "${{ matrix.exe }}" = "lemurix.exe" ]; then EXT=".exe"; fi
-          cp "dist/${{ matrix.exe }}" "stage/lemurix_${GITHUB_REF_NAME}_${{ matrix.label }}${EXT}"
+          cp "dist/${{ matrix.exe }}" "stage/lemurix_${RELEASE_TAG}_${{ matrix.label }}${EXT}"
           ls -la stage
       - uses: actions/upload-artifact@v4
         with:
@@ -86,9 +99,14 @@ jobs:
     name: Publish GitHub Release
     needs: build
     if: always()
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.tag || github.ref_name }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.RELEASE_TAG }}
       - uses: actions/download-artifact@v4
         with:
           path: assets
@@ -96,8 +114,8 @@ jobs:
       - name: Source archive + checksums
         shell: bash
         run: |
-          git archive --format=tar.gz --prefix="lemurix-${GITHUB_REF_NAME#v}/" \
-            -o "assets/lemurix_${GITHUB_REF_NAME}_source.tar.gz" HEAD
+          git archive --format=tar.gz --prefix="lemurix-${RELEASE_TAG#v}/" \
+            -o "assets/lemurix_${RELEASE_TAG}_source.tar.gz" HEAD
           cd assets
           : > SHA256SUMS
           for f in lemurix_*; do sha256sum "$f" >> SHA256SUMS; done
@@ -107,9 +125,8 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          TAG="${GITHUB_REF_NAME}"
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" assets/* --clobber
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" assets/* --clobber
           else
-            gh release create "$TAG" assets/* --title "Lemurix $TAG" --generate-notes
+            gh release create "$RELEASE_TAG" assets/* --title "Lemurix $RELEASE_TAG" --generate-notes
           fi
