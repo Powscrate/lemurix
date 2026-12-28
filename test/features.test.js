@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
+import http from 'node:http';
 import { fileURLToPath } from 'node:url';
 
 import { startMock, sendJson, sendSSE, textAnswer } from './helpers/mock-server.js';
@@ -16,7 +17,7 @@ import { fetchOpenRouterKeyInfo, streamChat } from '../src/providers/client.js';
 import { runChecks } from '../src/commands/doctor.js';
 import { migrateLegacyDirs, configDir, dataDir, cacheDir, configFile } from '../src/paths.js';
 import { applyTodoAction, formatTodos, todoTool } from '../src/tools/todo.js';
-import { htmlToText, parseDuckDuckGoLite, webFetch } from '../src/tools/web.js';
+import { htmlToText, parseDuckDuckGoLite, webFetch, webSearch } from '../src/tools/web.js';
 import { runHooks } from '../src/agent/hooks.js';
 import { McpManager, mcpToolName, formatMcpResult } from '../src/mcp/client.js';
 import { PermissionManager } from '../src/permissions.js';
@@ -843,6 +844,60 @@ test('usage: cost estimates come from catalog pricing only when known', () => {
   const without = buildUsageReport({ session });
   assert.equal(without.hasKnownCost, false);
   assert.equal(without.estimatedCost, 0);
+});
+
+
+test('web_fetch: live local server — HTML stripped, redirects followed, binary refused', async () => {
+  const server = http.createServer((req, res) => {
+    if (req.url === '/page') { res.writeHead(200, { 'Content-Type': 'text/html' }).end('<html><body><script>evil()</script><p>Local body text.</p></body></html>'); }
+    else if (req.url === '/bin') { res.writeHead(200, { 'Content-Type': 'application/octet-stream' }).end(Buffer.from([0, 1, 2])); }
+    else if (req.url === '/redir') { res.writeHead(302, { Location: '/page' }).end(); }
+    else res.writeHead(404).end('nope');
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  try {
+    const page = await webFetch({ url: `${base}/page` });
+    assert.match(page.output, /Local body text\./);
+    assert.ok(!page.output.includes('evil()'));
+    assert.equal(page.meta.status, 200);
+    const redir = await webFetch({ url: `${base}/redir` });
+    assert.match(redir.output, /Local body text\./);
+    assert.ok(redir.meta.url.endsWith('/page'), 'final URL after redirect');
+    await assert.rejects(() => webFetch({ url: `${base}/bin` }), /non-text/);
+  } finally {
+    server.closeAllConnections?.();
+    await new Promise((r) => server.close(r));
+  }
+});
+
+test('web_search: DuckDuckGo and Brave backends against a stubbed fetch', async () => {
+  const realFetch = globalThis.fetch;
+  let seen = null;
+  globalThis.fetch = async (url, opts = {}) => {
+    seen = { url: String(url), headers: opts.headers || {} };
+    if (seen.url.includes('brave')) {
+      return new Response(JSON.stringify({ web: { results: [{ title: 'Brave Hit', url: 'https://example.com/a', description: 'A brave snippet' }] } }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }
+    return new Response('<td><a class="result-link" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.org%2Fx">DDG Hit</a></td><td class="result-snippet">DDG snippet</td>', { status: 200, headers: { 'Content-Type': 'text/html' } });
+  };
+  try {
+    const ddg = await webSearch({ query: 'lemurix' });
+    assert.match(ddg.output, /DDG Hit/);
+    assert.match(ddg.output, /https:\/\/example\.org\/x/);
+    assert.match(ddg.output, /DDG snippet/);
+    assert.ok(!seen.headers['X-Subscription-Token'], 'no Brave key configured');
+
+    const brave = await webSearch({ query: 'lemurix' }, { config: { web: { braveApiKey: 'test-key-123' } } });
+    assert.match(brave.output, /Brave Hit/);
+    assert.match(brave.output, /A brave snippet/);
+    assert.equal(seen.headers['X-Subscription-Token'], 'test-key-123');
+    assert.match(seen.url, /api\.search\.brave\.com/);
+
+    await assert.rejects(() => webSearch({ query: '   ' }), /query/);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
 });
 
 
