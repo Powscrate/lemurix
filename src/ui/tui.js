@@ -229,6 +229,27 @@ export function buildPrimeContext(cwd = '.') {
   return parts.join('\n\n');
 }
 
+/**
+ * Fingerprint of the repo instruction files that would shape the prompt
+ * (LEMURIX.md / AGENTS.md / .lemurix/instructions.md). Used for the
+ * workspace-trust notice: these files act like prompt text, so a new or
+ * changed file deserves a one-time heads-up the first time it is seen.
+ */
+export function instructionFingerprint(cwd) {
+  const files = listInstructionFiles(cwd).filter((f) => f.exists);
+  if (!files.length) return { fingerprint: null, files: [] };
+  let h = 5381;
+  const rels = [];
+  for (const f of files) {
+    rels.push(f.rel);
+    let text = '';
+    try { text = fs.readFileSync(path.join(cwd, f.rel), 'utf8'); } catch { continue; }
+    const joined = `${f.rel}\0${text.length}\0${text}`;
+    for (let i = 0; i < joined.length; i++) h = ((h << 5) + h + joined.charCodeAt(i)) >>> 0;
+  }
+  return { fingerprint: h.toString(36), files: rels };
+}
+
 export function buildUsageReport({ session = null, items = [] } = {}) {
   const messages = Array.isArray(session?.messages) ? session.messages : [];
   const usage = session?.usage || {};
@@ -517,6 +538,24 @@ export class TuiApp {
     this.session = session;
 
     const items = hydrateItems(session);
+    // Workspace trust: instruction files shape the agent's prompt like
+    // user text does, so warn once per unseen/changed fingerprint.
+    try {
+      const trust = instructionFingerprint(cwd);
+      if (trust.fingerprint) {
+        const seen = this.config.ui?.instructionTrust || {};
+        if (seen[cwd] !== trust.fingerprint) {
+          items.unshift({
+            type: 'notice',
+            level: 'warn',
+            text: `Project instructions from ${trust.files.join(', ')} are included in the agent's guidance. They shape its behavior like a prompt — review them any time with /prime.`,
+          });
+          this.config.ui = this.config.ui || {};
+          this.config.ui.instructionTrust = { ...seen, [cwd]: trust.fingerprint };
+          saveConfig(this.config);
+        }
+      }
+    } catch { /* the trust notice is best-effort; never block startup on it */ }
     const lastAssistant = [...session.messages].reverse().find((m) => m.role === 'assistant' && m.usage);
     const tokens = session.messages.length ? Math.max(lastAssistant?.usage?.totalTokens || 0, estimateTokens(session.messages)) : 0;
     const chips = buildChips(null, config);

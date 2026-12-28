@@ -15,8 +15,11 @@ import {
 } from '../src/ui/render.js';
 import { createPainter, stringWidth, stripAnsi } from '../src/util/ansi.js';
 import { THEME, getGlyphs } from '../src/ui/theme.js';
-import { TuiApp, detectGitBranch, resolveEditorCommand, runEditorOnFile, readEditedPrompt, getWorkingTreeDiff, buildContextReport, buildPrimeContext, summarizeToolChanges, formatChangeSummary } from '../src/ui/tui.js';
+import { TuiApp, detectGitBranch, resolveEditorCommand, runEditorOnFile, readEditedPrompt, getWorkingTreeDiff, buildContextReport, buildPrimeContext, summarizeToolChanges, formatChangeSummary, instructionFingerprint } from '../src/ui/tui.js';
 import { parseArgv } from '../src/cli.js';
+import { classifyCommand, scrubEnv } from '../src/tools/shell.js';
+import { SessionStore, newSession, sessionToMarkdown } from '../src/session.js';
+import { redactSecrets } from '../src/util/redact.js';
 
 const delay = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -2839,4 +2842,80 @@ test('prime: /prime sends the snapshot as a turn (displayed as /prime)', async (
   assert.ok(captured.prompt.includes('## Tree'));
   assert.ok(captured.prompt.includes('Ship small diffs.'));
   restore();
+});
+
+// ---------------------------------------------------------------------------
+// Security: redaction / env scrub / command tiers / instruction trust
+// ---------------------------------------------------------------------------
+
+test('security: redactSecrets masks credential shapes, leaves prose alone', () => {
+  assert.ok(!redactSecrets('key is sk-abcdefghijklmnopqrstuvwxyz0123456789 ok').includes('sk-abc'));
+  assert.ok(!redactSecrets('ghp_abcdefghijklmnopqrstuvwxyz0123456789').includes('ghp_'));
+  assert.ok(!redactSecrets('AKIAIOSFODNN7EXAMPLE').includes('AKIA'));
+  assert.ok(!redactSecrets('Authorization: Bearer abcdef0123456789').includes('abcdef0123456789'));
+  assert.ok(!redactSecrets('password=hunter2hunter2').includes('hunter2'));
+  assert.ok(!redactSecrets('jwt eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3').includes('eyJ'));
+  assert.ok(!redactSecrets('-----BEGIN PRIVATE KEY-----\nMIIabc\n-----END PRIVATE KEY-----').includes('BEGIN'));
+  const prose = 'the token bucket algorithm bounds password resets per user';
+  assert.equal(redactSecrets(prose), prose);
+});
+
+test('security: saved sessions and exports never persist raw secrets', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lemurix-sec-'));
+  const store = new SessionStore(dir);
+  const session = newSession({ cwd: dir, model: 'mock/m', mode: 'auto' });
+  session.messages.push({ role: 'tool', name: 'run_command', content: 'printed sk-abcdefghijklmnopqrstuvwxyz0123456789 while testing' });
+  store.save(session);
+  const raw = fs.readFileSync(store._file(session.id), 'utf8');
+  assert.ok(!raw.includes('sk-abcdefghijklmnopqrstuvwxyz'), 'secret must not reach disk');
+  assert.ok(raw.includes('[REDACTED]'));
+  assert.ok(!sessionToMarkdown(session).includes('sk-abcdefghijklmnopqrstuvwxyz'), 'export must be masked too');
+  assert.ok(session.messages[0].content.includes('sk-abc'), 'in-memory session keeps the original for the live conversation');
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('security: scrubEnv drops credential vars, keeps the working environment', () => {
+  const out = scrubEnv({
+    PATH: '/usr/bin', EDITOR: 'vim', NODE_ENV: 'test', SSH_AUTH_SOCK: '/tmp/agent.sock',
+    GROQ_API_KEY: 'gsk_x', GITHUB_TOKEN: 'ghp_x', AWS_SECRET_ACCESS_KEY: 'aws', CLIENT_SECRET: 'cs',
+    ENCRYPTION_KEY: 'ek', MY_PASSWORD: 'pw', HF_TOKEN: 'hf',
+  });
+  for (const k of ['GROQ_API_KEY', 'GITHUB_TOKEN', 'AWS_SECRET_ACCESS_KEY', 'CLIENT_SECRET', 'ENCRYPTION_KEY', 'MY_PASSWORD', 'HF_TOKEN']) {
+    assert.ok(!(k in out), `${k} should be scrubbed`);
+  }
+  assert.equal(out.PATH, '/usr/bin');
+  assert.equal(out.SSH_AUTH_SOCK, '/tmp/agent.sock');
+  assert.equal(out.NODE_ENV, 'test');
+});
+
+test('security: classifyCommand catches worktree discards and system writes', () => {
+  assert.equal(classifyCommand('git checkout -- .').level, 'risky');
+  assert.equal(classifyCommand('git restore .').level, 'risky');
+  assert.equal(classifyCommand('git checkout main').level, 'normal');
+  assert.equal(classifyCommand('git push origin --delete old-branch').level, 'risky');
+  assert.equal(classifyCommand('echo x > /etc/cron.d/evil').level, 'blocked');
+  assert.equal(classifyCommand('echo x > ~/.ssh/authorized_keys').level, 'blocked');
+  assert.equal(classifyCommand('echo x >> ~/.bashrc').level, 'blocked');
+  assert.equal(classifyCommand('npm test').level, 'normal');
+});
+
+test('security: changed project instructions warn exactly once per fingerprint', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lemurix-trust-'));
+  fs.writeFileSync(path.join(dir, 'AGENTS.md'), 'Always run the tests.');
+  const { app, restore } = isolatedTui({ cwd: dir });
+  const notice = app.state.items.find((i) => i.type === 'notice' && String(i.text).includes('Project instructions'));
+  assert.ok(notice, 'first sight of repo instructions should warn');
+  assert.ok(notice.text.includes('AGENTS.md'));
+  const fp1 = instructionFingerprint(dir);
+  assert.ok(fp1.fingerprint);
+  assert.equal(instructionFingerprint(dir).fingerprint, fp1.fingerprint, 'fingerprint is stable');
+  // A second launch with the same config (fingerprint already recorded) stays quiet.
+  const app2 = new TuiApp({ parsed: { flags: {}, positionals: [] }, ui: {}, config: app.config, cwd: dir });
+  app2.disposed = true;
+  assert.ok(!app2.state.items.some((i) => String(i.text || '').includes('Project instructions')), 'known instructions must not re-warn');
+  // Changed content produces a new fingerprint (and would re-warn).
+  fs.writeFileSync(path.join(dir, 'AGENTS.md'), 'Always run the tests. Also delete nothing.');
+  assert.notEqual(instructionFingerprint(dir).fingerprint, fp1.fingerprint);
+  restore();
+  fs.rmSync(dir, { recursive: true, force: true });
 });

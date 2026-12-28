@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { ensureDir, sessionsDir } from './paths.js';
 import { generateId, truncate } from './util/misc.js';
+import { redactDeep, redactSecrets } from './util/redact.js';
 
 export class SessionError extends Error {
   constructor(message) {
@@ -62,7 +63,10 @@ export class SessionStore {
     session.updatedAt = Date.now();
     const file = this._file(session.id);
     const tmp = path.join(this.dir, `.${session.id}.${process.pid}.tmp`);
-    fs.writeFileSync(tmp, JSON.stringify(session, null, 2) + '\n', { mode: 0o600 });
+    // Persist a redacted copy: tool output and pasted text often contain
+    // live credentials. The in-memory session keeps the originals for the
+    // ongoing conversation; disk (and any backup of it) gets masks.
+    fs.writeFileSync(tmp, JSON.stringify(redactDeep(session), null, 2) + '\n', { mode: 0o600 });
     fs.renameSync(tmp, file);
     try {
       fs.chmodSync(file, 0o600);
@@ -212,5 +216,5 @@ export function sessionToMarkdown(session, { cwd = null } = {}) {
       lines.push(`### Tool result: ${m.name || 'tool'}`, '', '```text', truncate(text, 4000), '```', '');
     }
   }
-  return lines.join('\n');
+  return redactSecrets(lines.join('\n'));
 }
