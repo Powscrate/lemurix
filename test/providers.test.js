@@ -5,7 +5,8 @@ import os from 'node:os';
 import path from 'node:path';
 
 import { startMock, sendJson, sendSSE, textChunk, finishChunk, sampleUsage, textAnswer, toolCallAnswer } from './helpers/mock-server.js';
-import { getProviders, getProvider, BUILTIN_PROVIDERS, isToolCapableModelId, modelSupportsTools } from '../src/providers/registry.js';
+import { getProviders, getProvider, BUILTIN_PROVIDERS, isToolCapableModelId, modelSupportsTools, PROVIDER_ORDER,
+} from '../src/providers/registry.js';
 import { fetchOpenRouterFreeModels as fetchOR, fetchFreeToolModels, fetchOvhFreeToolModels, modelsForProvider, getCatalog } from '../src/providers/catalog.js';
 import { streamChat, listModels, validateCredential } from '../src/providers/client.js';
 import { ProviderError, errorFromResponse } from '../src/providers/errors.js';
@@ -532,7 +533,7 @@ test('health: v1 migration clears stale tools_unsupported entries without touchi
       }),
     );
     const snap = healthSnapshot();
-    assert.equal(JSON.parse(fs.readFileSync(healthFile(), 'utf8')).version, 2);
+    assert.equal(JSON.parse(fs.readFileSync(healthFile(), 'utf8')).version, 3);
     assert.equal(snap.statuses['gemini/models/gemini-2.5-flash'], undefined);
     assert.equal(snap.statuses['groq/allam-2-7b'], undefined);
     assert.equal(snap.statuses['groq/openai/gpt-oss-120b']?.status, 'limited');
@@ -565,7 +566,7 @@ test('config: autoOrder migration inserts new free providers without losing user
     const cfg = loadConfig();
     assert.equal(cfg.fallback, false);
     assert.deepEqual(cfg.favorites, ['gemini/models/gemini-2.5-flash']);
-    assert.deepEqual(cfg.autoOrder, ['openrouter', 'kilo', 'vaaya', 'zai', 'ovh', 'groq']);
+    assert.deepEqual(cfg.autoOrder, ['openrouter', 'kilo', 'vaaya', 'requesty', 'aihubmix', 'puter', 'llm7', 'zai', 'opencode-zen', 'ovh', 'novita', 'modelscope', 'tokenhub', 'volcengine', 'bytez', 'gonka', 'ai302', 'ollama-cloud', 'groq']);
   } finally {
     if (prev === undefined) delete process.env.LEMURIX_CONFIG_DIR;
     else process.env.LEMURIX_CONFIG_DIR = prev;
@@ -612,4 +613,130 @@ test('catalog: free dynamic catalogs keep only tool-capable free models', async 
   } finally {
     globalThis.fetch = originalFetch;
   }
+});
+
+test('registry: full free-provider roster (cloud free tiers, credits, paid, and local servers)', () => {
+  const ids = BUILTIN_PROVIDERS.map((p) => p.id);
+  assert.equal(new Set(ids).size, ids.length, 'provider ids are unique');
+  assert.deepEqual([...PROVIDER_ORDER].sort(), [...ids].sort(), 'PROVIDER_ORDER covers every built-in exactly once');
+  for (const id of [
+    'requesty', 'opencode-zen', 'novita', 'modelscope', 'chatanywhere', 'pollinations',
+    'siliconflow', 'deepinfra', 'fireworks', 'scaleway', 'vercel', 'huggingface',
+    'qwen', 'mimo', 'stepfun', 'hyperbolic', 'upstage', 'deepseek', 'moonshot', 'minimax',
+    'llamacpp', 'localai', 'vllm', 'sglang', 'aphrodite', 'koboldcpp', 'textgen',
+    'gpt4all', 'jan', 'xinference', 'lmdeploy', 'litellm',
+    'puter', 'llm7', 'aihubmix', 'tokenhub', 'volcengine', 'bytez', 'gonka', 'ai302', 'ollama-cloud',
+  ]) {
+    assert.ok(ids.includes(id), `missing provider ${id}`);
+  }
+  // Free honesty: genuinely-free providers mark models free, credit/paid
+  // providers never do (otherwise they pollute the picker free sections).
+  assert.ok(getProvider('requesty', {}).staticModels.every((m) => m.free === true));
+  assert.ok(getProvider('opencode-zen', {}).staticModels.every((m) => m.free === true));
+  assert.ok(getProvider('modelscope', {}).staticModels.every((m) => m.free === true));
+  assert.ok(getProvider('deepseek', {}).staticModels.every((m) => m.free === false));
+  assert.ok(getProvider('moonshot', {}).staticModels.every((m) => m.free === false));
+  assert.ok(getProvider('fireworks', {}).staticModels.every((m) => m.free === false));
+  // 2026 additions: genuinely-free lanes mark models free; credit/trial
+  // grants never do (their static lists may be empty when live-only).
+  assert.ok(getProvider('aihubmix', {}).staticModels.every((m) => m.free === true));
+  assert.ok(getProvider('puter', {}).staticModels.every((m) => m.free === true));
+  assert.ok(getProvider('llm7', {}).staticModels.every((m) => m.free === true));
+  assert.equal(getProvider('llm7', {}).requiresKey, false, 'LLM7 anonymous lane needs no key');
+  for (const id of ['volcengine', 'bytez', 'gonka', 'ai302', 'ollama-cloud']) {
+    assert.ok(getProvider(id, {}).staticModels.every((m) => m.free === false), `${id} credit models must not claim free`);
+  }
+  assert.equal(getProvider('ollama-cloud', {}).tier, 'credits', 'Ollama Cloud free tier ended — never label it free');
+  assert.equal(getProvider('pollinations', {}).requiresKey, false, 'Pollinations keyless lane needs no key');
+  assert.equal(getProvider('ollama', {}).native, 'ollama', 'Ollama uses the native transport');
+  assert.ok(getProvider('llamacpp', {}).startHint?.includes('8080'));
+  assert.equal(ids.length, 56);
+});
+
+test('health: local model_not_found never cools down, cloud models still do', async () => {
+  const { recordModelFailure } = await import('../src/health.js');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lemurix-health-local-'));
+  const prev = process.env.LEMURIX_CACHE_DIR;
+  process.env.LEMURIX_CACHE_DIR = dir;
+  try {
+    const err = { code: 'model_not_found', message: 'model not found' };
+    assert.equal(recordModelFailure('ollama/qwen3-coder:30b', err, { local: true }), 0);
+    assert.equal(recordModelFailure('llamacpp/some-model', err, {}), 0, 'local provider ids are recognised without the flag');
+    assert.ok(recordModelFailure('groq/some-retired-model', err, {}) > 0, 'cloud model_not_found keeps its cooldown');
+  } finally {
+    if (prev === undefined) delete process.env.LEMURIX_CACHE_DIR;
+    else process.env.LEMURIX_CACHE_DIR = prev;
+  }
+});
+
+test('health: v2 migration clears poisoned local model_not_found cooldowns only', async () => {
+  const { healthSnapshot, healthFile } = await import('../src/health.js');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lemurix-health-mig-'));
+  const prev = process.env.LEMURIX_CACHE_DIR;
+  process.env.LEMURIX_CACHE_DIR = dir;
+  try {
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(healthFile(), JSON.stringify({
+      version: 2,
+      models: {
+        'ollama/qwen3-coder:30b': { lastErrorCode: 'model_not_found', cooldownUntil: Date.now() + 3600_000, failCount: 3 },
+        'groq/openai/gpt-oss-120b': { lastErrorCode: 'rate_limited', cooldownUntil: Date.now() + 3600_000, failCount: 1 },
+      },
+    }));
+    const snap = healthSnapshot();
+    assert.equal(snap.cooldowns['ollama/qwen3-coder:30b'], undefined, 'poisoned Ollama cooldown cleared');
+    assert.ok(snap.cooldowns['groq/openai/gpt-oss-120b'] > Date.now(), 'cloud cooldown preserved');
+    assert.equal(JSON.parse(fs.readFileSync(healthFile(), 'utf8')).version, 3);
+  } finally {
+    if (prev === undefined) delete process.env.LEMURIX_CACHE_DIR;
+    else process.env.LEMURIX_CACHE_DIR = prev;
+  }
+});
+
+test('health: clearProviderCooldowns clears only that provider and keeps history', async () => {
+  const { recordModelFailure, recordModelSuccess, clearProviderCooldowns, healthSnapshot } = await import('../src/health.js');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lemurix-health-clear-'));
+  const prev = process.env.LEMURIX_CACHE_DIR;
+  process.env.LEMURIX_CACHE_DIR = dir;
+  try {
+    const now = Date.now();
+    recordModelSuccess('groq/llama-3.3-70b', { now: now - 1000 });
+    recordModelFailure('groq/llama-3.3-70b', { code: 'rate_limited', message: '429' }, { now });
+    recordModelFailure('groq/retired-x', { code: 'model_not_found', message: 'gone' }, { now });
+    recordModelFailure('gemini/gemini-2.5-flash', { code: 'rate_limited', message: '429' }, { now });
+    assert.equal(clearProviderCooldowns('groq', { now }), 2, 'both groq cooldowns cleared');
+    const snap = healthSnapshot({ now });
+    assert.equal(snap.cooldowns['groq/llama-3.3-70b'], undefined);
+    assert.equal(snap.cooldowns['groq/retired-x'], undefined);
+    assert.ok(snap.cooldowns['gemini/gemini-2.5-flash'] > now, 'other provider untouched');
+    assert.equal(snap.models['groq/llama-3.3-70b'].failCount, 1, 'failure history kept (now degraded, not sidelined)');
+    assert.equal(clearProviderCooldowns('groq', { now }), 0, 'second clear is a no-op');
+    assert.equal(clearProviderCooldowns('nope-provider', { now }), 0);
+  } finally {
+    if (prev === undefined) delete process.env.LEMURIX_CACHE_DIR;
+    else process.env.LEMURIX_CACHE_DIR = prev;
+  }
+});
+
+test('vision: modelSupportsVision honors explicit flags and known vision families', async () => {
+  const { modelSupportsVision } = await import('../src/providers/registry.js');
+  assert.equal(modelSupportsVision(null, { id: 'gemini-2.5-flash' }), true);
+  assert.equal(modelSupportsVision(null, { id: 'models/gemini-2.5-flash' }), true);
+  assert.equal(modelSupportsVision(null, { id: 'gpt-5-mini' }), true);
+  assert.equal(modelSupportsVision(null, { id: 'gpt-4o-mini' }), true);
+  assert.equal(modelSupportsVision(null, { id: 'claude-sonnet-4-5' }), true);
+  assert.equal(modelSupportsVision(null, { id: 'qwen2.5-vl-32b-instruct' }), true);
+  assert.equal(modelSupportsVision(null, { id: 'zai-org/GLM-4.6V' }), true);
+  assert.equal(modelSupportsVision(null, { id: 'llama3.2-vision:11b' }), true);
+  assert.equal(modelSupportsVision(null, { id: 'deepseek-v4-pro' }), false);
+  assert.equal(modelSupportsVision(null, { id: 'gpt-oss-120b' }), false);
+  assert.equal(modelSupportsVision(null, { id: 'text-embedding-3-small' }), false);
+  assert.equal(modelSupportsVision(null, { id: 'gemini-2.5-flash-tts' }), false, 'audio/TTS variants are not vision chat models');
+  assert.equal(modelSupportsVision(null, { id: 'some-unknown-model', vision: true }), true);
+  assert.equal(modelSupportsVision(null, { id: 'gemini-2.5-flash', vision: false }), false);
+  assert.equal(modelSupportsVision(null, null), false);
+  // AiHubMix free vision models carry the explicit flag in static metadata.
+  const aihub = getProvider('aihubmix', {});
+  assert.equal(aihub.staticModels.find((m) => m.id === 'coding-glm-5.3-flash-free').vision, true);
+  assert.equal(modelSupportsVision(aihub, aihub.staticModels.find((m) => m.id === 'coding-glm-5.3-flash-free')), true);
 });

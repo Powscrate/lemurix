@@ -337,21 +337,28 @@ export async function cmdRun(parsed, ui) {
   };
 
   // @file mentions attach workspace files to the prompt (same rules as the TUI).
+  let promptImages = null;
   if (prompt.includes('@')) {
     const expanded = expandFileMentions(prompt, { cwd, roots: permissions.roots() });
-    if (expanded.attached.length || expanded.skipped.length) {
+    if (expanded.attached.length || expanded.skipped.length || expanded.images?.length) {
       prompt = expanded.text;
+      if (expanded.images?.length) promptImages = expanded.images;
       if (!jsonMode) {
         if (expanded.attached.length) errLine(E.fg(theme.textFaint, `  Attached ${expanded.attached.length} file${expanded.attached.length === 1 ? '' : 's'}: ${expanded.attached.map((a) => a.path).join(', ')}`));
+        if (expanded.images?.length) errLine(E.fg(theme.textFaint, `  Attached ${expanded.images.length} image${expanded.images.length === 1 ? '' : 's'}: ${expanded.images.map((a) => a.path).join(', ')} (vision model required)`));
         for (const skipped of expanded.skipped) errLine(E.fg(theme.yellow, `  @${skipped.path} not attached (${skipped.reason})`));
       }
     }
   }
 
+  const { McpManager } = await import('../mcp/client.js');
+  const mcp = McpManager.fromConfig(config);
+  if (mcp.configuredCount) await mcp.connectAll().catch(() => {});
   let res;
   try {
     res = await runAgent({
       prompt,
+      images: promptImages,
       session,
       store,
       config,
@@ -362,8 +369,10 @@ export async function cmdRun(parsed, ui) {
       modelSpec,
       maxSteps,
       temperature,
+      mcp: mcp.configuredCount ? mcp : null,
     });
   } finally {
+    try { await mcp.dispose(); } catch { /* ignore */ }
     spinner.stop();
     process.removeListener('SIGINT', onSigint);
   }

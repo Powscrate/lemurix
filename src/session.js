@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { ensureDir, sessionsDir } from './paths.js';
 import { generateId, truncate } from './util/misc.js';
+import { redactDeep, redactSecrets } from './util/redact.js';
 
 export class SessionError extends Error {
   constructor(message) {
@@ -62,7 +63,10 @@ export class SessionStore {
     session.updatedAt = Date.now();
     const file = this._file(session.id);
     const tmp = path.join(this.dir, `.${session.id}.${process.pid}.tmp`);
-    fs.writeFileSync(tmp, JSON.stringify(session, null, 2) + '\n', { mode: 0o600 });
+    // Persist a redacted copy: tool output and pasted text often contain
+    // live credentials. The in-memory session keeps the originals for the
+    // ongoing conversation; disk (and any backup of it) gets masks.
+    fs.writeFileSync(tmp, JSON.stringify(redactDeep(session), null, 2) + '\n', { mode: 0o600 });
     fs.renameSync(tmp, file);
     try {
       fs.chmodSync(file, 0o600);
@@ -151,6 +155,16 @@ export class SessionStore {
     return this.list({ cwd, limit: 1 })[0] || null;
   }
 
+  /** Rename a session (by full id or unique prefix). Returns the saved session. */
+  rename(idOrPrefix, title) {
+    const clean = String(title || '').replace(/\s+/g, ' ').trim();
+    if (!clean) throw new SessionError('Session title cannot be empty.');
+    const session = this.load(idOrPrefix);
+    session.title = truncate(clean, 120);
+    this.save(session);
+    return session;
+  }
+
   delete(idOrPrefix) {
     const prefix = safeId(idOrPrefix);
     if (fs.existsSync(this._file(prefix))) {
@@ -176,6 +190,10 @@ export function sessionToMarkdown(session, { cwd = null } = {}) {
   for (const m of session.messages || []) {
     if (m.role === 'user') {
       lines.push('## User', '', String(m.content || ''), '');
+      if (Array.isArray(m.images) && m.images.length) {
+        for (const img of m.images) lines.push(`- Image: ${img.path || 'attached image'} (${img.mediaType || 'image/png'})`);
+        lines.push('');
+      }
     } else if (m.role === 'assistant') {
       lines.push('## Lemurix', '', String(m.content || '').trim() || '_(no text)_', '');
       if (Array.isArray(m.tool_calls) && m.tool_calls.length) {
@@ -198,5 +216,5 @@ export function sessionToMarkdown(session, { cwd = null } = {}) {
       lines.push(`### Tool result: ${m.name || 'tool'}`, '', '```text', truncate(text, 4000), '```', '');
     }
   }
-  return lines.join('\n');
+  return redactSecrets(lines.join('\n'));
 }

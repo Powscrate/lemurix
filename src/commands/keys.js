@@ -9,7 +9,11 @@ import {
 import { getProviders } from '../providers/registry.js';
 import { maskKey } from '../util/misc.js';
 import { THEME } from '../ui/theme.js';
-import { CliError, findProvider, readStdin } from './util.js';
+import { CliError, findProvider, promptLine, promptSecret, readStdin } from './util.js';
+
+function accountIdFromEnv(provider) {
+  return (process.env[provider.accountIdEnv || ''] || '').trim();
+}
 
 function providerFor(parsed, providers) {
   const requested = parsed.positionals[0];
@@ -95,8 +99,22 @@ export async function cmdKeys(parsed, ui) {
   if (action === 'add') {
     let key = typeof parsed.flags.key === 'string' ? parsed.flags.key.trim() : '';
     if (!key && !process.stdin.isTTY) key = (await readStdin()).split(/\r?\n/).map((line) => line.trim()).filter(Boolean)[0] || '';
-    if (!key) throw new CliError('Pass --key <key> or pipe a key on stdin.');
-    const accountId = typeof parsed.flags.accountId === 'string' ? parsed.flags.accountId.trim() : '';
+    if (!key && process.stdin.isTTY) {
+      // Interactive terminal: prompt for the key (hidden input) instead of
+      // forcing the user to put the secret in shell history via --key.
+      const { P } = ui;
+      if (provider.keysUrl) ui.out('  ' + P.fg(THEME.textFaint, 'Get a key: ') + P.fg(THEME.blue, provider.keysUrl));
+      key = await promptSecret(P.fg(THEME.accent, `${ui.glyphs.pointer} `) + P.fg(THEME.text, `Paste your ${provider.name} API key`) + P.fg(THEME.textFaint, ' (input hidden): '));
+      if (!key && provider.needsAccountId) {
+        key = await promptLine(P.fg(THEME.accent, `${ui.glyphs.pointer} `) + P.fg(THEME.textDim, 'API key (account-only providers may leave this blank): '));
+      }
+    }
+    if (!key && !provider.needsAccountId) throw new CliError('Pass --key <key>, pipe a key on stdin, or run in a terminal to paste one.');
+    let accountId = typeof parsed.flags.accountId === 'string' ? parsed.flags.accountId.trim() : accountIdFromEnv(provider);
+    if (provider.needsAccountId && !accountId && process.stdin.isTTY) {
+      const { P } = ui;
+      accountId = await promptLine(P.fg(THEME.accent, `${ui.glyphs.pointer} `) + P.fg(THEME.textDim, 'Account ID: '));
+    }
     const entry = addStoredCredential(provider.id, {
       key,
       ...(accountId ? { accountId } : {}),

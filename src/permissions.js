@@ -113,6 +113,28 @@ export class PermissionManager {
     const mode = this.mode;
     const blocked = (message) => ({ decision: 'deny', message });
 
+    // ---- Web reads, bookkeeping, and MCP tools ---------------------------
+    // Web search/fetch are read-only network calls; todo is internal
+    // session bookkeeping. Neither needs approval in any mode.
+    if (name === 'web_search' || name === 'web_fetch' || name === 'todo') {
+      return { decision: 'allow' };
+    }
+    // MCP tools execute inside external servers Lemurix cannot inspect —
+    // always ask (Plan: never), with per-tool session approval.
+    if (typeof name === 'string' && name.startsWith('mcp__')) {
+      if (mode === 'plan') return blocked('Plan mode is read-only, so MCP tools are disabled.');
+      const key = `mcp:${name}`;
+      if (this.sessionAllowed.has(key)) return { decision: 'allow' };
+      return this._approval({
+        kind: 'command',
+        tool: name,
+        args,
+        key,
+        reason: 'This MCP tool runs in an external server outside Lemurix control.',
+        sessionLabel: 'Allow this MCP tool for this session',
+      });
+    }
+
     // ---- Read-only tools -------------------------------------------------
     if (READ_TOOLS.has(name)) {
       const target = this.resolve(args.path ?? '.');
@@ -184,8 +206,23 @@ export class PermissionManager {
       });
     }
 
+    // ---- Delegation & background-task control -----------------------------
+    // Subagents are strictly read-only (the child loop cannot write), so the
+    // task tool needs no approval in any mode. background_status is a pure
+    // read of agent-owned state; background_kill only stops processes the
+    // agent itself started, so it is allowed outside Plan mode.
+    if (name === 'task' || name === 'background_status') {
+      return { decision: 'allow' };
+    }
+    if (name === 'background_kill') {
+      if (mode === 'plan') {
+        return blocked('Plan mode is read-only, so background tasks are disabled. Stop a task from the TUI /tasks overlay instead.');
+      }
+      return { decision: 'allow' };
+    }
+
     // ---- Shell -----------------------------------------------------------
-    if (name === 'run_command') {
+    if (name === 'run_command' || name === 'run_background') {
       const command = String(args.command ?? '');
       const risk = classifyCommand(command);
       if (risk.level === 'blocked') {
@@ -242,7 +279,7 @@ export class PermissionManager {
       this.addRoot(req.sessionRoot);
       if (WRITE_TOOLS.has(req.tool)) this.sessionAllowed.add(`outside-root-write:${req.sessionRoot}`);
       if (READ_TOOLS.has(req.tool)) this.sessionAllowed.add(`outside-root-read:${req.sessionRoot}`);
-      if (req.tool === 'run_command') this.sessionAllowed.add(`outside-root-cwd:${req.sessionRoot}`);
+      if (req.tool === 'run_command' || req.tool === 'run_background') this.sessionAllowed.add(`outside-root-cwd:${req.sessionRoot}`);
       // The new root covers the path; the exact key is retained as well.
     }
     if (req.key) this.sessionAllowed.add(req.key);

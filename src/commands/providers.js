@@ -72,7 +72,7 @@ export async function cmdProviders(parsed, ui) {
   }
 
   ui.out('');
-  ui.out('  ' + ui.gradient('Providers', { span: 14 }) + P.fg(THEME.textFaint, '  ·  all speak one OpenAI-compatible protocol; auto mode fails over between them'));
+  ui.out('  ' + ui.gradient('Providers', { span: 14 }) + P.fg(THEME.textFaint, '  ·  one router, automatic failover between them'));
   ui.out('');
 
   const width = Math.min(ui.width() - 6, 96);
@@ -95,7 +95,7 @@ export async function cmdProviders(parsed, ui) {
       const src = r.res.source === 'live' ? 'live' : r.res.source === 'cache' ? 'cached' : r.res.source === 'static' ? 'curated' : r.res.source;
       status = P.fg(THEME.green, `ready`) + P.fg(THEME.textDim, ` · ${r.sourceLabel} · ${count} model${count === 1 ? '' : 's'} (${src})`);
     } else if (r.state === 'offline') {
-      status = P.fg(THEME.textDim, 'not running') + P.fg(THEME.textFaint, p.id === 'ollama' ? ' · start with: ollama serve' : ' · start the local server in LM Studio');
+      status = P.fg(THEME.textDim, 'not running') + P.fg(THEME.textFaint, p.startHint ? ` · ${p.startHint}` : ' · start the local server');
     } else {
       const need = p.needsAccountId ? `${p.envKeys?.[0] || 'API key'} + ${p.accountIdEnv || 'Account ID'}` : (p.envKeys && p.envKeys[0]) || 'API key';
       status = P.fg(THEME.textDim, 'not connected') + P.fg(THEME.textFaint, ` · uses ${need}`);

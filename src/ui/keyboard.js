@@ -39,6 +39,9 @@ const CSI_KEYS = new Map(
     '\x1b\n': 'newline',
     '\x1bOP': 'f1',
     '\x1b[11~': 'f1',
+    '\x1bOQ': 'f2',
+    '\x1b[12~': 'f2',
+    '\x1br': 'alt-r',
     '\x1bm': 'alt-m',
     '\x1bs': 'alt-s',
     '\x1bl': 'alt-l',
@@ -77,11 +80,16 @@ const CONTROL_KEYS = new Map([
   ['\x14', 'ctrl-t'],
   ['\x0f', 'ctrl-o'],
   ['\x07', 'ctrl-g'],
+  ['\x18', 'ctrl-x'],
+  ['\x16', 'ctrl-v'],
   ['\x1a', 'ctrl-z'],
 ]);
 
 export class KeyStream {
   constructor({ onKey, escDelayMs = 35 } = {}) {
+    // Last SGR left-button press, used to synthesize a click when the
+    // matching release lands on the same cell.
+    this._sgrPress = null;
     this.onKey = onKey;
     this.escDelayMs = escDelayMs;
     this.buf = '';
@@ -187,13 +195,38 @@ export class KeyStream {
           this._scheduleEscape();
           return;
         }
-        // SGR mouse report: ESC [ < b ; x ; y M/m — only the wheel is used.
+        // SGR mouse report: ESC [ < b ; x ; y M/m — wheel + left-button
+        // press/drag/release for transcript text selection (coords 0-based).
         const mouse = /^\x1b\[<(\d+);(\d+);(\d+)([Mm])/.exec(this.buf);
         if (mouse) {
           this.buf = this.buf.slice(mouse[0].length);
           const button = Number(mouse[1]);
-          if (mouse[4] === 'M' && button === 64) this._emit({ name: 'wheel-up' });
-          else if (mouse[4] === 'M' && button === 65) this._emit({ name: 'wheel-down' });
+          const mx = Math.max(0, Number(mouse[2]) - 1);
+          const my = Math.max(0, Number(mouse[3]) - 1);
+          // Button byte: low 2 bits = button (0 left, 1 middle, 2 right),
+          // 32 = motion, 64 = wheel; 4/8/16 are shift/meta/ctrl modifiers.
+          // Wheel reports must be decoded by the wheel bit alone: a
+          // modified wheel tick (e.g. shift+wheel = 68) or a wheel
+          // release must never masquerade as a left press/release.
+          if (button & 64) {
+            if (mouse[4] === 'M') this._emit({ name: (button & 3) === 1 ? 'wheel-down' : 'wheel-up' });
+          } else if ((button & 3) === 0) {
+            if (mouse[4] === 'm') {
+              this._emit({ name: 'mouse-up', x: mx, y: my });
+              // Press+release on the same cell = a true click (SGR terminals
+              // never send one natively), so click-to-toggle works here too.
+              if (this._sgrPress && this._sgrPress.x === mx && this._sgrPress.y === my) {
+                this._emit({ name: 'mouse-click', x: mx, y: my });
+              }
+              this._sgrPress = null;
+            } else if (button & 32) {
+              this._emit({ name: 'mouse-drag', x: mx, y: my });
+              if (this._sgrPress && (this._sgrPress.x !== mx || this._sgrPress.y !== my)) this._sgrPress = null;
+            } else {
+              this._emit({ name: 'mouse-down', x: mx, y: my });
+              this._sgrPress = { x: mx, y: my };
+            }
+          }
           continue;
         }
         // Legacy X10 mouse report: ESC [ M + 3 bytes (some terminals still send
@@ -204,7 +237,7 @@ export class KeyStream {
           this.buf = this.buf.slice(6);
           if (button === 64) this._emit({ name: 'wheel-up' });
           else if (button === 65) this._emit({ name: 'wheel-down' });
-          else if (button === 1) this._emit({ name: 'mouse-click' }); // Left click
+          else if (button === 0) this._emit({ name: 'mouse-click' }); // Left click (X10 code 0)
           continue;
         }
         // Other CSI / SS3 sequence: consume through its final byte.

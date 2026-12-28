@@ -1,4 +1,5 @@
 import { resolveCandidates, candidateCredentialLabel } from '../providers/router.js';
+import { modelSupportsVision } from '../providers/registry.js';
 import { recordCredentialFailure, recordCredentialSuccess } from '../auth.js';
 import { getCatalog } from '../providers/catalog.js';
 import { streamChat } from '../providers/client.js';
@@ -6,6 +7,9 @@ import { ProviderError, isAbort } from '../providers/errors.js';
 import { buildSystemPrompt } from './prompt.js';
 import { toApiMessages, trimMessages } from './context.js';
 import { getToolSchemas, executeTool, summarizeToolCall, TOOLS } from '../tools/index.js';
+import { runHooks } from './hooks.js';
+import { drainCompletedNotifications } from '../tools/background.js';
+import { PermissionManager } from '../permissions.js';
 import { makeTitle, emptyUsage } from '../session.js';
 import { recordModelSuccess, recordModelFailure, healthCooldowns } from '../health.js';
 import { estimateTokens, sleep, truncate } from '../util/misc.js';
@@ -85,6 +89,70 @@ function describeUnavailable(notes) {
   return 'No AI provider is configured yet. Connect a free provider with `lemurix login openrouter`, `lemurix login groq` or `lemurix login gemini` (or start Ollama locally) and try again.';
 }
 
+const SUBAGENT_TOOLS = ['read_file', 'list_dir', 'glob', 'grep'];
+
+/**
+ * Run a read-only exploration subagent in a throwaway session and return its
+ * final written answer. Defined as a hoisted function declaration that closes
+ * over nothing; runAgent passes everything it needs via `env`.
+ */
+async function runSubAgent({ prompt, maxSteps, onProgress, env }) {
+  const childSession = {
+    version: 1,
+    id: `${env.sessionId}:sub`,
+    title: 'Subagent exploration',
+    createdAt: Date.now(),
+    updatedAt: Date.now(),
+    cwd: env.cwd,
+    model: env.requestedSpec,
+    mode: 'plan',
+    messages: [],
+    usage: emptyUsage(),
+    modelCooldowns: {},
+  };
+  const childPermissions = new PermissionManager({
+    cwd: env.cwd,
+    mode: 'plan',
+    extraRoots: env.extraRoots || [],
+  });
+  let toolCalls = 0;
+  const childPrompt = [
+    'You are a focused exploration subagent. Investigate the workspace and answer the brief below with concrete evidence (file paths, symbols, line references). You are strictly read-only: use read_file, list_dir, glob and grep only.',
+    '',
+    `Brief: ${prompt}`,
+    '',
+    'Return a concise summary that another agent can act on without re-reading everything. Do not ask questions.',
+  ].join('\n');
+  const res = await runAgent({
+    prompt: childPrompt,
+    session: childSession,
+    store: null,
+    config: env.config,
+    includeInstructions: env.includeInstructions !== false,
+    permissions: childPermissions,
+    workspace: env.cwd,
+    emit: (ev) => {
+      if (ev.type === 'tool_start') {
+        toolCalls += 1;
+        onProgress?.(`  · ${ev.summary || ev.name}\n`);
+      } else if (ev.type === 'error') {
+        onProgress?.(`  · subagent error: ${ev.message}\n`);
+      }
+    },
+    signal: env.signal,
+    modelSpec: env.requestedSpec,
+    maxSteps,
+    catalog: env.catalog,
+    refreshCatalog: false,
+    allowedTools: SUBAGENT_TOOLS,
+    _subagentDepth: 1,
+  });
+  const lastAssistant = [...childSession.messages].reverse().find((m) => m?.role === 'assistant');
+  const answer = typeof lastAssistant?.content === 'string' ? lastAssistant.content.trim() : '';
+  const stepsNote = `(${toolCalls} subagent tool call${toolCalls === 1 ? '' : 's'}${res.finishReason !== 'complete' ? `, ended: ${res.finishReason}` : ''})`;
+  return [`Subagent summary ${stepsNote}:`, answer || '(subagent produced no text answer — see progress above)'].join('\n');
+}
+
 function moveFirst(list, spec, credentialId = null) {
   let idx = list.findIndex((c) => c.spec === spec && (!credentialId || c.credential?.credentialId === credentialId));
   if (idx < 0 && credentialId) idx = list.findIndex((c) => c.spec === spec);
@@ -105,6 +173,9 @@ const COOLDOWN_MS = {
 function recordCooldown(session, candidate, err) {
   const ms = COOLDOWN_MS[err?.code];
   if (!ms || !candidate?.spec) return;
+  // Local 404 = "not pulled yet" / server starting. Cooling the model down
+  // for 24h made Ollama appear broken until the next day; never do that.
+  if (err.code === 'model_not_found' && (candidate.provider?.local || candidate.provider?.tier === 'local')) return;
   const now = Date.now();
   if (!session.modelCooldowns || typeof session.modelCooldowns !== 'object') session.modelCooldowns = {};
   for (const [spec, until] of Object.entries(session.modelCooldowns)) {
@@ -150,6 +221,7 @@ function pickOrderedCandidates(baseCandidates, activeSpec, session, activeCreden
 export async function runAgent({
   prompt = null,
   displayText = null,
+  images = null,
   session,
   store = null,
   config,
@@ -162,7 +234,11 @@ export async function runAgent({
   modelSpec = null,
   temperature,
   maxSteps,
+  includeInstructions = true,
+  mcp = null,
   stream: _stream = true,
+  allowedTools = null,
+  _subagentDepth = 0,
 }) {
   const cwd = workspace || session.cwd || process.cwd();
   const requestedSpec = modelSpec || config.model || 'auto';
@@ -172,6 +248,9 @@ export async function runAgent({
   if (typeof prompt === 'string' && prompt.length) {
     if (!session.title || session.title === 'New session') session.title = makeTitle(prompt);
     const userMsg = { role: 'user', content: prompt, at: Date.now() };
+    if (Array.isArray(images) && images.length) {
+      userMsg.images = images.filter((i) => i?.data).map((i) => ({ path: i.path || '', mediaType: i.mediaType || 'image/png', data: i.data }));
+    }
     // Hidden prompts (e.g. /init) keep a short display label for transcript replay/retry.
     if (displayText && displayText !== prompt) userMsg.displayText = displayText;
     session.messages.push(userMsg);
@@ -220,11 +299,26 @@ export async function runAgent({
     return finish('error', { error: message });
   }
 
-  const baseCandidates = resolved.candidates;
+  let baseCandidates = resolved.candidates;
   if (!baseCandidates.length) {
     const message = describeUnavailable(resolved.notes);
     emit({ type: 'error', message, code: 'no_provider' });
     return finish('error', { error: message });
+  }
+  // Attached images need a vision-capable model: prefer capable candidates,
+  // and say so plainly instead of failing every request with a 400.
+  const lastUser = [...session.messages].reverse().find((m) => m?.role === 'user');
+  if (Array.isArray(lastUser?.images) && lastUser.images.length) {
+    const visionCandidates = baseCandidates.filter((c) => modelSupportsVision(c.provider, c.modelMeta || { id: c.model }));
+    if (!visionCandidates.length) {
+      const message = `This prompt includes ${lastUser.images.length} image${lastUser.images.length === 1 ? '' : 's'}, but none of your connected models can see images. Connect a vision model (e.g. the free Gemini tier, or a GPT-4o/5-class model via OpenRouter), pick one with /model, or remove the @image mention.`;
+      emit({ type: 'error', message, code: 'vision_unsupported' });
+      return finish('error', { error: message });
+    }
+    if (visionCandidates.length < baseCandidates.length && requestedSpec === 'auto') {
+      emit({ type: 'notice', level: 'info', message: `Image${lastUser.images.length === 1 ? '' : 's'} attached — using a vision-capable model (${visionCandidates[0].spec}).` });
+    }
+    baseCandidates = visionCandidates;
   }
   // If the user explicitly asked for something unavailable but failover found
   // another provider, tell them once.
@@ -235,13 +329,30 @@ export async function runAgent({
     else if (note.type === 'unknown_model') emit({ type: 'notice', level: 'warn', message: `Model "${note.model}" not found — using ${baseCandidates[0].spec} instead.` });
   }
 
-  let systemPrompt = buildSystemPrompt({ cwd, mode: permissions.mode, modelSpec: requestedSpec });
+  let systemPrompt = buildSystemPrompt({ cwd, mode: permissions.mode, modelSpec: requestedSpec, includeInstructions });
+  if (Array.isArray(config?.hooks?.onSend) && config.hooks.onSend.length && prompt) {
+    const hookRes = await runHooks(config.hooks.onSend, { event: 'onSend', cwd, mode: permissions.mode, prompt: String(prompt).slice(0, 1000) }, { signal });
+    if (hookRes.code !== 0) {
+      emit({ type: 'notice', level: 'warn', message: `onSend hook failed (exit ${hookRes.code}): ${truncate(hookRes.output || hookRes.reason || 'no output', 240)}` });
+    }
+  }
   if (session.summary) {
     systemPrompt += `\n\n# Earlier conversation summary\nThe conversation so far was compacted into this summary. Use it as context and continue seamlessly:\n\n${session.summary}`;
   }
-  const toolSchemas = getToolSchemas();
+  const toolSchemas = [...getToolSchemas(allowedTools), ...(mcp && !allowedTools ? mcp.schemas() : [])];
+
+  const emitBackgroundNotices = () => {
+    for (const t of drainCompletedNotifications()) {
+      emit({
+        type: 'notice',
+        level: t.status === 'done' ? 'info' : 'warn',
+        message: `Background task #${t.id} ${t.status}${t.exitCode !== null && t.exitCode !== undefined ? ` (exit ${t.exitCode})` : ''}: ${truncate(t.command, 80)} — check with background_status.`,
+      });
+    }
+  };
 
   for (let step = 0; step < max; step++) {
+    emitBackgroundNotices();
     if (signal?.aborted) {
       finishReason = 'cancelled';
       break;
@@ -300,6 +411,7 @@ export async function runAgent({
           messages: apiMessages,
           tools: toolSchemas,
           temperature: temp,
+          modelContext: cand.modelMeta?.context || null,
           signal,
           onEvent: (ev) => {
             if (ev.type === 'text' && ev.text) {
@@ -328,7 +440,7 @@ export async function runAgent({
         pe.durationMs = durationMs;
         recordCooldown(session, cand, pe);
         const multipleKeys = (cand.credential?.keyCount || 1) > 1;
-        recordModelFailure(cand.spec, pe, { credentialId: multipleKeys ? cand.credential?.credentialId : null });
+        recordModelFailure(cand.spec, pe, { credentialId: multipleKeys ? cand.credential?.credentialId : null, local: Boolean(cand.provider?.local) });
         recordCredentialFailure(cand.provider, cand.credential, pe);
         const hasMore = ci < ordered.length - 1;
         if (hasMore && pe.fallback !== false && !streamedAny) {
@@ -374,7 +486,7 @@ export async function runAgent({
       else if (pe.code === 'payment_required') hint = ' Hint: this account has no usable API budget — add billing with the provider, or connect a free provider (`lemurix login openrouter`, `groq` or `gemini`) and switch with /model or /model auto.';
       else if (pe.code === 'tier_not_allowed') hint = ' Hint: your plan does not include this model. Pick another with /model (or /model auto), or use a free provider such as OpenRouter, Groq, Gemini or Ollama.';
       else if (pe.code === 'forbidden') hint = ' Hint: the provider refused the request; check your key/account permissions or choose another provider/model with /model.';
-      else if (pe.code === 'model_not_found') hint = ' Hint: pick another model with /model; the provider may have retired this one.';
+      else if (pe.code === 'model_not_found') hint = pe.provider === 'ollama' && pe.model ? ` Hint: pull it first with \`ollama pull ${pe.model}\`, or pick another local model with /model.` : ' Hint: pick another model with /model; the provider may have retired this one.';
       else if (pe.code === 'rate_limited') hint = ' Hint: wait a moment, add another free provider with `lemurix login`, or pick a different model with /model.';
       const message = `${pe.message}${hint}`;
       emit({ type: 'error', message, code: pe.code || 'provider_error', provider: pe.provider, model: pe.model });
@@ -476,13 +588,34 @@ export async function runAgent({
       } else if (signal?.aborted) {
         result = { ok: false, isError: true, content: 'Error: Cancelled by user.', meta: {} };
       } else {
-        result = await executeTool(name, args, {
-          cwd,
-          extraRoots: permissions.extraRoots,
-          permissions,
-          signal,
-          onToolOutput: ({ stream, text }) => emit({ type: 'tool_output', id: tc.id, stream, text }),
-        });
+        const hookCfg = config?.hooks && typeof config.hooks === 'object' ? config.hooks : null;
+        let hookBlocked = null;
+        if (Array.isArray(hookCfg?.preTool) && hookCfg.preTool.length) {
+          const pre = await runHooks(hookCfg.preTool, { event: 'preTool', tool: name, args, cwd, mode: permissions.mode }, { signal });
+          if (pre.blocked) hookBlocked = { ok: false, isError: true, content: `Error: blocked by a pre-tool hook: ${pre.reason}`, meta: {} };
+        }
+        if (hookBlocked) {
+          result = hookBlocked;
+        } else {
+          result = await executeTool(name, args, {
+            cwd,
+            extraRoots: permissions.extraRoots,
+            permissions,
+            signal,
+            session,
+            config,
+            mcp,
+            onToolOutput: ({ stream, text }) => emit({ type: 'tool_output', id: tc.id, stream, text }),
+            runSubagent: _subagentDepth === 0 ? ({ prompt, maxSteps: subMax, onProgress }) => runSubAgent({
+              prompt, maxSteps: subMax, onProgress,
+              env: { cwd, config, signal, catalog: cat, requestedSpec, sessionId: session.id, extraRoots: permissions.extraRoots, includeInstructions },
+            }) : undefined,
+          });
+          if (Array.isArray(hookCfg?.postTool) && hookCfg.postTool.length && result && !signal?.aborted) {
+            const post = await runHooks(hookCfg.postTool, { event: 'postTool', tool: name, args, cwd, mode: permissions.mode, isError: Boolean(result.isError), content: truncate(String(result.content || ''), 2000) }, { signal });
+            if (post.output) result = { ...result, content: `${result.content || ''}\n[hook] ${post.output}` };
+          }
+        }
       }
       const toolDuration = Date.now() - t0;
 
@@ -529,6 +662,7 @@ export async function runAgent({
     if (cancelledDuringTools) break;
   }
 
+  emitBackgroundNotices();
   if (finishReason === 'complete' && !completed) {
     finishReason = 'max_steps';
     emit({ type: 'notice', level: 'warn', message: `Reached the maximum of ${max} steps. Ask Lemurix to continue when you're ready.` });

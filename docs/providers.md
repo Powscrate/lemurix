@@ -39,7 +39,7 @@ lemurix models --free     # only genuinely free models across providers
 - **Ordering:** concrete free models are ranked strongest-first (Nemotron 3 Ultra, GLM 5.3, Gemma 4 31B, INTELLECT-4, …) and the first four are marked recommended. `openrouter/free` (the Free Models Router) is kept only as the **last fallback** with a `fallback router` label — it is no longer auto-selected ahead of concrete models.
 - **Reality of upstream limits:** individual `:free` models are frequently rate-limited upstream (`429 temporarily rate-limited upstream`) while others work. Lemurix's `auto` tries up to four concrete OpenRouter free models first, then `openrouter/free` (which reroutes to an available free model), then other providers. OpenRouter puts the useful upstream detail inside `error.metadata.raw`; Lemurix surfaces it in notices/errors (e.g. `temporarily rate-limited upstream`, or the account-level `free-models-per-day` message with the "Add 10 credits…" hint when the daily cap is hit).
 - **Free daily cap and limits:** without credits, a free-tier OpenRouter key has a daily free-model request cap (commonly 50/day; adding credits raises it). `lemurix limits` (or `/limits` in the TUI) calls `GET /api/v1/key` and prints plan, spend, spending limit, and `free_model_daily_requests` as `used / limit / remaining`, marking `LIMIT REACHED` and warning when only a few requests are left. Only OpenRouter exposes this live quota data via API.
-- **Cooldowns & health:** failed models get a 3-minute cooldown for upstream 429s and 5 minutes for account-level 429s; `tier_not_allowed`, `model_not_found` and unsupported-tools get 24 hours. Cooldowns are stored both per-session and in the shared `~/.cache/lemurix/health.json` cache, so a model that just failed is skipped by `auto` in every session and marked `!` / `rate-limited recently` or `failed recently` in the picker. A cooling `openrouter/free` is skipped too, so `auto` moves to Groq/Gemini/etc. instead of dead-ending; if every candidate is cooling down, auto falls back to ignoring cooldowns. When `openrouter/free` is used, the response header shows the actual upstream model (e.g. `openrouter/free → nvidia/nemotron-3.5-lightning:free`).
+- **Cooldowns & health:** failed models get a 3-minute cooldown for upstream 429s and 5 minutes for account-level 429s; `tier_not_allowed`, `model_not_found` and unsupported-tools get 24 hours. Cooldowns are stored both per-session and in the shared `~/.cache/lemurix/health.json` cache, so a model that just failed is skipped by `auto` in every session and marked `!` / `rate-limited recently` or `failed recently` in the picker. A cooling `openrouter/free` is skipped too, so `auto` moves to Groq/Gemini/etc. instead of dead-ending; if every candidate is cooling down, auto falls back to ignoring cooldowns. Press `Alt+H` (or `/health`) in the TUI to see exactly which models are cooling down and when each releases; `x` there clears a provider's cooldowns. When `openrouter/free` is used, the response header shows the actual upstream model (e.g. `openrouter/free → nvidia/nemotron-3.5-lightning:free`).
 - **Global free-first picker:** free models across **all** providers come first: pinned **★ Favorites**, then **Free · top pick from each provider** (OpenRouter, Gemini, Groq, Cerebras, SambaNova, Cohere, Cloudflare, local models), then **More free models**. OpenRouter's generic router appears at the end of the free list. Only models with an explicit `free: true` flag (or local providers) enter free groups.
 - Why it is first in `autoOrder`: one key unlocks many free tool-capable models. Rate limits and catalog membership depend on your OpenRouter account; Lemurix refreshes the live list and fails over automatically.
 - Key validation uses `GET /key` (because `/models` is public).
@@ -110,19 +110,100 @@ lemurix models --free     # only genuinely free models across providers
 - `lemurix login cloudflare` asks for the API token, then the Account ID (non-interactive: `--key <token> --account-id <id>`, or pipe two lines).
 - Curated models: `@cf/openai/gpt-oss-120b`, `@cf/qwen/qwen3-30b-a3b-fp8`, `@cf/meta/llama-3.3-70b-instruct-fp8-fast`. Tool-call support varies by hosted model; if tool calling is unavailable on the selected model, Lemurix falls through to the next provider.
 
-### Ollama — local, unlimited, private
+### OpenCode Zen — free models with a free account key
+
+- Keys: <https://opencode.ai/auth> → `OPENCODE_API_KEY`
+- Base URL: `https://opencode.ai/zen/v1`
+- Several models are permanently free with a free OpenCode account key (Nemotron 3 Ultra/Lightning, MiMo-V2.5, Big Pickle, Ling 3.0…), with per-day request caps. Paid Zen models exist too; Lemurix lists only the free ones.
+
+### Requesty — free models, no card
+
+- Keys: <https://app.requesty.ai/api-keys> → `REQUESTY_API_KEY`
+- Base URL: `https://router.requesty.ai/v1`
+- A rotating set of zero-price tool-capable models (200 requests/day shared across free models, no card, no expiry). Lemurix reads the live zero-price catalog and lists only models that declare tool support.
+
+### Novita AI — free models
+
+- Keys: <https://novita.ai/console> → `NOVITA_API_KEY`
+- Base URL: `https://api.novita.ai/v3/openai`
+- Some models are $0/token (including the `nvrouter/auto` router), no card required; the rest of the catalog is cheap pay-as-you-go.
+
+### ModelScope — free daily quota
+
+- Keys: <https://modelscope.cn/my/tokens> → `MODELSCOPE_API_KEY`
+- Base URL: `https://api-inference.modelscope.cn/v1`
+- 2,000 requests/day free in total (up to 500 per model), no card. Signup requires an Alibaba account or a Chinese phone number. Qwen3.5 and GLM-5.2 class models work well for agents here.
+
+### ChatAnywhere — free key, small quotas
+
+- Claim a key: <https://api.chatanywhere.tech> (GitHub registration) → `CHATANYWHERE_API_KEY`
+- Base URL: `https://api.chatanywhere.org/v1` (China: `https://api.chatanywhere.tech/v1` via config override)
+- Small per-model daily quotas (hundreds/day on mini models, far fewer on flagships). Terms: personal/non-commercial use only.
+
+### Pollinations — keyless, heavily throttled
+
+- Base URL: `https://text.pollinations.ai/openai` · no key needed (optional free key: <https://enter.pollinations.ai>)
+- GPT-OSS 20B on the anonymous lane, limited to roughly one request per 45 seconds per IP. Best-effort legacy service — Lemurix keeps it as the last resort in `auto`, after local providers.
+
+### Newer free gateways (December 2026)
+
+All verified against current pricing/docs; tiers stay honest — Lemurix never labels grant-funded models "free".
+
+- **AiHubMix** — `https://aihubmix.com/v1`, env `AIHUBMIX_API_KEY`. 42 genuinely free models (GLM 5.x coding, MiniMax M3, MiMo…): 10 trial calls with no card, then a one-time $1 top-up switches the free catalog to permanent daily quotas (100 requests/day, 10/min, 1M tokens/day). Lemurix lists only zero-price `*-free` models from the live catalog (dynamic `aihubmix-free`).
+- **Puter** — `https://api.puter.com/puterai/openai/v1`, env `PUTER_AUTH_TOKEN` (from your Puter dashboard). Puter's "User Pays" gateway bills requests to your free Puter account, so there is no per-token bill from Lemurix itself.
+- **LLM7.io** — `https://api.llm7.io/v1`, no key needed for the anonymous lane (optional `LLM7_API_KEY`). Turbo-class models answer anonymously, but limits are unpublished/rotating and the gateway went pay-as-you-go in late 2026 — treat it as a best-effort bonus lane, not a migration target.
+- **Bytez** — `https://api.bytez.com/models/v2/openai/v1`, env `BYTEZ_API_KEY`. Free plan grants $1 of credit every 4 weeks (open models up to 7B; closed models at provider price +2%), no card required.
+- **Gonka** — `https://api.proxy.gonka.gg/v1`, env `GONKA_API_KEY`. Decentralized inference network behind Gonka's proxy: 1M free tokens on signup, then per-token billing. Model availability follows the network; Lemurix loads the live list.
+
+### Trial-token hosts (country endpoints) and honest PAYG
+
+- **Tencent TokenHub** — `https://tokenhub-intl.tencentcloudmaas.com/v1`, env `TENCENT_TOKENHUB_API_KEY`. 1M free tokens per model (shared per account, 1-year validity; real-name verification required). Aggregates DeepSeek/GLM/Kimi/Hunyuan. China endpoint: `https://tokenhub.tencentmaas.com/v1`.
+- **Volcengine Ark** — `https://ark.cn-beijing.volces.com/api/v3`, env `ARK_API_KEY`. 500k free inference tokens per model after identity verification (30-day window; enable models in the console first). Endpoint IDs (`ep-…`) work as model names too.
+- **302.AI** — `https://api.302.ai/v1`, env `AI302_API_KEY`. Pure pay-as-you-go (~$5 minimum top-up, balance never expires); no standing free tier.
+- **Ollama Cloud** — `https://ollama.com/v1`, env `OLLAMA_API_KEY`. Ollama's hosted `*-cloud` models. The free cloud tier ended in late 2026 — usage now draws prepaid credits, so this is **not** free (local Ollama remains free and unlimited).
+
+### Credit-based hosts (starter credits, then pay-as-you-go)
+
+These grant a small free credit so you can try their catalogs; models are **never** labelled free in Lemurix's picker free sections.
+
+- **SiliconFlow** — `https://api.siliconflow.com/v1`, `SILICONFLOW_API_KEY`, $1 starter credit. The `.cn` site has genuinely free models (Qwen3-8B, GLM-4-9B…) but requires Chinese real-name verification.
+- **DeepInfra** — `https://api.deepinfra.com/v1/openai`, `DEEPINFRA_API_KEY`, $5 signup + recurring monthly credit, no card to start.
+- **Fireworks AI** — `https://api.fireworks.ai/inference/v1`, `FIREWORKS_API_KEY`, $1 trial credit (10 RPM without a payment method).
+- **Scaleway** — `https://api.scaleway.ai/v1`, `SCW_SECRET_KEY`, 1M free tokens for every new customer, EU-hosted.
+- **Vercel AI Gateway** — `https://ai-gateway.vercel.sh/v1`, `AI_GATEWAY_API_KEY`, monthly included credit; 600+ models at provider list price, BYOK supported.
+- **Hugging Face Inference Providers** — `https://router.huggingface.co/v1`, `HF_TOKEN` (needs the "Make calls to Inference Providers" permission). Free accounts currently include no monthly credit; PRO includes $2/mo. Append `:fastest`/`:cheapest` to model ids for routing.
+- **Qwen (DashScope)** — `https://dashscope-intl.aliyuncs.com/compatible-mode/v1`, `DASHSCOPE_API_KEY`. Singapore endpoint only: 1M free tokens per eligible model for 90 days. Keys are region-specific; enable "free quota only" on Alibaba's side if you never want a bill.
+- **Xiaomi MiMo** — `https://api.xiaomimimo.com/v1`, `XIAOMIMIMO_API_KEY`. Large free token grant on signup (+$2 referral), then very cheap PAYG.
+- **StepFun** — `https://api.stepfun.ai/v1`, `STEPFUN_API_KEY`. New-user trials are currently paused; Step-3.5 Flash is cheap PAYG, and a `:free` variant runs on OpenRouter.
+- **Hyperbolic** — `https://api.hyperbolic.xyz/v1`, `HYPERBOLIC_API_KEY`, small starter credits.
+- **Upstage Solar** — `https://api.upstage.ai/v1`, `UPSTAGE_API_KEY`, dev-plan trial credits.
+
+### DeepSeek · Kimi (Moonshot) · MiniMax — cheap pay-as-you-go, no standing free tier
+
+Included so one Lemurix key pool covers them; they are **not** presented as free anywhere.
+
+- **DeepSeek** — `https://api.deepseek.com`, `DEEPSEEK_API_KEY`. Prepaid PAYG; some new accounts receive a one-time granted balance (check your dashboard — granted balance is spent first).
+- **Kimi** — `https://api.moonshot.ai/v1`, `MOONSHOT_API_KEY`. No free tier; a $1 minimum recharge unlocks the API (and $5 cumulative adds a $5 voucher). China-platform keys (`.cn`) are separate.
+- **MiniMax** — `https://api.minimax.io/v1`, `MINIMAX_API_KEY`. Trial credits sometimes granted at signup; M Plan subscriptions use a separate subscription key.
+
+### Ollama — local, unlimited, private (native transport)
 
 - Download: <https://ollama.com>
 - Base URL: `http://localhost:11434/v1` (override with `providers.ollama.baseUrl` in config)
-- Start with `ollama serve`, pull a tool-capable model (for example `ollama pull qwen3-coder`), then run `lemurix login ollama` (or just open `lemurix`; the catalog probe marks it ready automatically).
-- No key. Models are listed live and the best coding model is picked for `auto`. Context metadata is not exposed by Ollama's `/v1/models`, so Lemurix assumes 32K unless you set `"context": 131072` on a model override or `providers.ollama.defaultContext` in config.
-- Tool calling depends on the model's template; Qwen3 Coder, Devstral, GPT-OSS and Llama 3.3/4 work well.
+- Start with `ollama serve`, pull a tool-capable model (for example `ollama pull qwen3-coder`), then run `lemurix login ollama` (or just open `lemurix`; the catalog probe marks it ready automatically, and re-probes every minute / at each turn if the server appears later).
+- No key. Lemurix talks to Ollama's **native API** (`/api/chat`, `/api/tags`, `/api/show`), not the OpenAI-compat shim: it sizes `num_ctx` to your actual prompt (no mid-conversation context-overflow failures), sends `keep_alive` so the model stays loaded between steps, and reads true context lengths from `/api/show`. Cold model loads get a generous multi-minute window, and dropped pre-response connections are retried.
+- A `model_not_found` error means the model is not pulled yet — Lemurix tells you the exact `ollama pull <model>` command and does **not** sideline the model (older versions imposed a 24h cooldown here, which made Ollama look broken for a day; those entries are cleared automatically).
+- Tool calling depends on the model's template; Qwen3 Coder, Devstral, GPT-OSS and Llama 3.3/4 work well; reasoning models stream their thinking natively.
 
 ### LM Studio — local, unlimited, private
 
 - <https://lmstudio.ai>
 - Base URL: `http://localhost:1234/v1`
 - Start the local server in LM Studio and load a tool-capable model, then `lemurix login lmstudio` to verify or simply open `lemurix`.
+
+### Other local servers — llama.cpp · vLLM · LocalAI · SGLang · Aphrodite · KoboldCpp · Oobabooga · GPT4All · Jan · Xinference · LMDeploy · LiteLLM
+
+All register as local providers with their default ports (`llama-server` 8080, LocalAI 8080, vLLM 8000, SGLang 30000, Aphrodite 2242, KoboldCpp 5001, text-generation-webui `--extensions openai` 5000, GPT4All 4891, Jan 1337, Xinference 9997, LMDeploy 23333, LiteLLM proxy 4000). `lemurix login <id>` prints the exact start command; override `baseUrl` in config if your server uses a non-default port (LocalAI and llama.cpp share 8080 by default — only one can own it). LiteLLM can also front your cloud keys behind one local endpoint; set `LITELLM_API_KEY` if your proxy requires auth.
 
 ## Custom OpenAI-compatible endpoints
 
@@ -155,6 +236,10 @@ Add a provider in `config.json`:
 - `models` entries also accept `free: false` to avoid showing a FREE badge, and `note`, `tags` for hints/search.
 - Built-in providers can be overridden the same way (`name`, `baseUrl`, `headers`, `envKeys`, `models` extra models prepended, `enabled: false` to hide).
 
+## Health dashboard
+
+In the TUI, `Alt+H` or `/health` opens the provider health dashboard: every provider grouped as **Cooling down** (models auto is skipping, with per-model release times), **Degraded** (recent failures, still tried), **Ready**, **Offline** (local servers, with the command to start them) and **Not configured**, built live from the catalog and the persisted health cache. `r` refreshes catalogs, `x` clears the highlighted provider's cooldowns (failure history stays as degraded), `Enter` shows the setup hint. The same health data drives `lemurix doctor`.
+
 ## Troubleshooting
 
 | Symptom | Likely cause | Fix |
@@ -165,7 +250,8 @@ Add a provider in `config.json`:
 | `HTTP 429` / "rate-limited" | Free quota exhausted (upstream per-model cap or OpenRouter `free-models-per-day`) | Run `lemurix limits` / `/limits` to see OpenRouter's daily counter; add another provider so failover has somewhere to go (`lemurix login gemini`, `lemurix login groq`, …); wait for reset or pick a different model with `/model` |
 | Model marked `!` / `rate-limited recently` in picker | Recent failure recorded in `~/.cache/lemurix/health.json` | Wait for the short cooldown (3–5 min) or pick another model; `lemurix doctor --deep` refreshes health with a live probe |
 | OpenRouter browser sign-in callback fails | Authorization denied/expired, port blocked, or remote/SSH session | Retry (`lemurix login openrouter` or `Ctrl+O`); on headless machines use `lemurix login openrouter --oauth --headless` and paste the code; `--key <key>` still works |
-| "not reachable" for Ollama/LM Studio | Local server not running | `ollama serve`, or start the LM Studio server |
+| "not reachable" for a local provider | Local server not running (or on a different port) | Start it (`lemurix login <id>` shows how) or override `providers.<id>.baseUrl` in config; Lemurix re-probes locals at every turn, so it recovers by itself once the server is up |
+| Ollama `model_not_found` | Model not pulled yet | `ollama pull <model>` — no cooldown applies to local models |
 | "needs your Account ID" | Cloudflare without account id | `lemurix login cloudflare` or set `CLOUDFLARE_ACCOUNT_ID` |
 | "model does not support tool calling" | Chosen model lacks tools | Lemurix falls back if another provider is connected; choose a tool-capable model (`lemurix models --provider <id>`) |
 | Live list looks stale | 12h cache | `lemurix models --refresh`, or press `Ctrl+R` in the model picker |

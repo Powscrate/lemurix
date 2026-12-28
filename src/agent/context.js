@@ -6,7 +6,19 @@ export function toApiMessages(rawMessages, provider) {
   for (const m of rawMessages) {
     if (!m) continue;
     if (m.role === 'user') {
-      out.push({ role: 'user', content: typeof m.content === 'string' ? m.content : JSON.stringify(m.content ?? '') });
+      const text = typeof m.content === 'string' ? m.content : JSON.stringify(m.content ?? '');
+      if (Array.isArray(m.images) && m.images.length) {
+        // Multimodal user turn: text first, then image parts (OpenAI shape;
+        // the native Ollama transport translates parts back to base64).
+        const parts = [];
+        if (text) parts.push({ type: 'text', text });
+        for (const img of m.images) {
+          if (img?.data) parts.push({ type: 'image_url', image_url: { url: `data:${img.mediaType || 'image/png'};base64,${img.data}` } });
+        }
+        out.push({ role: 'user', content: parts.length ? parts : text });
+      } else {
+        out.push({ role: 'user', content: text });
+      }
     } else if (m.role === 'assistant') {
       const msg = { role: 'assistant', content: typeof m.content === 'string' ? m.content : '' };
       if (Array.isArray(m.tool_calls) && m.tool_calls.length) {

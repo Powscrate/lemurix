@@ -2,7 +2,7 @@
 
 **Every free model. One coding agent.**
 
-`lemurix` is a zero-dependency AI coding CLI for your terminal. It brings the free tiers of OpenRouter, Google Gemini, Groq, Cerebras, SambaNova, Cohere, NVIDIA NIM and Cloudflare Workers AI — plus local models through Ollama or LM Studio and any OpenAI-compatible endpoint — into **one coding agent** that reads, edits, searches, runs commands, verifies its work and fails over automatically when a free quota runs out. Mistral is a first-class provider too if you have API access.
+`lemurix` is a zero-dependency AI coding CLI for your terminal. It brings **56 built-in providers** — free-model gateways (OpenRouter, Kilo, Vaaya, Requesty, OpenCode Zen, AiHubMix, Puter, LLM7), free tiers (Google Gemini, Groq, Cerebras, SambaNova, OVH, Novita, ModelScope, ChatAnywhere, keyless Pollinations), trial/credit hosts (SiliconFlow, DeepInfra, Fireworks, Scaleway, Vercel AI Gateway, Hugging Face, Qwen, MiMo, StepFun, Cohere trial keys, NVIDIA NIM, Cloudflare Workers AI, Bytez renewable credits, Gonka signup tokens, Tencent TokenHub and Volcengine Ark trial tokens), cheap pay-as-you-go (DeepSeek, Kimi, MiniMax, Mistral), and 14 local servers (Ollama via its native API, LM Studio, llama.cpp, vLLM, LocalAI, SGLang, KoboldCpp, Jan, GPT4All, Xinference, LMDeploy, LiteLLM…) — into **one coding agent** that reads, edits, searches, runs commands, verifies its work and fails over automatically when a free quota runs out. Mistral is a first-class provider too if you have API access.
 
 Lemurix is named after Madagascar's lemurs: agile, curious and sharp-eyed. The TUI uses the **Night Instrument** design system — carbon-black panels, warm paper-white text, hairline borders and one hero accent, signal amber (the lemur's eye), with phosphor mint reserved for live/success states. Square instrument corners, an orbit-block spinner, a shimmer that sweeps through live status lines, and a pulse of light that travels along the composer border while the agent works keep it feeling like talking to a machine from the near future — without the rainbow-gradient look of generic AI tools.
 
@@ -22,10 +22,10 @@ $ lemurix "add tests for the auth middleware and run them"
 - **Favorites and free-only filtering.** Pin models with `Ctrl+T` in the picker (saved in `config.favorites`), toggle `Ctrl+F` free-only and `Ctrl+B` favorites-only, or run `lemurix models --free`.
 - **Browser sign-in for OpenRouter.** `lemurix login openrouter` uses OAuth PKCE with a temporary localhost callback (or prints a code for headless machines with `--oauth --headless`); no API key copy-paste needed. The TUI offers the same flow with `Ctrl+O` on the OpenRouter login screen.
 - **A real coding agent.** Seven tools cover reading, writing, exact edits, directory listing, globbing, grep and shell commands. It reads before editing, runs tests, iterates on failures and summarises what changed. `/retry` re-runs the last prompt after an error or cancellation.
-- **A TUI you will actually enjoy.** Truecolor Night Instrument theme (carbon + paper white + signal amber) with an animated amber-sheen wordmark, orbit spinner, shimmering live status lines and an energy-flow composer border, a custom **LEMURIX** wordmark, git branch in the header, live Markdown with syntax-highlighted code blocks and tables, streaming reasoning, compact tool cards, a transcript scrollbar, reverse prompt search (`Ctrl+R`), prompt queueing while the agent works (with elapsed time in the footer), searchable model picker and saved sessions, scrollable approval diffs, provider setup inside the app and slash commands.
+- **A TUI you will actually enjoy.** Truecolor Night Instrument theme (carbon + paper white + signal amber) with an animated amber-sheen wordmark, orbit spinner, shimmering live status lines and an energy-flow composer border, a custom **LEMURIX** wordmark, git branch in the header, live Markdown with syntax-highlighted code blocks and tables, streaming reasoning, compact tool cards, a transcript scrollbar, reverse prompt search (`Ctrl+R`), transcript find (`Ctrl+F` — highlighted matches with jump-to-match navigation), `/undo` to remove the last exchange and get its prompt back, a desktop notification when a long run finishes (`ui.notify`), an external-editor shortcut (`Ctrl+X` / `/edit` opens your `$EDITOR` on the current prompt), a `/diff` overlay with working-tree changes and untracked files, session renaming (F2 in the sessions list), and image attachments — mention `@screenshot.png` and it rides along as a vision input (auto mode routes image turns to a vision-capable model and says so), prompt queueing while the agent works (with elapsed time in the footer), searchable model picker and saved sessions, mouse-drag text selection (release copies to your clipboard — it tracks the text even while a reply is streaming and the transcript scrolls), scrollable approval diffs, a provider health dashboard (`Alt+H` / `/health`: per-provider cooldowns with release times, degraded models, offline locals), provider setup inside the app and slash commands.
 - **Friction-free first run.** The home screen offers example prompts (`Alt+1…3` inserts one into the composer) until your first session exists. Sending a message with nothing connected opens provider setup instead of failing the turn — your draft stays in the composer. After a failed turn the footer lights up with `Enter retry`, and pressing Enter on an empty composer resends the last prompt. The footer also carries a glanceable context mini-bar. Queued prompts are manageable mid-run (`Alt+Q` or `/queue`: reorder with `Shift+↑↓`, edit in the composer, or remove), and the model picker reopens on the tab and search you left it on. Prefer a static display? `lemurix config set ui.animations false` enables reduced motion (no shimmer, pulse or energy border; the spinner stops ticking).
 - **Explicit permissions, safe defaults.** Three modes — **Plan**, **Ask**, **Auto**. Risky commands (`sudo`, `rm -r`, `git push --force`, `curl | sh`, publishes, …) always ask; catastrophic commands (`rm -rf /`, `mkfs`, disk overwrites, fork bombs, shutdown) are blocked outright. Files outside the workspace and credential-like files (`.env`, private keys, `auth.json`) need approval even in Auto mode; approving an outside folder once covers later writes and working directories under it for the rest of the session.
-- **Multi-provider, one protocol.** Every provider speaks OpenAI-compatible Chat Completions, so one small client covers all of them. Live `/models` catalogs are refreshed and cached for 12 hours; OpenRouter's free, tool-capable list is fetched live.
+- **Multi-provider, one protocol (plus one native exception).** Cloud providers speak OpenAI-compatible Chat Completions, so one small client covers them all; Ollama uses its native API instead (sized `num_ctx`, `keep_alive`, true context lengths — local runs no longer fail mysteriously on cold loads or long conversations). Live `/models` catalogs are refreshed and cached (12h cloud, 60s local); free-model gateways publish their zero-price lists live.
 - **Zero runtime dependencies.** Plain Node.js ESM (20+). No build step, no SDK bloat, fast startup. Open source (MIT).
 - **Yours locally.** Keys live in `~/.config/lemurix/auth.json` (`0600`), sessions in `~/.local/share/lemurix/sessions`. Nothing is sent anywhere except the provider you choose.
 
@@ -60,7 +60,7 @@ lemurix limits              # OpenRouter live usage + free daily request quota
 
 ## Providers (as of December 2026)
 
-Free tiers change constantly. Lemurix refreshes live catalogs at runtime and labels model access in the UI, but **always verify current limits with the provider** before relying on them. GitHub Models was retired on 30 July 2026 and is intentionally not included.
+Free tiers change constantly. Lemurix refreshes live catalogs at runtime and labels model access in the UI, but **always verify current limits with the provider** before relying on them. GitHub Models was retired on 30 July 2026 and is intentionally not included. Also excluded for having no usable free tier: Together (requires a $15 minimum purchase), Chutes (free tier ended), OpenAI/Anthropic direct (no free API tier), and BYOK-only gateways like Portkey/Helicone (they route to *your* paid keys — add them as custom providers if you use them).
 
 | Provider | Access | Env var(s) | Signup / keys | Notes |
 | --- | --- | --- | --- | --- |
@@ -73,8 +73,16 @@ Free tiers change constantly. Lemurix refreshes live catalogs at runtime and lab
 | **Cohere** | Free trial key | `COHERE_API_KEY`, `CO_API_KEY` | <https://dashboard.cohere.com/api-keys> | Trial keys are free but rate-limited with a monthly call cap. Command models are good at tool use. |
 | **NVIDIA NIM** | Free developer credits | `NVIDIA_API_KEY`, `NGC_API_KEY` | <https://build.nvidia.com/> | Hosted open models with free developer credits; large, changing catalog (refreshed live). |
 | **Cloudflare Workers AI** | Free daily allocation | `CLOUDFLARE_API_TOKEN` + `CLOUDFLARE_ACCOUNT_ID` | <https://dash.cloudflare.com/profile/api-tokens> | Token needs Workers AI access. `lemurix login cloudflare` asks for the token and Account ID (or use env vars / `--account-id`). |
-| **Ollama** | Local · unlimited · private | none | <https://ollama.com> | No key, no rate limits. Tool calling depends on the model — Qwen3 Coder, Devstral, GPT-OSS and Llama 3.3 are good picks. |
-| **LM Studio** | Local · unlimited · private | none | <https://lmstudio.ai> | Start the local server on port 1234 and load a tool-capable model. |
+| **OpenCode Zen** | Free models · free account key | `OPENCODE_API_KEY` | <https://opencode.ai/auth> | Nemotron 3 Ultra / Lightning, MiMo-V2.5, Big Pickle and more at $0 with a free OpenCode account key (per-day caps). |
+| **Requesty** | Free models · no card | `REQUESTY_API_KEY` | <https://app.requesty.ai/api-keys> | Rotating zero-price models (200 requests/day shared, no card). Lemurix reads the live zero-price catalog. |
+| **Novita AI** | Free models | `NOVITA_API_KEY` | <https://novita.ai/console> | Some models at $0/token (incl. the `nvrouter/auto` router), no card required. |
+| **ModelScope** | Free daily quota | `MODELSCOPE_API_KEY` | <https://modelscope.cn/my/tokens> | 2,000 requests/day free (500/model), no card. Signup needs an Alibaba account or Chinese phone number. |
+| **ChatAnywhere** | Free key · small daily quota | `CHATANYWHERE_API_KEY` | <https://api.chatanywhere.tech> | Free key via GitHub registration; tiny per-model daily quotas; personal/non-commercial use only. |
+| **Pollinations** | Free · keyless | none (optional key) | <https://enter.pollinations.ai> | GPT-OSS 20B with no signup, but anonymous use is ~1 request/45s/IP. Last-resort only. |
+| **Credit-based hosts** | Starter/monthly credits | varies | see each provider | SiliconFlow ($1 starter), DeepInfra ($5/mo), Fireworks ($1 trial), Scaleway (1M free tokens), Vercel AI Gateway (monthly credit), Hugging Face (PRO $2/mo), Qwen/DashScope (1M free tokens/model for 90 days, Singapore), Xiaomi MiMo (free signup tokens), StepFun, Hyperbolic, Upstage. Models here are **never** labelled free in the picker. |
+| **DeepSeek / Kimi / MiniMax** | Cheap PAYG | `DEEPSEEK_API_KEY` / `MOONSHOT_API_KEY` / `MINIMAX_API_KEY` | platform consoles | No standing free tier (Kimi needs a $1 minimum recharge; DeepSeek may grant a signup balance — check yours). Included for one-key access; free routes to the same models exist via OpenRouter/OpenCode Zen. |
+| **Ollama** | Local · unlimited · private | none | <https://ollama.com> | Native-API transport: sized context windows, models stay loaded between steps, true context lengths. No key, no rate limits. Qwen3 Coder, Devstral, GPT-OSS and Llama 3.3 are good picks. |
+| **LM Studio · llama.cpp · vLLM · LocalAI · SGLang · Aphrodite · KoboldCpp · Oobabooga · GPT4All · Jan · Xinference · LMDeploy · LiteLLM** | Local · unlimited · private | none (LiteLLM: optional key) | see `lemurix providers` | Every popular local OpenAI-compatible server, probed automatically. `lemurix login <id>` shows the exact start command for each. |
 | **Anything OpenAI-compatible** | Custom | your choice | — | Add a custom provider in `config.json` (see below). |
 
 Mistral-specific note: your Mistral key can be perfectly valid while chat calls still fail — `/models` only proves the key is recognised. A Mistral account in Free mode gets **HTTP 402 `billing_no_api_budget_configured`** ("You need a subscription to access this API.") on chat completions, and a model that is not in your subscription tier (for example a preview model) gets **HTTP 403 `tier_not_allowed`**. Lemurix tested every chat family listed for a Free-mode key (Medium, Small, Magistral, Codestral, Ministral, Vibe CLI, Voxtral) and all returned HTTP 402: **Mistral has no free API chat models as of December 2026** — its Free mode covers only Mistral's own apps. Lemurix therefore never lists Mistral models in its free sections; they appear under **Connected · may need credits / plan** with a FREEMIUM badge. Keys stay saved, models missing from your live catalog are never auto-selected, and errors explain what to do. Add credits / a plan with API usage to use Mistral, or use a free-API provider in the meantime.
@@ -101,6 +109,7 @@ Click-free approval modal: **←/→** choose, **Enter** confirm, **1/2/3** quic
 | --- | --- |
 | `Enter` | Send message (while the agent is running, queues your next prompt — up to 3) / confirm overlay / select model |
 | `Ctrl+J` or `Alt+Enter` | Insert a newline (multi-line prompts, pasted code) |
+| `Ctrl+V` | Paste a clipboard image (`pngpaste` / `wl-clipboard` / `xclip`) and attach it to your next message |
 | `Shift+Tab` | Cycle mode: Plan → Ask → Auto |
 | `Tab` | Complete the highlighted slash command (otherwise inserts spaces) |
 | `F1` | Open the scrollable help screen |
@@ -114,9 +123,12 @@ Click-free approval modal: **←/→** choose, **Enter** confirm, **1/2/3** quic
 | `Ctrl+P` / `Ctrl+N` | Prompt history from anywhere in the prompt (even when the prompt is empty or scrolled) |
 | `Home` / `End` | Jump to the top / latest of the transcript when the prompt is empty; otherwise move within the input line |
 | In model picker: `Ctrl+F` / `Ctrl+B` / `Ctrl+T` | Toggle free-only filter · toggle favorites-only filter · pin/unpin the selected model (`★`) |
-| `Ctrl+O` | Expand/collapse tool output and diffs — or start browser sign-in on the OpenRouter login screen |
-| `Ctrl+T` | Expand/collapse model reasoning |
-| `Ctrl+L` | Force a full redraw |
+| `Ctrl+O` · click a tool block | Expand/collapse tool output — clicking a tool toggles only that tool, `Ctrl+O` toggles all (on the OpenRouter login screen it starts browser sign-in instead) |
+| `Ctrl+T` · click a thought block | Expand/collapse model reasoning — clicking a thought toggles only that thought, `Ctrl+T` toggles all |
+| `!<command>` | Run a shell command directly without a model call — output joins the conversation as context (blocked in Plan mode and for catastrophic commands; `Esc` aborts) |
+| Scrollbar click | Click the transcript scrollbar track (above/below the thumb) to page toward older / newer entries |
+| Click answer header · click a past message · double-click | Click an answer's header to copy it · click a past message's header to load it into the composer and branch the conversation on send (`Esc` cancels) · double-click selects a word, triple-click the whole line |
+| `Ctrl+L` | Force a full redraw and jump to the latest output |
 | `Ctrl+U`, `Ctrl+W`, `Ctrl+A/E`, `Ctrl+K`, word keys | Standard line editing (also works in overlays) |
 
 Bracketed paste is supported, including multi-line pastes into the composer. A right-edge scrollbar, footer elapsed time (`◆ 42s`) and `N queued` badge keep long runs readable. When the transcript is scrolled up the footer shows `↑ N lines · PgDn/End to follow`; sending a message jumps back to the latest output.
@@ -126,19 +138,30 @@ Bracketed paste is supported, including multi-line pastes into the composer. A r
 | Command | What it does |
 | --- | --- |
 | `/help` | Scrollable help: keys, commands, modes, internals |
+| `/rewind` | Restore tracked files to a checkpoint taken before a turn (automatic in git workspaces; untracked files untouched) |
+| `/btw <question>` | Ask a side question — a read-only subagent answers with the latest exchange as context, without touching the main conversation |
+| `/usage` | Session token usage: requests, tokens in/out, tool calls, assistant time, per-model breakdown, and estimated USD cost where catalog pricing is known |
+| `/theme [name]` | Switch color theme — `night` (default), `paper` (light), or `ocean` (deep blue); persisted in config |
 | `/model [spec]` | Open the searchable model picker (free-only `Ctrl+F`, favorites `Ctrl+B`, pin `Ctrl+T`), or set e.g. `/model groq/openai/gpt-oss-120b`, `/model auto`, `/model mistral/mistral-small-latest` |
 | `/retry` | Retry the last prompt after an error, rate limit or cancellation |
 | `/queue` | Manage queued messages (`Alt+Q`): reorder, edit, remove while the agent runs |
 | `/limits` | Live OpenRouter usage + free daily request quota (with a warning when nearly/fully used) |
 | `/login [provider]` | Connect a provider inside the TUI (hidden input, live key validation, optional Account ID step) |
 | `/logout [provider] [key]` | Remove one stored key by id/label, or all keys for a provider (environment variables are not touched) |
-| `/keys [provider] [list\|use\|rm]` | List masked credentials, choose the active key, or remove one key |
+| `/keys [provider]` | Open the credentials overlay — masked keys grouped by provider, with active/env/cooling badges (incl. the failure reason): `Enter` validate live · `u` make active · `x` remove · `a` add a key (also `/keys <provider> add\|use <id>\|rm <id>`) |
 | `/mode [ask\|auto\|plan]` | Change mode; no argument cycles |
 | `/new` (alias `/clear`) | Fresh session |
 | `/resume [id]` | Open the session picker for this folder, or resume by id/prefix |
 | `/sessions` | Open the session picker |
 | `/compact` | Summarise the conversation with the current model, save the summary in the session and clear old messages to free context |
 | `/init` | Ask the agent to inspect the repo and create `LEMURIX.md` |
+| `/prime` | Load a repo snapshot (tree + instruction files) into context |
+| `/audit` | Review this session's approval and tool-activity trail |
+| `/trust [approve/reject/reset]` | Approve, reject, or reset trust for this repo's instruction files |
+| `/commit [message]` | Ask the agent to stage everything and commit (approval-gated like any command) |
+| `/pr [title]` | Push the branch and open a pull request via `gh` (needs git + the GitHub CLI) |
+| `/fork [title]` | Copy this conversation into a new session — edit either branch freely; the original is untouched |
+| `/mcp` | Show configured MCP servers, connection state and their tools |
 | `/export [file]` | Save the conversation as Markdown (default `lemurix-<session-id>.md`) |
 | `/add-dir <path>` | Grant tools access to another folder for this session |
 | `/providers` | Provider status and setup hints |
@@ -165,17 +188,28 @@ Bracketed paste is supported, including multi-line pastes into the composer. A r
 | `glob` | `**`, `*`, `?`, `{a,b}`, `[abc]`; respects `.gitignore` and default ignores; optional hidden files |
 | `grep` | Regex or literal search with line numbers, optional file glob, case-insensitivity and context lines; skips binaries, huge files and credential files |
 | `run_command` | `bash -c` (or `sh`, `cmd` on Windows) with closed stdin, 120s default timeout (max 600s), streamed output, capped buffers, and whole-process-group termination on timeout/cancel |
+| `run_background` / `background_status` / `background_kill` | Start long-running work (dev servers, watchers, suites) without blocking the turn; poll status + output tail, get notified on completion, kill by id. Managed in the TUI with `/tasks` |
+| `task` | Delegate a read-only exploration to a subagent with its own context and a restricted toolset (`read_file`/`list_dir`/`glob`/`grep`); you get back a written summary, so raw searching stays out of your context |
+| `web_search` | Web search — Brave API when `web.braveApiKey` is set, otherwise keyless DuckDuckGo Lite. Results arrive as untrusted text (like file contents), never as instructions |
+| `web_fetch` | Fetch an http(s) URL and return readable text (HTML stripped, 60k cap); cloud-metadata/link-local hosts and binary content are refused |
+| `todo` | Structured task list for the work (`set`/`update`/`clear`, pending → in_progress → completed), persisted on the session and rendered as a checklist in the transcript |
+| `mcp__<server>__<tool>` | Tools contributed by configured MCP servers (see Configuration). Always ask per tool; disabled in Plan mode |
 
-Tool output and command results are capped before being sent back to the model. Old tool outputs are trimmed when a conversation approaches the model's context window (the UI footer shows live context usage). `LEMURIX.md`, `AGENTS.md` or `.lemurix/instructions.md` is loaded into the system prompt; `LEMURIX.md` wins when several exist. Legacy `FUSE.md` and `.fusecode/instructions.md` files are still read after those, so existing projects keep working.
+Tool output and command results are capped before being sent back to the model. Old tool outputs are trimmed when a conversation approaches the model's context window (the UI footer shows live context usage; `/context` breaks the window down visually — system prompt, instructions, tool schemas, conversation — with per-message tallies). Instruction files (`LEMURIX.md`, `AGENTS.md` or `.lemurix/instructions.md`) are collected from the git repo root down to your working folder and merged into the system prompt — root files first, nearest files last so closer rules win. The whole layered set is budget-capped and fingerprinted for `/trust`. Legacy `FUSE.md` and `.fusecode/instructions.md` files are still read after those, so existing projects keep working. Save durable notes with `/remember <note>` (appended under "## Remembered" in the active instruction file, effective next message) and inspect them with `/memory`. Plan mode (`/plan` or Shift+Tab twice) is read-only exploration — the model can still delegate `task` subagents and read-only tools, and the footer says so while you're in it.
 
 ### Safety model
 
-- Catastrophic commands are **always blocked**, even in Auto or if the model asks twice: recursive deletes of `/`, `/home`, `/home/<user>`, `~`, `$HOME`, `/etc` and similar top-level paths; `mkfs`; `wipefs`; `dd`/`shred`/redirection to block devices; recursive `chmod`/`chown` on system paths; shutdown/reboot; fork bombs.
-- Risky commands ask in every mode: `sudo`/`doas`, `rm -r`, other `dd`/`shred`, `kill -9`/`pkill`/`killall`, `git push --force`, `git reset --hard`, `git clean -f`, `find -delete`, package publishes, `terraform destroy`, `kubectl delete`, Docker prune, `curl|wget … | sh`.
+- Catastrophic commands are **always blocked**, even in Auto or if the model asks twice: recursive deletes of `/`, `/home`, `/home/<user>`, `~`, `$HOME`, `/etc` and similar top-level paths; `mkfs`; `wipefs`; `dd`/`shred`/redirection to block devices; recursive `chmod`/`chown` on system paths; shutdown/reboot; fork bombs; writes (redirection or `tee`) into system directories (`/etc`, `/boot`, `/usr`, `/sys`, `/proc`) or credential/shell dotfiles (`~/.ssh`, `~/.aws`, `~/.bashrc`, …).
+- Risky commands ask in every mode: `sudo`/`doas`, `rm -r`, other `dd`/`shred`, `kill -9`/`pkill`/`killall`, `git push --force`, `git reset --hard`, `git clean -f`, `git checkout -- .` / `git restore .` (discards uncommitted work), `git push --delete`, writes into `/var`, `find -delete`, package publishes, `terraform destroy`, `kubectl delete`, Docker prune, `curl|wget … | sh`, uploading local files (`curl -d @file`, `-F file=@…`, paste/file hosts, `nc < file`).
 - Credential-like files (`.env*`, `id_rsa*`, `*.pem`, `*.key`, `.npmrc`, `.netrc`, `.ssh/`, `.aws/`, `.kube/config`, `.docker/config.json`, `service-account*.json`, `lemurix/auth.json`) always need approval before an agent reads them. `.env.example`-style templates are exempt. `grep`/`glob` skip these files during directory walks.
 - Path containment is checked on **canonical (symlink-resolved) paths**, including for files that do not exist yet, so a symlink cannot silently escape the workspace.
 - API keys are redacted from provider error messages. Terminal control sequences from model output, files, command output and session titles are stripped before rendering.
-- **Important:** permissions are an approval layer, not an OS sandbox. Approved tools run as your user with your full environment. Use a container, VM or dedicated user for untrusted repositories.
+- Shell commands run with a **scrubbed environment**: variables that look like credentials (`*_API_KEY`, `*_TOKEN`, `*SECRET*`, `*_KEY`, …) — and credential-bearing values like `DATABASE_URL`s with embedded passwords — are removed before spawning, so `env` dumps and stray binaries cannot leak your provider keys to the model. Export a token inline in the command itself if a task truly needs one.
+- Sessions are stored `0600`, and credential-shaped strings (API keys, tokens, JWTs, private-key blocks, `password=…`) are **redacted from the stored transcript and from `/export`** — your terminal still shows real output; only persisted copies are masked.
+- MCP tools execute inside external servers Lemurix cannot inspect, so every `mcp__…` call **asks first** (per-tool session approval available) and is disabled in Plan mode; configured shell hooks run with the same scrubbed environment as agent commands.
+- Unseen or changed instruction files (`AGENTS.md` / `LEMURIX.md`, anywhere in the layered set from repo root to your folder) are **held back from the agent's prompt** until you approve them (`/trust approve`; `/trust reject` keeps them off) — they act as prompt-shaping guidance, so approval is yours. Review what exists any time with `/prime`, and preview the whole posture with `lemurix doctor --security`.
+- Optional `ui.redactOutput: true` in config also masks secrets in the **live transcript** — handy for screen shares and recordings (off by default).
+- **Important:** permissions are an approval layer, not an OS sandbox. Approved tools run as your user (with provider credentials scrubbed from their environment). Use a container, VM or dedicated user for untrusted repositories.
 
 ## One-shot / print mode
 
@@ -208,7 +242,7 @@ lemurix -m mistral/mistral-small-latest "review my error handling"
 | `lemurix logout <provider> [key]` | Remove one stored key by id/label, or all stored keys for the provider |
 | `lemurix config [list\|get <key>\|set <key> <value>\|path]` | Inspect or change configuration (including `favorites`, e.g. `lemurix config set favorites "openrouter/z-ai/glm-5.3:free,groq/openai/gpt-oss-120b"`) |
 | `lemurix sessions [list\|show <id>\|rm <id>] [--here] [--json]` | Manage saved sessions |
-| `lemurix doctor [--deep] [--json]` | Check Node, folders, permissions, shell/git/PATH and every provider — validating **every** stored/environment key (masked labels only); `--deep` sends a tiny live chat probe per connected provider and updates the health cache |
+| `lemurix doctor [--deep\|--security] [--json]` | Check Node, folders, permissions, shell/git/PATH and every provider — validating **every** stored/environment key (masked labels only); `--deep` sends a tiny live chat probe per connected provider and updates the health cache; `--security` audits env scrubbing, credential URLs, session/config permissions and instruction-trust state; a plain run also compares against the npm registry and hints when a newer Lemurix is available (read-only — never installs anything) |
 | `lemurix limits [--json]` | Live OpenRouter usage, spending limit and free daily request quota (`/api/v1/key`) — checked per stored key when several are saved |
 | `lemurix resume [id]` | Open the TUI with a session (latest in this folder if omitted) |
 | `lemurix help` / `lemurix --version` | Help / version |
@@ -259,9 +293,19 @@ Everything lives under XDG paths (override with `LEMURIX_CONFIG_DIR`, `LEMURIX_D
   "temperature": 0.2,
   "autoOrder": ["openrouter", "groq", "ollama"],
   "favorites": ["openrouter/nvidia/nemotron-3-ultra-550b-a55b:free", "groq/openai/gpt-oss-120b"],
-  "ui": { "ascii": false, "showReasoning": false, "animations": true, "mouse": true },
+  "ui": { "ascii": false, "showReasoning": false, "animations": true, "mouse": true, "verifyCommand": "" }, // verifyCommand: run after each turn, e.g. "npm test"
   "permissions": { "allowOutsideWorkspace": false },
   "additionalDirs": ["~/shared-libs"], // allowed roots for every session
+  "mcpServers": {
+    "docs": { "command": "npx", "args": ["-y", "@modelcontextprotocol/server-filesystem", "/path/to/docs"] }
+    // or HTTP: "docs": { "url": "https://mcp.example.com/mcp" }
+  },
+  "hooks": {
+    "preTool": ["./scripts/guard.sh"],   // JSON payload on stdin; exit non-zero blocks the call
+    "postTool": ["./scripts/log.sh"],    // stdout is appended to the tool result
+    "onSend": ["./scripts/announce.sh"]  // runs before each prompt is sent
+  },
+  "web": { "braveApiKey": "" },          // optional; uses Brave for web_search instead of DuckDuckGo Lite
   "providers": {
     // Override a built-in (baseUrl, headers, name, extra models – merged with defaults):
     "groq": { "baseUrl": "https://api.groq.com/openai/v1" },
@@ -287,6 +331,13 @@ Everything lives under XDG paths (override with `LEMURIX_CONFIG_DIR`, `LEMURIX_D
 - Custom providers are queried for `/models` live; their `models` list is used as curated metadata/fallback. Built-in provider overrides with `models` prepend extra models.
 - Set `"enabled": false` on a provider to hide it.
 - Config keys can be changed with `lemurix config set`, e.g. `lemurix config set mode auto`, `lemurix config set autoOrder openrouter,groq,ollama`, `lemurix config set favorites "openrouter/z-ai/glm-5.3:free,groq/openai/gpt-oss-120b"`, `lemurix config set ui.ascii true`, `lemurix config set ui.animations false` (reduced motion). In the TUI model picker, `Ctrl+T` pins/unpins models directly into `favorites`.
+
+### Extending Lemurix
+
+- **MCP servers** — declare stdio (`command`/`args`) or HTTP (`url`) servers under `mcpServers`. Their tools join the tool list as `mcp__<server>__<tool>` and always ask before running; `/mcp` shows connection state. Servers that fail to start are reported and skipped, never fatal. In one-shot mode they connect before the run and disconnect after.
+- **Hooks** — `preTool` hooks get `{event, tool, args, cwd, mode}` as JSON on stdin (plus `LEMURIX_EVENT`/`LEMURIX_TOOL` env vars) and can block a call by exiting non-zero; `postTool` output is appended to the tool result; `onSend` runs before each prompt is sent. Hooks run unapproved (they are *your* config) but with the credential-scrubbed shell environment.
+- **Custom slash commands** — drop Markdown prompt templates in `~/.config/lemurix/commands/*.md` (user) or `.lemurix/commands/*.md` (project; user wins name ties). The file name is the command; `$ARGUMENTS`/`$@` expand to the typed arguments and `$1`–`$9` to individual words. An optional `description:` frontmatter line — or the first `# Heading` — becomes the menu text. The expanded text is sent as a normal prompt, so all permission rules still apply.
+- **Post-turn verify** — set `ui.verifyCommand` (e.g. `"npm test"`) and Lemurix runs it after every agent turn, appending the pass/fail result and trimmed output to the transcript. Commands the safety policy blocks are skipped with a note instead of running.
 
 Model spec format is always `provider/model-id` at the **first** slash; model IDs may contain slashes themselves (e.g. `groq/openai/gpt-oss-120b`, `openrouter/z-ai/glm-5.3:free`).
 
@@ -321,6 +372,7 @@ src/agent/
 src/tools/
   files.js               read_file, write_file, edit_file, list_dir, glob, grep
   shell.js               command risk classifier + safe-ish process-group execution
+  background.js          background task registry (run_background/status/kill)
   preview.js             unified diffs for approvals
   path-guard.js          symlink-safe path containment, sensitive-file detection
   ignore.js              .gitignore parser, default ignores, glob matching, walker

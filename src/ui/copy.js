@@ -4,6 +4,43 @@
  * output (even when collapsed on screen) — is available as copyable text.
  */
 
+import { sliceAnsiText } from '../util/ansi.js';
+
+/**
+ * Normalize a mouse selection (two 0-based cell points, inclusive) into an
+ * ordered {x0, y0, x1, y1} range where (x0,y0) is the start cell and
+ * (x1,y1) the end cell.
+ */
+export function normalizedSelection(a, b) {
+  const p = { x: Math.max(0, a?.x || 0), y: Math.max(0, a?.y || 0) };
+  const q = { x: Math.max(0, b?.x || 0), y: Math.max(0, b?.y || 0) };
+  let start = p;
+  let end = q;
+  if (p.y > q.y || (p.y === q.y && p.x > q.x)) {
+    start = q;
+    end = p;
+  }
+  return { x0: start.x, y0: start.y, x1: end.x, y1: end.y };
+}
+
+/**
+ * Extract plain text for a cell-range selection from rendered frame lines
+ * (ANSI-styled strings). Middle rows are taken whole; trailing whitespace
+ * per line and leading/trailing blank lines are dropped.
+ */
+export function selectionTextFromLines(lines, sel) {
+  if (!Array.isArray(lines) || !sel) return '';
+  const out = [];
+  for (let y = sel.y0; y <= sel.y1 && y < lines.length; y++) {
+    const from = y === sel.y0 ? sel.x0 : 0;
+    const to = y === sel.y1 ? sel.x1 + 1 : Infinity;
+    out.push(sliceAnsiText(lines[y] || '', from, to).replace(/\s+$/, ''));
+  }
+  while (out.length && !out[0].trim()) out.shift();
+  while (out.length && !out[out.length - 1].trim()) out.pop();
+  return out.join('\n');
+}
+
 export function transcriptBlocks(state) {
   const out = [];
   for (const item of state?.items || []) {
