@@ -11,6 +11,7 @@ import { validateCredential, streamChat } from '../providers/client.js';
 import { getCatalog } from '../providers/catalog.js';
 import { recordModelSuccess, recordModelFailure } from '../health.js';
 import { truncate } from '../util/misc.js';
+import { compareVersions, fetchLatestRelease } from '../util/release.js';
 import { THEME } from '../ui/theme.js';
 import { wraps } from '../ui/log.js';
 
@@ -98,15 +99,12 @@ export async function runChecks({ deep = false, securityOnly = false } = {}) {
   if (major >= 20) add('Node.js', 'ok', `v${process.versions.node}`);
   else add('Node.js', 'fail', `v${process.versions.node} is too old`, 'Lemurix needs Node.js 20 or newer.');
   add('Lemurix', 'ok', `v${VERSION}`, '', 'system');
-  // Update hint: compare against the npm registry latest (read-only; never installs).
+  // Update hint: compare against the latest GitHub release (read-only; never installs).
   try {
-    const resp = await fetch('https://registry.npmjs.org/lemurix/latest', { signal: AbortSignal.timeout(4000) });
-    if (resp.ok) {
-      const body = await resp.json().catch(() => null);
-      const latest = body && typeof body.version === 'string' ? body.version : '';
-      const cmp = (a, b) => { const pa = a.split('.').map(Number), pb = b.split('.').map(Number); for (let i = 0; i < 3; i++) { if ((pa[i] || 0) !== (pb[i] || 0)) return (pa[i] || 0) - (pb[i] || 0); } return 0; };
-      if (latest && cmp(latest, VERSION) > 0) add('Lemurix update', 'warn', `v${latest} is available (you have v${VERSION})`, 'Run: npm install -g lemurix');
-      else if (latest) add('Lemurix update', 'ok', `up to date (v${VERSION})`);
+    const latestRelease = await fetchLatestRelease({ timeoutMs: 4000 });
+    if (latestRelease) {
+      if (compareVersions(latestRelease.version, VERSION) > 0) add('Lemurix update', 'warn', `v${latestRelease.version} is available (you have v${VERSION})`, 'Run: lemurix update');
+      else add('Lemurix update', 'ok', `up to date (v${VERSION})`);
     }
   } catch { /* offline — skip the hint silently */ }
 
