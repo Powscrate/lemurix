@@ -37,16 +37,47 @@ $ lemurix "add tests for the auth middleware and run them"
 
 ## Install
 
-Requirements: **Node.js 20 or newer** and a POSIX shell (Linux, macOS, WSL). Git is optional.
+Lemurix ships **standalone binaries** on [GitHub Releases](https://github.com/Powscrate/lemurix/releases) — no Node.js, no npm, no paid service. Each release carries checksum-verified builds for Linux (x64/arm64), macOS (x64/arm64) and Windows (x64).
+
+**Linux & macOS** (installs to `~/.local/bin`, adds it to your PATH):
 
 ```bash
-cd ~/Projects/lemurix
+curl -fsSL https://raw.githubusercontent.com/Powscrate/lemurix/main/install.sh | bash
+```
+
+**Windows** (PowerShell — installs to `%LOCALAPPDATA%\Programs\Lemurix\bin`, updates your user PATH):
+
+```powershell
+irm https://raw.githubusercontent.com/Powscrate/lemurix/main/install.ps1 | iex
+```
+
+The installers detect your OS/CPU, download the matching asset, **verify its SHA256** against the release's `SHA256SUMS` before executing anything, and finish by running `lemurix --version`. Pin a release with `--version v0.4.0` (bash) or `-Version v0.4.0` (PowerShell — download the script first to pass parameters).
+
+**Update & uninstall:**
+
+```bash
+lemurix update            # fetches the latest release, verifies the checksum, swaps the binary in place
+lemurix update --check    # just report whether a newer version exists
+```
+
+```bash
+bash install.sh --uninstall              # remove the binary + PATH entry (keeps your data)
+bash install.sh --uninstall --purge      # also delete config, sessions and cache
+```
+
+On Windows: re-download `install.ps1` and run `./install.ps1 -Uninstall` (add `-Purge` for the data), or simply delete `%LOCALAPPDATA%\Programs\Lemurix\bin\lemurix.exe` and its PATH entry.
+
+**From source** (requires **Node.js 20+**; `lemurix update` prints manual steps in this mode):
+
+```bash
+git clone https://github.com/Powscrate/lemurix && cd lemurix
 npm link                 # puts `lemurix` on your PATH
-# or: npm install -g .
 # or run without installing: node bin/lemurix.js --help
 ```
 
-Or connect a hosted free tier (in the TUI you can just type `/login`):
+> Binary notes: each executable embeds Node.js (built with the experimental Node SEA tooling), so files are ~120 MB. They are ad-hoc signed on macOS and **not code-signed** on Windows — SmartScreen may show a warning on first run ("More info → Run anyway"). Checksums for every asset are in each release.
+
+Then connect a hosted free tier (in the TUI you can just type `/login`):
 
 ```bash
 lemurix login openrouter    # browser sign-in (OAuth PKCE); choose k to paste a key instead

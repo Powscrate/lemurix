@@ -25,6 +25,10 @@ import { readProjectInstructions, collectInstructionLayers, instructionFingerpri
 import { loadCustomCommands, expandCustomCommand, customCommandList } from '../src/ui/custom-commands.js';
 import { slashMenuMatches } from '../src/ui/commands.js';
 import { buildUsageReport, estimateModelCost } from '../src/ui/tui.js';
+import { compareVersions, assetFileName, parseLatestRelease, verifyAssetChecksum, sha256Hex } from '../src/util/release.js';
+import { cmdUpdate } from '../src/commands/update.js';
+import { parseArgv } from '../src/cli.js';
+import { VERSION } from '../src/version.js';
 
 function useTempEnv() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lemurix-feat-'));
@@ -897,6 +901,96 @@ test('web_search: DuckDuckGo and Brave backends against a stubbed fetch', async 
     await assert.rejects(() => webSearch({ query: '   ' }), /query/);
   } finally {
     globalThis.fetch = realFetch;
+  }
+});
+
+
+test('release util: version comparison', () => {
+  assert.equal(compareVersions('0.4.0', '0.3.9'), 1);
+  assert.equal(compareVersions('0.3.9', '0.4.0'), -1);
+  assert.equal(compareVersions('v0.4.0', '0.4.0'), 0);
+  assert.equal(compareVersions('0.4', '0.4.0'), 0);
+  assert.equal(compareVersions('1.0.0', '0.9.9'), 1);
+  assert.equal(compareVersions('0.4.1', '0.4.0'), 1);
+  assert.equal(compareVersions('', '0.0.0'), 0);
+});
+
+test('release util: asset naming per platform/arch', () => {
+  assert.equal(assetFileName('0.4.0', 'linux', 'x64'), 'lemurix_v0.4.0_linux_x64');
+  assert.equal(assetFileName('v0.4.0', 'linux', 'arm64'), 'lemurix_v0.4.0_linux_arm64');
+  assert.equal(assetFileName('0.4.0', 'darwin', 'arm64'), 'lemurix_v0.4.0_macos_arm64');
+  assert.equal(assetFileName('0.4.0', 'win32', 'x64'), 'lemurix_v0.4.0_windows_x64.exe');
+  assert.equal(assetFileName('0.4.0', 'win32', 'arm64'), 'lemurix_v0.4.0_windows_x64.exe', 'windows arm64 falls back to x64 (emulation)');
+  assert.equal(assetFileName('0.4.0', 'freebsd', 'x64'), null);
+  assert.equal(assetFileName('0.4.0', 'linux', 'ia32'), null);
+});
+
+test('release util: latest-release parsing and checksum verification', () => {
+  const parsed = parseLatestRelease({
+    tag_name: 'v0.4.0',
+    html_url: 'https://github.com/Powscrate/lemurix/releases/tag/v0.4.0',
+    assets: [
+      { name: 'lemurix_v0.4.0_linux_x64', browser_download_url: 'https://example.com/a', size: 123 },
+      { name: 'SHA256SUMS', browser_download_url: 'https://example.com/sums', size: 10 },
+      { bogus: true },
+    ],
+  });
+  assert.equal(parsed.version, '0.4.0');
+  assert.equal(parsed.assets.length, 2);
+  assert.equal(parsed.assets[0].url, 'https://example.com/a');
+  assert.equal(parseLatestRelease(null), null);
+  assert.equal(parseLatestRelease({}), null);
+  assert.equal(parseLatestRelease({ assets: [] }), null);
+
+  const buf = Buffer.from('fake-binary-bytes');
+  const sums = `${sha256Hex(buf)}  lemurix_v0.4.0_linux_x64\n`;
+  assert.equal(verifyAssetChecksum(buf, sums, 'lemurix_v0.4.0_linux_x64'), true);
+  assert.equal(verifyAssetChecksum(Buffer.from('tampered'), sums, 'lemurix_v0.4.0_linux_x64'), false);
+  assert.equal(verifyAssetChecksum(buf, sums, 'lemurix_v0.4.0_macos_arm64'), false, 'missing entry fails closed');
+});
+
+test('update command: --check parses, newer release reported, source mode guided', async () => {
+  const parsed = parseArgv(['update', '--check']);
+  assert.equal(parsed.command, 'update');
+  assert.equal(parsed.flags.check, true);
+
+  const realFetch = globalThis.fetch;
+  const realLog = console.log;
+  const savedExit = process.exitCode;
+  const lines = [];
+  console.log = (...a) => lines.push(a.join(' '));
+  const fakeRelease = (tag) => () => Promise.resolve({
+    ok: true,
+    json: async () => ({ tag_name: tag, html_url: 'https://example.com/rel', assets: [] }),
+  });
+  try {
+    globalThis.fetch = fakeRelease('v9.9.9');
+    lines.length = 0;
+    await cmdUpdate({ flags: { check: true } }, {});
+    const checkOut = lines.join('\n');
+    assert.match(checkOut, /v9\.9\.9 is available/);
+    assert.ok(!checkOut.includes('from source'), '--check stops after reporting');
+
+    lines.length = 0;
+    await cmdUpdate({ flags: {} }, {});
+    const out = lines.join('\n');
+    assert.match(out, /v9\.9\.9 is available/);
+    assert.match(out, /running Lemurix from source/, 'non-SEA runs get manual instructions, not a swap');
+
+    globalThis.fetch = fakeRelease(`v${VERSION}`);
+    lines.length = 0;
+    await cmdUpdate({ flags: {} }, {});
+    assert.match(lines.join('\n'), /up to date/);
+
+    globalThis.fetch = () => Promise.reject(new Error('socket hang up'));
+    lines.length = 0;
+    await cmdUpdate({ flags: {} }, {});
+    assert.match(lines.join('\n'), /Could not check for updates/);
+    assert.equal(process.exitCode, 1);
+  } finally {
+    globalThis.fetch = realFetch;
+    console.log = realLog;
+    process.exitCode = savedExit;
   }
 });
 

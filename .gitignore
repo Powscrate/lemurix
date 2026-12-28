@@ -4,3 +4,4 @@ node_modules/
 coverage/
 tmp/
 .lemurix/
+dist/
