@@ -351,6 +351,9 @@ export async function cmdRun(parsed, ui) {
     }
   }
 
+  const { McpManager } = await import('../mcp/client.js');
+  const mcp = McpManager.fromConfig(config);
+  if (mcp.configuredCount) await mcp.connectAll().catch(() => {});
   let res;
   try {
     res = await runAgent({
@@ -366,8 +369,10 @@ export async function cmdRun(parsed, ui) {
       modelSpec,
       maxSteps,
       temperature,
+      mcp: mcp.configuredCount ? mcp : null,
     });
   } finally {
+    try { await mcp.dispose(); } catch { /* ignore */ }
     spinner.stop();
     process.removeListener('SIGINT', onSigint);
   }

@@ -35,6 +35,10 @@ export const TUI_COMMANDS = [
   { name: 'tasks', args: '', desc: 'Background tasks — inspect output, kill, clear finished' },
   { name: 'remember', args: '<note>', desc: 'Save a note to project memory (LEMURIX.md) for future sessions' },
   { name: 'memory', args: '', desc: 'Show project instruction files and the active one' },
+  { name: 'commit', args: '[message]', desc: 'Ask the agent to commit the current changes' },
+  { name: 'pr', args: '[title]', desc: 'Push the branch and open a pull request (needs gh)' },
+  { name: 'fork', args: '[title]', desc: 'Fork this session into a new one (original untouched)' },
+  { name: 'mcp', args: '', desc: 'Show connected MCP servers and their tools' },
   { name: 'plan', args: '', desc: 'Toggle Plan mode (read-only exploration)' },
   { name: 'quit', args: '', desc: 'Exit Lemurix' },
 ];
@@ -58,11 +62,14 @@ export function parseSlash(value) {
 }
 
 /** Matching commands for the autocomplete menu; null when the menu should be hidden. */
-export function slashMenuMatches(value) {
+export function slashMenuMatches(value, extras = null) {
   const s = String(value || '');
   if (!s.startsWith('/') || /\s/.test(s)) return null;
   const q = s.slice(1).toLowerCase();
-  const matches = TUI_COMMANDS.filter((c) => c.name.startsWith(q));
+  const pool = extras?.length
+    ? [...TUI_COMMANDS, ...extras.filter((e) => e?.name && !TUI_COMMANDS.some((c) => c.name === e.name))]
+    : TUI_COMMANDS;
+  const matches = pool.filter((c) => c.name.startsWith(q));
   if (!matches.length) return null;
   return matches;
 }

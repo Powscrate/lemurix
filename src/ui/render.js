@@ -491,6 +491,22 @@ function renderToolItem(item, W, P, theme, glyphs, state, now, sink) {
   return out;
 }
 
+function renderTodosItem(item, W, P, theme, glyphs) {
+  const out = [];
+  const todos = item.todos || [];
+  const done = todos.filter((t) => t.status === 'completed').length;
+  out.push(`  ${P.fg(theme.accent, glyphs.brand)} ${P.fg(theme.text, 'Tasks', { bold: true })}${P.fg(theme.textFaint, ` · ${done}/${todos.length} done`)}`);
+  for (const t of todos) {
+    const mark = t.status === 'completed'
+      ? P.fg(theme.green, glyphs.check)
+      : t.status === 'in_progress' ? P.fg(theme.accent, '❯') : P.fg(theme.textFaint, '○');
+    const text = truncate(sanitizeTerminal(t.text), Math.max(10, W - 10));
+    out.push(`    ${mark} ${P.fg(t.status === 'completed' ? theme.textFaint : theme.text, text)}`);
+  }
+  out.push('');
+  return out;
+}
+
 function renderNoticeItem(item, W, P, theme, glyphs) {
   const out = [];
   const text = sanitizeTerminal(item.text || '');
@@ -533,6 +549,7 @@ export function renderTranscript(state, W, { P, theme, glyphs, now = Date.now() 
     if (item.type === 'user') out.push(...renderUserItem(item, W, P, theme, glyphs, state, sink));
     else if (item.type === 'assistant') out.push(...renderAssistantItem(item, W, P, theme, glyphs, state, now, sink));
     else if (item.type === 'tool') out.push(...renderToolItem(item, W, P, theme, glyphs, state, now, sink));
+    else if (item.type === 'todos') out.push(...renderTodosItem(item, W, P, theme, glyphs));
     else if (item.type === 'notice') out.push(...renderNoticeItem(item, W, P, theme, glyphs));
     if (sink.reasoning) toggleSpans.push({ index: idx, kind: 'reasoning', start: base + sink.reasoning.from, end: base + sink.reasoning.to });
     if (sink.tool) toggleSpans.push({ index: idx, kind: 'tool', start: base + sink.tool.from, end: base + sink.tool.to });
@@ -856,7 +873,7 @@ function renderMentionMenu(state, menu, W, P, theme, glyphs) {
  */
 export function computeComposer(state, contentW, P, theme, glyphs, now = Date.now()) {
   const disabled = Boolean(state.overlay) || Boolean(state.compacting);
-  const matches = !disabled && !state.running ? slashMenuMatches(state.input.value) : null;
+  const matches = !disabled && !state.running ? slashMenuMatches(state.input.value, state.customCommands) : null;
   const menuLines = matches ? renderSlashMenu(state, matches, contentW, P, theme, glyphs) : [];
   const mentionMenu = computeMentionMenu(state);
   const mentionLines = mentionMenu ? renderMentionMenu(state, mentionMenu, contentW, P, theme, glyphs) : [];

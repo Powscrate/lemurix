@@ -7,6 +7,7 @@ import { ProviderError, isAbort } from '../providers/errors.js';
 import { buildSystemPrompt } from './prompt.js';
 import { toApiMessages, trimMessages } from './context.js';
 import { getToolSchemas, executeTool, summarizeToolCall, TOOLS } from '../tools/index.js';
+import { runHooks } from './hooks.js';
 import { drainCompletedNotifications } from '../tools/background.js';
 import { PermissionManager } from '../permissions.js';
 import { makeTitle, emptyUsage } from '../session.js';
@@ -234,6 +235,7 @@ export async function runAgent({
   temperature,
   maxSteps,
   includeInstructions = true,
+  mcp = null,
   stream: _stream = true,
   allowedTools = null,
   _subagentDepth = 0,
@@ -328,10 +330,16 @@ export async function runAgent({
   }
 
   let systemPrompt = buildSystemPrompt({ cwd, mode: permissions.mode, modelSpec: requestedSpec, includeInstructions });
+  if (Array.isArray(config?.hooks?.onSend) && config.hooks.onSend.length && prompt) {
+    const hookRes = await runHooks(config.hooks.onSend, { event: 'onSend', cwd, mode: permissions.mode, prompt: String(prompt).slice(0, 1000) }, { signal });
+    if (hookRes.code !== 0) {
+      emit({ type: 'notice', level: 'warn', message: `onSend hook failed (exit ${hookRes.code}): ${truncate(hookRes.output || hookRes.reason || 'no output', 240)}` });
+    }
+  }
   if (session.summary) {
     systemPrompt += `\n\n# Earlier conversation summary\nThe conversation so far was compacted into this summary. Use it as context and continue seamlessly:\n\n${session.summary}`;
   }
-  const toolSchemas = getToolSchemas(allowedTools);
+  const toolSchemas = [...getToolSchemas(allowedTools), ...(mcp && !allowedTools ? mcp.schemas() : [])];
 
   const emitBackgroundNotices = () => {
     for (const t of drainCompletedNotifications()) {
@@ -580,17 +588,34 @@ export async function runAgent({
       } else if (signal?.aborted) {
         result = { ok: false, isError: true, content: 'Error: Cancelled by user.', meta: {} };
       } else {
-        result = await executeTool(name, args, {
-          cwd,
-          extraRoots: permissions.extraRoots,
-          permissions,
-          signal,
-          onToolOutput: ({ stream, text }) => emit({ type: 'tool_output', id: tc.id, stream, text }),
-          runSubagent: _subagentDepth === 0 ? ({ prompt, maxSteps: subMax, onProgress }) => runSubAgent({
-            prompt, maxSteps: subMax, onProgress,
-            env: { cwd, config, signal, catalog: cat, requestedSpec, sessionId: session.id, extraRoots: permissions.extraRoots, includeInstructions },
-          }) : undefined,
-        });
+        const hookCfg = config?.hooks && typeof config.hooks === 'object' ? config.hooks : null;
+        let hookBlocked = null;
+        if (Array.isArray(hookCfg?.preTool) && hookCfg.preTool.length) {
+          const pre = await runHooks(hookCfg.preTool, { event: 'preTool', tool: name, args, cwd, mode: permissions.mode }, { signal });
+          if (pre.blocked) hookBlocked = { ok: false, isError: true, content: `Error: blocked by a pre-tool hook: ${pre.reason}`, meta: {} };
+        }
+        if (hookBlocked) {
+          result = hookBlocked;
+        } else {
+          result = await executeTool(name, args, {
+            cwd,
+            extraRoots: permissions.extraRoots,
+            permissions,
+            signal,
+            session,
+            config,
+            mcp,
+            onToolOutput: ({ stream, text }) => emit({ type: 'tool_output', id: tc.id, stream, text }),
+            runSubagent: _subagentDepth === 0 ? ({ prompt, maxSteps: subMax, onProgress }) => runSubAgent({
+              prompt, maxSteps: subMax, onProgress,
+              env: { cwd, config, signal, catalog: cat, requestedSpec, sessionId: session.id, extraRoots: permissions.extraRoots, includeInstructions },
+            }) : undefined,
+          });
+          if (Array.isArray(hookCfg?.postTool) && hookCfg.postTool.length && result && !signal?.aborted) {
+            const post = await runHooks(hookCfg.postTool, { event: 'postTool', tool: name, args, cwd, mode: permissions.mode, isError: Boolean(result.isError), content: truncate(String(result.content || ''), 2000) }, { signal });
+            if (post.output) result = { ...result, content: `${result.content || ''}\n[hook] ${post.output}` };
+          }
+        }
       }
       const toolDuration = Date.now() - t0;
 

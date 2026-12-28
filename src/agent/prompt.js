@@ -7,20 +7,52 @@ import { truncate } from '../util/misc.js';
 // New instruction file names first; existing repositories keep working after the rename.
 const INSTRUCTION_FILES = ['LEMURIX.md', 'AGENTS.md', '.lemurix/instructions.md'];
 
-/** Read project instructions (first file found). Returns {file, text} or null. */
-export function readProjectInstructions(cwd) {
-  for (const rel of INSTRUCTION_FILES) {
-    try {
-      const file = path.join(cwd, rel);
-      const stat = fs.statSync(file);
-      if (!stat.isFile() || stat.size > 200_000) continue;
-      const text = fs.readFileSync(file, 'utf8').trim();
-      if (text) return { file: rel, text: truncate(text, 12_000) };
-    } catch {
-      /* not present */
+/**
+ * Instruction files from cwd upward to the repo root (a directory with a
+ * .git entry) or the filesystem root — farthest first, nearest last, so
+ * closer files win when the model reads top-to-bottom. Labels are paths
+ * relative to cwd (`AGENTS.md`, `../AGENTS.md`, …).
+ */
+export function collectInstructionLayers(cwd) {
+  const root = path.resolve(cwd || '.');
+  const layers = [];
+  let dir = root;
+  for (let depth = 0; depth < 8; depth++) {
+    for (const rel of INSTRUCTION_FILES) {
+      try {
+        const file = path.join(dir, rel);
+        const stat = fs.statSync(file);
+        if (!stat.isFile() || stat.size > 200_000) continue;
+        const text = fs.readFileSync(file, 'utf8').trim();
+        if (!text) continue;
+        layers.push({ label: path.relative(root, file) || rel, file, rel, text });
+      } catch { /* not present */ }
     }
+    if (fs.existsSync(path.join(dir, '.git'))) break;
+    const parent = path.dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
   }
-  return null;
+  return layers.reverse();
+}
+
+/**
+ * Merged project instructions (budget-capped). Returns {file, text} where
+ * file is the nearest layer's label, or null when no instructions exist.
+ */
+export function readProjectInstructions(cwd) {
+  const layers = collectInstructionLayers(cwd);
+  if (!layers.length) return null;
+  let budget = 12_000;
+  const parts = [];
+  for (const layer of layers) {
+    if (budget <= 0) break;
+    let text = layer.text;
+    if (text.length > budget) text = text.slice(0, budget) + '\n… (truncated)';
+    budget -= text.length;
+    parts.push(layers.length > 1 ? `## ${layer.label}\n\n${text}` : text);
+  }
+  return { file: layers[layers.length - 1].label, text: parts.join('\n\n') };
 }
 
 /** Every instruction-file candidate and whether it exists (for /memory and /context). */
@@ -145,15 +177,13 @@ export function buildSystemPrompt({ cwd, mode = 'ask', modelSpec = 'auto', trimN
  * held back until the user approves it (TUI: /trust approve).
  */
 export function instructionFingerprint(cwd) {
-  const files = listInstructionFiles(cwd).filter((f) => f.exists);
-  if (!files.length) return { fingerprint: null, files: [] };
+  const layers = collectInstructionLayers(cwd);
+  if (!layers.length) return { fingerprint: null, files: [] };
   let h = 5381;
   const rels = [];
-  for (const f of files) {
-    rels.push(f.rel);
-    let text = '';
-    try { text = fs.readFileSync(path.join(cwd, f.rel), 'utf8'); } catch { continue; }
-    const joined = `${f.rel}\0${text.length}\0${text}`;
+  for (const layer of layers) {
+    rels.push(layer.label);
+    const joined = `${layer.label}\0${layer.text.length}\0${layer.text}`;
     for (let i = 0; i < joined.length; i++) h = ((h << 5) + h + joined.charCodeAt(i)) >>> 0;
   }
   return { fingerprint: h.toString(36), files: rels };
