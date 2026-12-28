@@ -189,12 +189,15 @@ Tool output and command results are capped before being sent back to the model. 
 
 ### Safety model
 
-- Catastrophic commands are **always blocked**, even in Auto or if the model asks twice: recursive deletes of `/`, `/home`, `/home/<user>`, `~`, `$HOME`, `/etc` and similar top-level paths; `mkfs`; `wipefs`; `dd`/`shred`/redirection to block devices; recursive `chmod`/`chown` on system paths; shutdown/reboot; fork bombs.
-- Risky commands ask in every mode: `sudo`/`doas`, `rm -r`, other `dd`/`shred`, `kill -9`/`pkill`/`killall`, `git push --force`, `git reset --hard`, `git clean -f`, `find -delete`, package publishes, `terraform destroy`, `kubectl delete`, Docker prune, `curl|wget … | sh`.
+- Catastrophic commands are **always blocked**, even in Auto or if the model asks twice: recursive deletes of `/`, `/home`, `/home/<user>`, `~`, `$HOME`, `/etc` and similar top-level paths; `mkfs`; `wipefs`; `dd`/`shred`/redirection to block devices; recursive `chmod`/`chown` on system paths; shutdown/reboot; fork bombs; writes (redirection or `tee`) into system directories (`/etc`, `/boot`, `/usr`, `/sys`, `/proc`) or credential/shell dotfiles (`~/.ssh`, `~/.aws`, `~/.bashrc`, …).
+- Risky commands ask in every mode: `sudo`/`doas`, `rm -r`, other `dd`/`shred`, `kill -9`/`pkill`/`killall`, `git push --force`, `git reset --hard`, `git clean -f`, `git checkout -- .` / `git restore .` (discards uncommitted work), `git push --delete`, writes into `/var`, `find -delete`, package publishes, `terraform destroy`, `kubectl delete`, Docker prune, `curl|wget … | sh`.
 - Credential-like files (`.env*`, `id_rsa*`, `*.pem`, `*.key`, `.npmrc`, `.netrc`, `.ssh/`, `.aws/`, `.kube/config`, `.docker/config.json`, `service-account*.json`, `lemurix/auth.json`) always need approval before an agent reads them. `.env.example`-style templates are exempt. `grep`/`glob` skip these files during directory walks.
 - Path containment is checked on **canonical (symlink-resolved) paths**, including for files that do not exist yet, so a symlink cannot silently escape the workspace.
 - API keys are redacted from provider error messages. Terminal control sequences from model output, files, command output and session titles are stripped before rendering.
-- **Important:** permissions are an approval layer, not an OS sandbox. Approved tools run as your user with your full environment. Use a container, VM or dedicated user for untrusted repositories.
+- Shell commands run with a **scrubbed environment**: variables that look like credentials (`*_API_KEY`, `*_TOKEN`, `*SECRET*`, `*_KEY`, …) are removed before spawning, so `env` dumps and stray binaries cannot leak your provider keys to the model. Export a token inline in the command itself if a task truly needs one.
+- Sessions are stored `0600`, and credential-shaped strings (API keys, tokens, JWTs, private-key blocks, `password=…`) are **redacted from the stored transcript and from `/export`** — your terminal still shows real output; only persisted copies are masked.
+- If a repo's instruction file (`AGENTS.md` / `LEMURIX.md`) appears or changes, Lemurix shows a **one-time notice** — those files act as prompt-shaping guidance. Review exactly what is loaded any time with `/prime`.
+- **Important:** permissions are an approval layer, not an OS sandbox. Approved tools run as your user (with provider credentials scrubbed from their environment). Use a container, VM or dedicated user for untrusted repositories.
 
 ## One-shot / print mode
 

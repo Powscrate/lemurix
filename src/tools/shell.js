@@ -229,6 +229,21 @@ export function classifyCommand(command) {
       if (args[0] === 'reset' && args.includes('--hard')) markRisky('discards uncommitted changes (git reset --hard)');
       if (args[0] === 'clean' && args.some((a) => /^-[a-zA-Z]*f/.test(a))) markRisky('deletes untracked files (git clean -f)');
     }
+    if (base === 'git' && (args[0] === 'checkout' || args[0] === 'restore') && (args.includes('--') || args.includes('.'))) {
+      markRisky('discards uncommitted changes (git checkout/restore)');
+    }
+    if (base === 'git' && args[0] === 'push' && (args.includes('--delete') || args.some((a) => /^:.+/.test(a)))) {
+      markRisky('deletes a remote branch (git push --delete)');
+    }
+    // Redirection/tee into system directories or credential & shell dotfiles
+    // is never part of normal project work — block it outright.
+    if (/>\s*\/(etc|boot|usr|sys|proc)\b/.test(seg) || /\btee\b[^|]*\s\/(etc|boot|usr|sys|proc)\b/.test(seg)) {
+      return { level: 'blocked', reason: 'writes into a system directory' };
+    }
+    if (/>(?:>)?\s*[^|\n]*(\/\.ssh|\/\.gnupg|\/\.aws|\/\.kube|\.(bashrc|zshrc|bash_profile|profile))\b/.test(seg) || /\btee\b[^|]*(\/\.ssh|\/\.gnupg|\/\.aws)/.test(seg)) {
+      return { level: 'blocked', reason: 'writes into shell or credential dotfiles' };
+    }
+    if (/>\s*\/var\b/.test(seg)) markRisky('writes into /var');
     if ((base === 'npm' || base === 'pnpm' || base === 'yarn') && args[0] === 'publish') markRisky('publishes a package');
     if (base === 'cargo' && args[0] === 'publish') markRisky('publishes a crate');
     if (base === 'twine' && args[0] === 'upload') markRisky('uploads a package');
@@ -284,10 +299,30 @@ function truncateForModel(text, max = 40_000) {
  * Uses bash -c (or sh) on POSIX and cmd /c on Windows, stdin closed, and kills
  * the whole process group on timeout/cancel.
  */
-/** Environment for agent-run shell commands: pager-free, color-free, non-interactive. */
+const SECRET_ENV_NAME = /(api[_-]?key|access[_-]?key|secret|token|password|passwd|credential|private[_-]?key|(^|_)key$)/i;
+const SECRET_ENV_EXACT = new Set(['KEY', 'APIKEY']);
+
+/**
+ * Environment for agent-run shell commands minus anything credential-shaped:
+ * provider keys from the user's own shell env (GROQ_API_KEY, GITHUB_TOKEN, …)
+ * must not leak to the model via `env`/`printenv` dumps or to arbitrary
+ * binaries the agent invokes. Name-based only — SSH_AUTH_SOCK, EDITOR,
+ * NODE_ENV and friends pass through untouched.
+ */
+export function scrubEnv(env = process.env) {
+  const out = {};
+  for (const [k, v] of Object.entries(env || {})) {
+    if (v === undefined) continue;
+    if (SECRET_ENV_NAME.test(k) || SECRET_ENV_EXACT.has(k.toUpperCase())) continue;
+    out[k] = v;
+  }
+  return out;
+}
+
+/** Environment for agent-run shell commands: pager-free, color-free, non-interactive. Credential-shaped variables are scrubbed (see scrubEnv). */
 export function commandEnv() {
   return {
-    ...process.env,
+    ...scrubEnv(process.env),
     PAGER: 'cat',
     GIT_PAGER: 'cat',
     GIT_TERMINAL_PROMPT: '0',
