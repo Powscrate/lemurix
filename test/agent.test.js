@@ -78,8 +78,8 @@ test('agent: simple streaming turn persists session and emits events', async () 
     assert.equal(chat.body.messages[0].role, 'system');
     assert.match(chat.body.messages[0].content, /You are Lemurix, an AI coding agent/);
     assert.equal(chat.body.messages[1].content, 'Say hi');
-    assert.ok(Array.isArray(chat.body.tools) && chat.body.tools.length === 11)
-    assert.deepEqual(chat.body.tools.map((t) => t.function.name), ['read_file', 'write_file', 'edit_file', 'list_dir', 'glob', 'grep', 'run_command', 'run_background', 'background_status', 'background_kill', 'task']);
+    assert.ok(Array.isArray(chat.body.tools) && chat.body.tools.length === 14)
+    assert.deepEqual(chat.body.tools.map((t) => t.function.name), ['read_file', 'write_file', 'edit_file', 'list_dir', 'glob', 'grep', 'run_command', 'run_background', 'background_status', 'background_kill', 'task', 'web_search', 'web_fetch', 'todo']);
     const done = events.find((e) => e.type === 'done');
     assert.equal(done.reason, 'complete');
     assert.equal(done.spec, 'mock/mock-model');

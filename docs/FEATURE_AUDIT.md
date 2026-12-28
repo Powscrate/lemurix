@@ -215,3 +215,24 @@ permissions, sessions and TUI are complete and, in safety, ahead of peers.
 It needs *more surface*: MCP above all, then web tools and a todo list.
 Ship those three and the honest answer to "have we got what we need?"
 becomes yes.
+
+## Implementation status (2026-12-27)
+
+All P0–P2 items above have shipped:
+
+- **P0** — MCP client (`src/mcp/client.js`, stdio + streamable HTTP,
+  tools namespaced `mcp__<server>__<tool>`, always-ask approvals,
+  `/mcp` surface); `web_search` / `web_fetch` (`src/tools/web.js`, Brave
+  when configured else keyless DuckDuckGo Lite, metadata-host refusal,
+  results framed as untrusted data); `todo` tool (`src/tools/todo.js`,
+  session-persisted checklist distinct from background `/tasks`).
+- **P1** — shell hooks (`preTool`/`postTool`/`onSend`, JSON payload on
+  stdin, credential-scrubbed env) and Markdown custom slash commands
+  (`~/.config/lemurix/commands/`, `.lemurix/commands/`); nested
+  instruction rules merged repo-root-down with a whole-set trust
+  fingerprint; `ui.verifyCommand` post-turn check; approval-gated
+  `/commit` and `/pr` (gh) helpers.
+- **P2** — `/usage` $ cost estimates from catalog pricing where known;
+  first-class `/fork`; `doctor` npm update hint (read-only).
+
+Slash commands: 42. Built-in tools: 14. Tests: 222 passing.

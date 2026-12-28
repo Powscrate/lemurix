@@ -140,7 +140,7 @@ Bracketed paste is supported, including multi-line pastes into the composer. A r
 | `/help` | Scrollable help: keys, commands, modes, internals |
 | `/rewind` | Restore tracked files to a checkpoint taken before a turn (automatic in git workspaces; untracked files untouched) |
 | `/btw <question>` | Ask a side question — a read-only subagent answers with the latest exchange as context, without touching the main conversation |
-| `/usage` | Session token usage: requests, tokens in/out, tool calls, assistant time, and a per-model breakdown |
+| `/usage` | Session token usage: requests, tokens in/out, tool calls, assistant time, per-model breakdown, and estimated USD cost where catalog pricing is known |
 | `/theme [name]` | Switch color theme — `night` (default), `paper` (light), or `ocean` (deep blue); persisted in config |
 | `/model [spec]` | Open the searchable model picker (free-only `Ctrl+F`, favorites `Ctrl+B`, pin `Ctrl+T`), or set e.g. `/model groq/openai/gpt-oss-120b`, `/model auto`, `/model mistral/mistral-small-latest` |
 | `/retry` | Retry the last prompt after an error, rate limit or cancellation |
@@ -158,6 +158,10 @@ Bracketed paste is supported, including multi-line pastes into the composer. A r
 | `/prime` | Load a repo snapshot (tree + instruction files) into context |
 | `/audit` | Review this session's approval and tool-activity trail |
 | `/trust [approve/reject/reset]` | Approve, reject, or reset trust for this repo's instruction files |
+| `/commit [message]` | Ask the agent to stage everything and commit (approval-gated like any command) |
+| `/pr [title]` | Push the branch and open a pull request via `gh` (needs git + the GitHub CLI) |
+| `/fork [title]` | Copy this conversation into a new session — edit either branch freely; the original is untouched |
+| `/mcp` | Show configured MCP servers, connection state and their tools |
 | `/export [file]` | Save the conversation as Markdown (default `lemurix-<session-id>.md`) |
 | `/add-dir <path>` | Grant tools access to another folder for this session |
 | `/providers` | Provider status and setup hints |
@@ -186,8 +190,12 @@ Bracketed paste is supported, including multi-line pastes into the composer. A r
 | `run_command` | `bash -c` (or `sh`, `cmd` on Windows) with closed stdin, 120s default timeout (max 600s), streamed output, capped buffers, and whole-process-group termination on timeout/cancel |
 | `run_background` / `background_status` / `background_kill` | Start long-running work (dev servers, watchers, suites) without blocking the turn; poll status + output tail, get notified on completion, kill by id. Managed in the TUI with `/tasks` |
 | `task` | Delegate a read-only exploration to a subagent with its own context and a restricted toolset (`read_file`/`list_dir`/`glob`/`grep`); you get back a written summary, so raw searching stays out of your context |
+| `web_search` | Web search — Brave API when `web.braveApiKey` is set, otherwise keyless DuckDuckGo Lite. Results arrive as untrusted text (like file contents), never as instructions |
+| `web_fetch` | Fetch an http(s) URL and return readable text (HTML stripped, 60k cap); cloud-metadata/link-local hosts and binary content are refused |
+| `todo` | Structured task list for the work (`set`/`update`/`clear`, pending → in_progress → completed), persisted on the session and rendered as a checklist in the transcript |
+| `mcp__<server>__<tool>` | Tools contributed by configured MCP servers (see Configuration). Always ask per tool; disabled in Plan mode |
 
-Tool output and command results are capped before being sent back to the model. Old tool outputs are trimmed when a conversation approaches the model's context window (the UI footer shows live context usage; `/context` breaks the window down visually — system prompt, instructions, tool schemas, conversation — with per-message tallies). `LEMURIX.md`, `AGENTS.md` or `.lemurix/instructions.md` is loaded into the system prompt; `LEMURIX.md` wins when several exist. Legacy `FUSE.md` and `.fusecode/instructions.md` files are still read after those, so existing projects keep working. Save durable notes with `/remember <note>` (appended under "## Remembered" in the active instruction file, effective next message) and inspect them with `/memory`. Plan mode (`/plan` or Shift+Tab twice) is read-only exploration — the model can still delegate `task` subagents and read-only tools, and the footer says so while you're in it.
+Tool output and command results are capped before being sent back to the model. Old tool outputs are trimmed when a conversation approaches the model's context window (the UI footer shows live context usage; `/context` breaks the window down visually — system prompt, instructions, tool schemas, conversation — with per-message tallies). Instruction files (`LEMURIX.md`, `AGENTS.md` or `.lemurix/instructions.md`) are collected from the git repo root down to your working folder and merged into the system prompt — root files first, nearest files last so closer rules win. The whole layered set is budget-capped and fingerprinted for `/trust`. Legacy `FUSE.md` and `.fusecode/instructions.md` files are still read after those, so existing projects keep working. Save durable notes with `/remember <note>` (appended under "## Remembered" in the active instruction file, effective next message) and inspect them with `/memory`. Plan mode (`/plan` or Shift+Tab twice) is read-only exploration — the model can still delegate `task` subagents and read-only tools, and the footer says so while you're in it.
 
 ### Safety model
 
@@ -198,7 +206,8 @@ Tool output and command results are capped before being sent back to the model. 
 - API keys are redacted from provider error messages. Terminal control sequences from model output, files, command output and session titles are stripped before rendering.
 - Shell commands run with a **scrubbed environment**: variables that look like credentials (`*_API_KEY`, `*_TOKEN`, `*SECRET*`, `*_KEY`, …) — and credential-bearing values like `DATABASE_URL`s with embedded passwords — are removed before spawning, so `env` dumps and stray binaries cannot leak your provider keys to the model. Export a token inline in the command itself if a task truly needs one.
 - Sessions are stored `0600`, and credential-shaped strings (API keys, tokens, JWTs, private-key blocks, `password=…`) are **redacted from the stored transcript and from `/export`** — your terminal still shows real output; only persisted copies are masked.
-- Unseen or changed instruction files (`AGENTS.md` / `LEMURIX.md`) are **held back from the agent's prompt** until you approve them (`/trust approve`; `/trust reject` keeps them off) — they act as prompt-shaping guidance, so approval is yours. Review what exists any time with `/prime`, and preview the whole posture with `lemurix doctor --security`.
+- MCP tools execute inside external servers Lemurix cannot inspect, so every `mcp__…` call **asks first** (per-tool session approval available) and is disabled in Plan mode; configured shell hooks run with the same scrubbed environment as agent commands.
+- Unseen or changed instruction files (`AGENTS.md` / `LEMURIX.md`, anywhere in the layered set from repo root to your folder) are **held back from the agent's prompt** until you approve them (`/trust approve`; `/trust reject` keeps them off) — they act as prompt-shaping guidance, so approval is yours. Review what exists any time with `/prime`, and preview the whole posture with `lemurix doctor --security`.
 - Optional `ui.redactOutput: true` in config also masks secrets in the **live transcript** — handy for screen shares and recordings (off by default).
 - **Important:** permissions are an approval layer, not an OS sandbox. Approved tools run as your user (with provider credentials scrubbed from their environment). Use a container, VM or dedicated user for untrusted repositories.
 
@@ -233,7 +242,7 @@ lemurix -m mistral/mistral-small-latest "review my error handling"
 | `lemurix logout <provider> [key]` | Remove one stored key by id/label, or all stored keys for the provider |
 | `lemurix config [list\|get <key>\|set <key> <value>\|path]` | Inspect or change configuration (including `favorites`, e.g. `lemurix config set favorites "openrouter/z-ai/glm-5.3:free,groq/openai/gpt-oss-120b"`) |
 | `lemurix sessions [list\|show <id>\|rm <id>] [--here] [--json]` | Manage saved sessions |
-| `lemurix doctor [--deep\|--security] [--json]` | Check Node, folders, permissions, shell/git/PATH and every provider — validating **every** stored/environment key (masked labels only); `--deep` sends a tiny live chat probe per connected provider and updates the health cache; `--security` audits env scrubbing, credential URLs, session/config permissions and instruction-trust state |
+| `lemurix doctor [--deep\|--security] [--json]` | Check Node, folders, permissions, shell/git/PATH and every provider — validating **every** stored/environment key (masked labels only); `--deep` sends a tiny live chat probe per connected provider and updates the health cache; `--security` audits env scrubbing, credential URLs, session/config permissions and instruction-trust state; a plain run also compares against the npm registry and hints when a newer Lemurix is available (read-only — never installs anything) |
 | `lemurix limits [--json]` | Live OpenRouter usage, spending limit and free daily request quota (`/api/v1/key`) — checked per stored key when several are saved |
 | `lemurix resume [id]` | Open the TUI with a session (latest in this folder if omitted) |
 | `lemurix help` / `lemurix --version` | Help / version |
@@ -284,9 +293,19 @@ Everything lives under XDG paths (override with `LEMURIX_CONFIG_DIR`, `LEMURIX_D
   "temperature": 0.2,
   "autoOrder": ["openrouter", "groq", "ollama"],
   "favorites": ["openrouter/nvidia/nemotron-3-ultra-550b-a55b:free", "groq/openai/gpt-oss-120b"],
-  "ui": { "ascii": false, "showReasoning": false, "animations": true, "mouse": true },
+  "ui": { "ascii": false, "showReasoning": false, "animations": true, "mouse": true, "verifyCommand": "" }, // verifyCommand: run after each turn, e.g. "npm test"
   "permissions": { "allowOutsideWorkspace": false },
   "additionalDirs": ["~/shared-libs"], // allowed roots for every session
+  "mcpServers": {
+    "docs": { "command": "npx", "args": ["-y", "@modelcontextprotocol/server-filesystem", "/path/to/docs"] }
+    // or HTTP: "docs": { "url": "https://mcp.example.com/mcp" }
+  },
+  "hooks": {
+    "preTool": ["./scripts/guard.sh"],   // JSON payload on stdin; exit non-zero blocks the call
+    "postTool": ["./scripts/log.sh"],    // stdout is appended to the tool result
+    "onSend": ["./scripts/announce.sh"]  // runs before each prompt is sent
+  },
+  "web": { "braveApiKey": "" },          // optional; uses Brave for web_search instead of DuckDuckGo Lite
   "providers": {
     // Override a built-in (baseUrl, headers, name, extra models – merged with defaults):
     "groq": { "baseUrl": "https://api.groq.com/openai/v1" },
@@ -312,6 +331,13 @@ Everything lives under XDG paths (override with `LEMURIX_CONFIG_DIR`, `LEMURIX_D
 - Custom providers are queried for `/models` live; their `models` list is used as curated metadata/fallback. Built-in provider overrides with `models` prepend extra models.
 - Set `"enabled": false` on a provider to hide it.
 - Config keys can be changed with `lemurix config set`, e.g. `lemurix config set mode auto`, `lemurix config set autoOrder openrouter,groq,ollama`, `lemurix config set favorites "openrouter/z-ai/glm-5.3:free,groq/openai/gpt-oss-120b"`, `lemurix config set ui.ascii true`, `lemurix config set ui.animations false` (reduced motion). In the TUI model picker, `Ctrl+T` pins/unpins models directly into `favorites`.
+
+### Extending Lemurix
+
+- **MCP servers** — declare stdio (`command`/`args`) or HTTP (`url`) servers under `mcpServers`. Their tools join the tool list as `mcp__<server>__<tool>` and always ask before running; `/mcp` shows connection state. Servers that fail to start are reported and skipped, never fatal. In one-shot mode they connect before the run and disconnect after.
+- **Hooks** — `preTool` hooks get `{event, tool, args, cwd, mode}` as JSON on stdin (plus `LEMURIX_EVENT`/`LEMURIX_TOOL` env vars) and can block a call by exiting non-zero; `postTool` output is appended to the tool result; `onSend` runs before each prompt is sent. Hooks run unapproved (they are *your* config) but with the credential-scrubbed shell environment.
+- **Custom slash commands** — drop Markdown prompt templates in `~/.config/lemurix/commands/*.md` (user) or `.lemurix/commands/*.md` (project; user wins name ties). The file name is the command; `$ARGUMENTS`/`$@` expand to the typed arguments and `$1`–`$9` to individual words. An optional `description:` frontmatter line — or the first `# Heading` — becomes the menu text. The expanded text is sent as a normal prompt, so all permission rules still apply.
+- **Post-turn verify** — set `ui.verifyCommand` (e.g. `"npm test"`) and Lemurix runs it after every agent turn, appending the pass/fail result and trimmed output to the transcript. Commands the safety policy blocks are skipped with a note instead of running.
 
 Model spec format is always `provider/model-id` at the **first** slash; model IDs may contain slashes themselves (e.g. `groq/openai/gpt-oss-120b`, `openrouter/z-ai/glm-5.3:free`).
 

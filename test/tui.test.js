@@ -18,6 +18,7 @@ import { THEME, getGlyphs } from '../src/ui/theme.js';
 import { TuiApp, detectGitBranch, resolveEditorCommand, runEditorOnFile, readEditedPrompt, getWorkingTreeDiff, buildContextReport, buildPrimeContext, summarizeToolChanges, formatChangeSummary, instructionFingerprint, buildAuditReport } from '../src/ui/tui.js';
 import { parseArgv } from '../src/cli.js';
 import { classifyCommand, scrubEnv } from '../src/tools/shell.js';
+import { TUI_COMMANDS } from '../src/ui/commands.js';
 import { SessionStore, newSession, sessionToMarkdown } from '../src/session.js';
 import { redactSecrets } from '../src/util/redact.js';
 import { buildSystemPrompt } from '../src/agent/prompt.js';
@@ -338,7 +339,7 @@ test('render: slash command menu appears only for a bare slash query and selects
   assert.match(f.text, /\/help/);
   assert.match(f.text, /\/model/);
   // selected row follows slashIndex; selecting a command far down scrolls it into view
-  const stLast = baseState({ input: { value: '/', cursor: 1, history: [], historyIndex: -1, draft: '' }, slashIndex: 37 });
+  const stLast = baseState({ input: { value: '/', cursor: 1, history: [], historyIndex: -1, draft: '' }, slashIndex: TUI_COMMANDS.length - 1 });
   assert.match(frameLines(stLast, { height: 44 }).text, /❯ \/quit/);
   const st2 = baseState({ input: { value: '/m', cursor: 2, history: [], historyIndex: -1, draft: '' }, slashIndex: 1 });
   const comp = computeComposer(st2, 90, createPainter(0), THEME, getGlyphs(st2.config));
@@ -677,7 +678,7 @@ test('render: help and sessions overlays render and scroll', () => {
   const helpSlash = frameLines(baseState({ overlay: { type: 'help', scroll: 38 } }), { height: 41 });
   assert.match(helpSlash.text, /\/diff/);
   assert.match(helpSlash.text, /\/edit/);
-  const helpMid = frameLines(baseState({ overlay: { type: 'help', scroll: 60 } }), { height: 30 });
+  const helpMid = frameLines(baseState({ overlay: { type: 'help', scroll: 64 } }), { height: 30 });
   assert.match(helpMid.text, /Permission modes/);
   const helpBottom = frameLines(baseState({ overlay: { type: 'help', scroll: 9999 } }), { height: 28 });
   assert.match(helpBottom.text, /How Lemurix works/);
@@ -2166,7 +2167,7 @@ test('context: buildContextReport breaks down usage and memory files', async () 
     assert.equal(report.limit, 128000);
     assert.ok(report.segments.some((x) => x.label === 'System prompt'));
     assert.ok(report.segments.some((x) => x.label.startsWith('Instructions (LEMURIX.md)')));
-    assert.ok(report.segments.some((x) => x.label.includes('11 tools')));
+    assert.ok(report.segments.some((x) => x.label.includes('14 tools')));
     assert.ok(report.segments.some((x) => x.label === 'Conversation'));
     assert.deepEqual(report.messages, { count: 4, user: 2, assistant: 1, tool: 1, images: 1 });
     assert.ok(report.summaryTokens > 0);
@@ -2184,7 +2185,7 @@ test('render: context and tasks overlays render their data', () => {
     limit: 128000, used: 64000, pct: 50,
     segments: [
       { label: 'System prompt', tokens: 4000, color: '#ffb000' },
-      { label: 'Tool schemas (11 tools)', tokens: 3000, color: '#ffc53d' },
+      { label: 'Tool schemas (14 tools)', tokens: 3000, color: '#ffc53d' },
       { label: 'Conversation', tokens: 57000, color: '#6fc3df' },
     ],
     messages: { count: 42, user: 12, assistant: 15, tool: 15, images: 2 },
@@ -3012,4 +3013,25 @@ test('security: doctor --security reports scrubbing, URL risks and trust state',
   assert.match(byName['Project instructions'].detail, /not yet approved/);
   assert.equal(byName['Transcript redaction'].status, 'ok');
   fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('tui: /fork copies the conversation into a fresh session, original untouched', () => {
+  const { app, tmp, restore } = isolatedTui();
+  try {
+    app.session.messages.push({ role: 'user', content: 'hi', at: 1 });
+    app.session.messages.push({ role: 'assistant', content: 'hello', model: 'm', at: 2 });
+    app.store.save(app.session);
+    const before = app.session.id;
+    app.handleForkCommand('branch title');
+    assert.notEqual(app.session.id, before);
+    assert.equal(app.session.title, 'branch title');
+    assert.equal(app.session.messages.length, 2);
+    assert.equal(app.session.messages[1].content, 'hello');
+    assert.equal(app.store.load(before).messages.length, 2, 'original persisted untouched');
+    app.session.messages.push({ role: 'user', content: 'more', at: 3 });
+    assert.equal(app.store.load(before).messages.length, 2, 'fork edits stay in the fork');
+    assert.equal(app.session.messages.length, 3);
+  } finally {
+    restore();
+  }
 });

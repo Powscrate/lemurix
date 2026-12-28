@@ -17,7 +17,7 @@ import { buildSystemPrompt, listInstructionFiles, readProjectInstructions, remem
 export { instructionFingerprint };
 import { messagesTokens } from '../agent/context.js';
 import { getToolSchemas, executeTool } from '../tools/index.js';
-import { classifyCommand } from '../tools/shell.js';
+import { classifyCommand, runCommand } from '../tools/shell.js';
 import {
   listBackgroundTasks, getBackgroundTask, killBackgroundTask,
   clearFinishedBackgroundTasks, drainCompletedNotifications, formatBackgroundTask,
@@ -38,6 +38,8 @@ import { findProvider, CliError } from '../commands/util.js';
 import { providerState } from '../commands/providers.js';
 import { summarizeToolCall } from '../tools/index.js';
 import { readClipboardImage, writeClipboard } from './clipboard.js';
+import { loadCustomCommands, expandCustomCommand, customCommandList } from './custom-commands.js';
+import { McpManager } from '../mcp/client.js';
 import { copyLines, copySelectionText, copyVisibleLines, lastAssistantText, normalizedSelection, selectionTextFromLines, transcriptPlainText } from './copy.js';
 
 const INIT_PROMPT =
@@ -144,6 +146,9 @@ function hydrateItems(session) {
         liveOutput: '',
       });
     }
+  }
+  if (Array.isArray(session.todos) && session.todos.length) {
+    items.push({ type: 'todos', todos: session.todos });
   }
   return items;
 }
@@ -256,7 +261,16 @@ export function buildAuditReport({ items = [], cwd = '' } = {}) {
   return rows;
 }
 
-export function buildUsageReport({ session = null, items = [] } = {}) {
+/** Estimate USD cost for a model id from cached catalog pricing, or null when unknown/free. */
+export function estimateModelCost(catalog, model, promptTokens = 0, completionTokens = 0) {
+  const pricing = catalog?.models?.get?.(String(model || '').toLowerCase())?.pricing;
+  const pin = Number(pricing?.prompt) || 0;
+  const pout = Number(pricing?.completion) || 0;
+  if (!pin && !pout) return null;
+  return { prompt: pin, completion: pout, cost: ((Number(promptTokens) || 0) / 1e6) * pin + ((Number(completionTokens) || 0) / 1e6) * pout };
+}
+
+export function buildUsageReport({ session = null, items = [], catalog = null } = {}) {
   const messages = Array.isArray(session?.messages) ? session.messages : [];
   const usage = session?.usage || {};
   const byModel = new Map();
@@ -272,7 +286,7 @@ export function buildUsageReport({ session = null, items = [] } = {}) {
       toolCalls += Array.isArray(m.tool_calls) ? m.tool_calls.length : 0;
       const u = m.usage || {};
       const key = m.model || 'unknown';
-      const cur = byModel.get(key) || { model: key, requests: 0, promptTokens: 0, completionTokens: 0, totalTokens: 0 };
+      const cur = byModel.get(key) || { model: key, requests: 0, promptTokens: 0, completionTokens: 0, totalTokens: 0, knownCost: 0, hasKnownCost: false };
       cur.requests++;
       cur.promptTokens += u.promptTokens || 0;
       cur.completionTokens += u.completionTokens || 0;
@@ -286,7 +300,18 @@ export function buildUsageReport({ session = null, items = [] } = {}) {
   }
   const promptTokens = usage.promptTokens || 0;
   const completionTokens = usage.completionTokens || 0;
+  const byModelList = [...byModel.values()].sort((a, b) => b.totalTokens - a.totalTokens);
+  let estimatedCost = 0;
+  let hasKnownCost = false;
+  for (const m of byModelList) {
+    const est = estimateModelCost(catalog, m.model, m.promptTokens, m.completionTokens);
+    m.knownCost = est ? est.cost : 0;
+    m.hasKnownCost = Boolean(est);
+    if (est) { estimatedCost += est.cost; hasKnownCost = true; }
+  }
   return {
+    estimatedCost,
+    hasKnownCost,
     requests: usage.requests || assistantMsgs,
     promptTokens,
     completionTokens,
@@ -295,7 +320,7 @@ export function buildUsageReport({ session = null, items = [] } = {}) {
     assistantMsgs,
     toolCalls,
     durationMs,
-    byModel: [...byModel.values()].sort((a, b) => b.totalTokens - a.totalTokens),
+    byModel: byModelList,
   };
 }
 
@@ -497,6 +522,8 @@ export class TuiApp {
     this.glyphs = getGlyphs({ ui: { ascii: useAscii } });
     this.mouseEnabled = config.ui?.mouse !== false;
     this.store = new SessionStore();
+    this.mcp = McpManager.fromConfig(config);
+    this._mcpReady = null;
     this.disposed = false;
     this._cleaned = false;
     this._renderTimer = null;
@@ -543,6 +570,7 @@ export class TuiApp {
     this.permissions.approve = (req) => this.requestApproval(req);
     this.session = session;
 
+    this._customCommands = loadCustomCommands(cwd);
     const items = hydrateItems(session);
     // Workspace trust (hard gate): instruction files shape the prompt like
     // user text does, so an unseen/changed fingerprint is HELD BACK from
@@ -603,6 +631,7 @@ export class TuiApp {
       toast: null,
       toasts: [],
       pendingImages: [],
+      customCommands: customCommandList(this._customCommands),
       running: false,
       runStartedAt: null,
       queued: [],
@@ -626,6 +655,14 @@ export class TuiApp {
 
   async run() {
     this.setupTerminal();
+    this._mcpReady = this.mcp.connectAll().then((results) => {
+      if (this.disposed) return;
+      const failed = results.filter((r) => !r.ok);
+      const tools = results.reduce((n, r) => n + (r.tools || 0), 0);
+      if (failed.length) this.toast(`MCP: ${failed.map((f) => f.name).join(', ')} failed to start — /mcp for details`, 'warn', 4200);
+      else if (tools) this.toast(`MCP connected — ${tools} tool${tools === 1 ? '' : 's'} available`, 'success', 2600);
+      if (!this.disposed) this.requestRender();
+    }).catch(() => {});
     await new Promise((resolve) => {
       this._resolveDone = resolve;
       this.startBackground();
@@ -705,6 +742,7 @@ export class TuiApp {
   cleanup() {
     if (this._cleaned) return;
     this._cleaned = true;
+    try { this.mcp?.dispose(); } catch { /* ignore */ }
     this.disposed = true;
     clearInterval(this._tickTimer);
     clearTimeout(this._renderTimer);
@@ -972,6 +1010,37 @@ export class TuiApp {
     return { text, images, notices, paths: present.map((p) => p.path) };
   }
 
+  async _runVerifyHook(stats) {
+    const cmd = typeof this.config?.ui?.verifyCommand === 'string' ? this.config.ui.verifyCommand.trim() : '';
+    if (!cmd || !stats) return;
+    const st = this.state;
+    if (st.runAbort?.signal?.aborted) return;
+    const risk = classifyCommand(cmd);
+    if (risk.level === 'blocked') {
+      st.items.push({ type: 'notice', level: 'warn', text: `Verify hook skipped — "${truncate(cmd, 60)}" is blocked by the safety policy (${risk.reason}).` });
+      return;
+    }
+    st.items.push({ type: 'notice', level: 'info', text: `Verify: ${truncate(cmd, 90)}` });
+    this.requestRender();
+    try {
+      const res = await runCommand({ command: cmd, timeout_ms: 180_000 }, { cwd: this.cwd, extraRoots: [], signal: st.runAbort?.signal });
+      if (st.runAbort?.signal?.aborted) return;
+      const exitCode = res?.meta?.exitCode ?? res?.exitCode;
+      const ok = !res?.isError && (exitCode === undefined || exitCode === null || exitCode === 0);
+      const tail = truncate(String(res?.output || '').trim().split('\n').slice(-6).join('\n'), 600);
+      st.items.push({
+        type: 'notice',
+        level: ok ? 'info' : 'error',
+        summary: ok,
+        text: `Verify ${ok ? 'passed' : 'FAILED'}: ${truncate(cmd, 70)}${tail ? `\n${tail}` : ''}`,
+      });
+    } catch (err) {
+      if (st.runAbort?.signal?.aborted) return;
+      st.items.push({ type: 'notice', level: 'error', text: `Verify failed to run: ${truncate(err?.message || String(err), 200)}` });
+    }
+    this.requestRender();
+  }
+
   _pushTurnSummary() {
     const st = this.state;
     const from = Number.isInteger(st._turnStartIndex) ? st._turnStartIndex : st.items.length;
@@ -1156,7 +1225,7 @@ export class TuiApp {
   _matches() {
     const st = this.state;
     if (st.overlay || st.running || st.compacting) return null;
-    return slashMenuMatches(st.input.value);
+    return slashMenuMatches(st.input.value, st.customCommands);
   }
 
   _clampSlash(matches) {
@@ -2280,6 +2349,16 @@ export class TuiApp {
     if (!parsed) return;
     const cmd = findCommand(parsed.name);
     if (!cmd) {
+      const custom = this._customCommands?.get(parsed.name);
+      if (custom) {
+        if (this.state.running || this.state.compacting) {
+          this.toast('Agent is busy — wait for the current run, then retry.', 'warn', 2600);
+          return;
+        }
+        const text = expandCustomCommand(custom.prompt, parsed.rawArgs);
+        this._runAsync(this.startAgentTurn(text, { displayText: `/${parsed.name}${parsed.rawArgs ? ` ${truncate(parsed.rawArgs, 60)}` : ''}` }));
+        return;
+      }
       this.toast(`Unknown command /${parsed.name} — type /help for the list.`, 'warn', 2600);
       return;
     }
@@ -2385,6 +2464,18 @@ export class TuiApp {
         break;
       case 'trust':
         this.handleTrustCommand(args);
+        break;
+      case 'commit':
+        await this.handleCommitCommand(args);
+        break;
+      case 'pr':
+        await this.handlePrCommand(args);
+        break;
+      case 'fork':
+        this.handleForkCommand(args);
+        break;
+      case 'mcp':
+        this.handleMcpCommand();
         break;
       case 'verbose':
         this.toggleVerboseAll();
@@ -3139,7 +3230,7 @@ export class TuiApp {
   openUsageOverlay() {
     this.state.overlay = {
       type: 'usage',
-      report: buildUsageReport({ session: this.session, items: this.state.items }),
+      report: buildUsageReport({ session: this.session, items: this.state.items, catalog: this.state.catalog }),
     };
     this.requestRender();
   }
@@ -3169,6 +3260,69 @@ export class TuiApp {
       ov.rows = buildAuditReport({ items: this.state.items, cwd: this.cwd });
       this.toast('Audit trail refreshed', 'info', 1200);
     } else return;
+    this.requestRender();
+  }
+
+  async _requireGitRepo(what) {
+    const inside = await this._git(['rev-parse', '--is-inside-work-tree']);
+    if (!inside) {
+      this.toast(`Not a git repository — ${what} needs one.`, 'warn', 3000);
+      return false;
+    }
+    return true;
+  }
+
+  async handleCommitCommand(args = '') {
+    const st = this.state;
+    if (st.running || st.compacting) { this.toast('Agent is busy — wait for the current run.', 'warn', 2400); return; }
+    if (st.mode === 'plan') { this.toast('Plan mode is read-only — switch modes (Shift+Tab) before /commit.', 'warn', 3000); return; }
+    if (!(await this._requireGitRepo('/commit'))) return;
+    const status = await this._git(['status', '--porcelain']);
+    if (!status || !status.trim()) { this.toast('Working tree is clean — nothing to commit.', 'info', 2600); return; }
+    const message = String(args || '').trim();
+    const prompt = `Create a git commit of the current changes:\n\n1. Run \`git status\` and \`git diff\` plus \`git diff --cached\` to understand every change (use \`git diff --stat HEAD\` for an overview).\n2. Stage everything with \`git add -A\`.\n3. ${message ? `Commit with exactly this message: ${JSON.stringify(message)}` : 'Write a concise conventional-commit style subject line (e.g. "fix: nil cache on startup") and use it.'}\n4. Run \`git log -1 --oneline\` and report the new commit hash and subject.\nDo not push. If some changes look unrelated, half-finished, or risky to include, stop and explain instead of committing.`;
+    this._runAsync(this.startAgentTurn(prompt, { displayText: message ? `/commit ${truncate(message, 60)}` : '/commit' }));
+  }
+
+  async handlePrCommand(args = '') {
+    const st = this.state;
+    if (st.running || st.compacting) { this.toast('Agent is busy — wait for the current run.', 'warn', 2400); return; }
+    if (st.mode === 'plan') { this.toast('Plan mode is read-only — switch modes (Shift+Tab) before /pr.', 'warn', 3000); return; }
+    if (!(await this._requireGitRepo('/pr'))) return;
+    const gh = spawnSync('gh', ['--version'], { encoding: 'utf8', timeout: 8000 });
+    if (gh.status !== 0) { this.toast('GitHub CLI (gh) not found — install it to use /pr: https://cli.github.com', 'warn', 3600); return; }
+    const title = String(args || '').trim();
+    const prompt = `Open a pull request for the current branch:\n\n1. Run \`git status\` and \`git log origin/main..HEAD --oneline\` (fall back to \`git log -10 --oneline\` if there is no origin/main) to see what will be included. Summarize the changes.\n2. If the branch has no upstream, push it with \`git push -u origin HEAD\`.\n3. Create the PR with \`gh pr create\`. ${title ? `Use exactly this title: ${JSON.stringify(title)}` : 'Write a concise title from the commit subjects.'} Fill the body with a short summary of the changes and how they were tested.\n4. Report the PR URL. If creation fails (e.g. no commits ahead, auth issues), report the exact error instead of retrying blindly.`;
+    this._runAsync(this.startAgentTurn(prompt, { displayText: title ? `/pr ${truncate(title, 60)}` : '/pr' }));
+  }
+
+  handleForkCommand(args = '') {
+    const st = this.state;
+    if (st.running || st.compacting) { this.toast('Agent is busy — wait for the current run to finish before forking.', 'warn', 2600); return; }
+    if (!this.session || !this.session.messages?.length) { this.toast('Nothing to fork yet — start a conversation first.', 'info', 2600); return; }
+    const forked = newSession({ cwd: this.cwd, model: this.session.model || st.modelSpec, mode: st.mode });
+    forked.messages = structuredClone(this.session.messages || []);
+    forked.usage = structuredClone(this.session.usage || {});
+    forked.title = truncate(String(args || '').trim() || `${this.session.title || 'Fork'} (fork)`, 120);
+    forked.checkpoints = structuredClone(this.session.checkpoints || []);
+    forked.lastUsedSpec = this.session.lastUsedSpec || null;
+    if (Array.isArray(this.session.todos)) forked.todos = structuredClone(this.session.todos);
+    try { this.store.save(forked); } catch { /* loadSession works from memory regardless */ }
+    this.loadSession(forked);
+    this.toast(`Forked into a new session (${forked.id}) — the original is untouched.`, 'success', 3000);
+    this.requestRender();
+  }
+
+  handleMcpCommand() {
+    const mgr = this.mcp;
+    if (!mgr || !mgr.configuredCount) {
+      this.toast('No MCP servers configured — add "mcpServers" to config.json (see README).', 'info', 3600);
+      return;
+    }
+    const lines = mgr.status().map((s) => (s.connected
+      ? `${s.name}: connected (${s.tools.length} tool${s.tools.length === 1 ? '' : 's'}: ${s.tools.slice(0, 6).join(', ')}${s.tools.length > 6 ? '…' : ''})`
+      : `${s.name}: not connected${s.error ? ` — ${truncate(s.error, 80)}` : ''}`));
+    this.state.items.push({ type: 'notice', level: 'info', text: `MCP servers:\n${lines.join('\n')}` });
     this.requestRender();
   }
 
@@ -3228,7 +3382,7 @@ export class TuiApp {
       return;
     }
     if (k === 'text' && key.text === 'r') {
-      ov.report = buildUsageReport({ session: this.session, items: this.state.items });
+      ov.report = buildUsageReport({ session: this.session, items: this.state.items, catalog: this.state.catalog }),
       this.toast('Usage refreshed', 'info', 1200);
       this.requestRender();
     }
@@ -4631,6 +4785,7 @@ export class TuiApp {
         signal: ac.signal,
         modelSpec: st.modelSpec,
         includeInstructions: !this._instructionsGated,
+        mcp: this.mcp || null,
         maxSteps: Number.isFinite(Number(this.flags.maxSteps)) && Number(this.flags.maxSteps) >= 1 ? Number(this.flags.maxSteps) : undefined,
         catalog: st.catalog || null,
       });
@@ -4648,7 +4803,9 @@ export class TuiApp {
       st.activeSpec = null;
       st.currentStreamId = null;
       if (!this.disposed) {
+        const turnStats = summarizeToolChanges(st.items.slice(Number.isInteger(st._turnStartIndex) ? st._turnStartIndex : st.items.length));
         this._pushTurnSummary();
+        await this._runVerifyHook(turnStats);
         this.loadSessions();
         this.drainQueue();
         this.requestRender();
@@ -4911,6 +5068,12 @@ export class TuiApp {
         it.status = ev.denied ? 'denied' : ev.isError ? 'error' : 'ok';
         it.content = ev.content || '';
         it.meta = ev.meta || {};
+        if (ev.name === 'todo' && Array.isArray(ev.meta?.todos)) {
+          const todosItem = { type: 'todos', todos: ev.meta.todos };
+          const tIdx = st.items.findIndex((i) => i.type === 'todos');
+          if (tIdx >= 0) st.items[tIdx] = todosItem;
+          else st.items.push(todosItem);
+        }
         it.durationMs = ev.durationMs || 0;
         it.endedAt = Date.now();
         this.requestRender();

@@ -113,6 +113,28 @@ export class PermissionManager {
     const mode = this.mode;
     const blocked = (message) => ({ decision: 'deny', message });
 
+    // ---- Web reads, bookkeeping, and MCP tools ---------------------------
+    // Web search/fetch are read-only network calls; todo is internal
+    // session bookkeeping. Neither needs approval in any mode.
+    if (name === 'web_search' || name === 'web_fetch' || name === 'todo') {
+      return { decision: 'allow' };
+    }
+    // MCP tools execute inside external servers Lemurix cannot inspect —
+    // always ask (Plan: never), with per-tool session approval.
+    if (typeof name === 'string' && name.startsWith('mcp__')) {
+      if (mode === 'plan') return blocked('Plan mode is read-only, so MCP tools are disabled.');
+      const key = `mcp:${name}`;
+      if (this.sessionAllowed.has(key)) return { decision: 'allow' };
+      return this._approval({
+        kind: 'command',
+        tool: name,
+        args,
+        key,
+        reason: 'This MCP tool runs in an external server outside Lemurix control.',
+        sessionLabel: 'Allow this MCP tool for this session',
+      });
+    }
+
     // ---- Read-only tools -------------------------------------------------
     if (READ_TOOLS.has(name)) {
       const target = this.resolve(args.path ?? '.');
