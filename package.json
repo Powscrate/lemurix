@@ -1,6 +1,6 @@
 {
   "name": "lemurix",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Every free model. One coding agent. A zero-dependency AI coding CLI that routes across free AI providers.",
   "type": "module",
   "bin": {
